@@ -201,7 +201,9 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
     const { state, open, layout, moved, displayedEdges } = layoutSources.current;
     const rectangles = (state?.nodes ?? []).flatMap((node) => {
       const point = moved[node.id] ?? layout.positions[node.id];
-      return point ? [{ ...point, ...nodeGeometry(node, open) }] : [];
+      if (!point) return [];
+      const { width, height, stubClearance } = nodeGeometry(node, open);
+      return [{ x: point.x - stubClearance.left, y: point.y, width: width + stubClearance.left + stubClearance.right, height }];
     });
     if (!rectangles.length) return false;
     const routePoints = displayedEdges.flatMap((edge) => moved[edge.sourceNode] || moved[edge.targetNode] ? [] : layout.routes[edge.id] ?? []);

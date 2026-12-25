@@ -1,7 +1,7 @@
-import { useLayoutEffect, useRef, type MouseEvent } from 'react';
+import { useLayoutEffect, useRef, type CSSProperties, type MouseEvent } from 'react';
 import { useUpdateNodeInternals, type Node, type NodeProps } from '@xyflow/react';
 import { strings } from '../i18n';
-import { groupKey, isIndividualGroup, pinSide, sockets } from '../layout/geometry';
+import { groupKey, isIndividualGroup, pinSide, pinStub, PORT_STUB_LENGTH, PORT_STUB_WIDTH, sockets } from '../layout/geometry';
 import type { BusGroup, CanvasNodeData, PinPort } from '../types';
 import { NodeSocket, pinRange } from './NodeSocket';
 
@@ -20,18 +20,20 @@ function health(hasError: boolean, hasWarning: boolean) {
 }
 
 function PinRow({ pin, group, data }: { pin: PinPort; group: BusGroup; data: IpFlowNode['data'] }) {
-  const floating = pin.direction === 'OUTPUT' && pin.isFloating;
-  const disconnected = !pin.connected && !pin.tieOff && !floating;
+  const side = pinSide(data.card, group, pin);
+  const stub = pinStub(pin);
+  const disconnected = !pin.connected && !stub;
   const copy = strings(data.language);
   const range = pinRange(pin);
-  const status = pin.tieOff ? copy.tieOffValue : floating ? copy.floating : disconnected ? copy.unconnected : '';
+  const status = stub === 'tie' ? copy.tieOffValue : stub === 'float' ? copy.floating : disconnected ? copy.unconnected : '';
   const label = [directions[pin.direction], pin.portName, range, status].filter(Boolean).join(' ');
-  const tieBadge = `⊥ ${pin.tieOff}`;
-  const tieTitle = `${copy.tieOffValue} · ${pin.tieOff}`;
   const editTieOff = (event: MouseEvent<HTMLButtonElement>) => {
     const bounds = event.currentTarget.getBoundingClientRect();
-    data.onEditTieOff(pin, event.clientX || bounds.left + bounds.width / 2, event.clientY || bounds.top + bounds.height / 2);
+    const x = bounds.left + bounds.width / 2;
+    const y = bounds.top + bounds.height / 2;
+    data.onEditTieOff(pin, stub ? x : event.clientX || x, stub ? y : event.clientY || y);
   };
+  const Stub = data.readOnly ? 'span' : 'button';
   return (
     <div className="pin-row" data-synced={data.synced.has(pin.endpoint)}
       data-health={health(pin.hasError, pin.hasWarning || pin.stale)}>
@@ -42,11 +44,12 @@ function PinRow({ pin, group, data }: { pin: PinPort; group: BusGroup; data: IpF
         <span className="pin-range">{range}</span>
         {disconnected && <span className="pin-unconnected" title={copy.unconnected} aria-label={copy.unconnected} />}
       </button>
-      {pin.tieOff && (data.readOnly ? <span className="pin-tie" title={tieTitle}>{tieBadge}</span> :
-        <button type="button" className="pin-tie nodrag nopan" title={tieTitle} onClick={editTieOff}>{tieBadge}</button>)}
-      {floating && (data.readOnly ? <span className="pin-float" title={copy.floating}>⊘ NC</span> :
-        <button type="button" className="pin-float nodrag nopan" title={copy.unmarkFloating}
-          onClick={() => data.onSetFloating(pin.endpoint, false)}>⊘ NC</button>)}
+      {stub && <Stub className={`port-stub port-stub-${stub} nodrag nopan`} data-side={side}
+        style={{ '--stub-length': `${PORT_STUB_LENGTH}px`, '--stub-max-width': `${PORT_STUB_WIDTH[stub]}px` } as CSSProperties}
+        title={stub === 'tie' ? `${copy.tieOffValue} · ${pin.tieOff}` : data.readOnly ? copy.floating : copy.unmarkFloating}
+        {...(!data.readOnly && { type: 'button', onClick: stub === 'tie' ? editTieOff : () => data.onSetFloating(pin.endpoint, false) })}>
+        <span>{stub === 'tie' ? `⊥ ${pin.tieOff}` : copy.floatPin}</span>
+      </Stub>}
       {!data.readOnly && !pin.connected && <>
         <button type="button" className="pin-action promote-pin nodrag nopan" data-direction={pin.direction}
           title={copy.promotePin(pin.portName)} aria-label={copy.promotePin(pin.portName)}
@@ -57,7 +60,7 @@ function PinRow({ pin, group, data }: { pin: PinPort; group: BusGroup; data: IpF
           <button type="button" className="pin-action float-pin nodrag nopan" title={copy.floating}
             onClick={() => data.onSetFloating(pin.endpoint, true)}>{copy.floatPin}</button>}
       </>}
-      <NodeSocket id={pin.endpoint} side={pinSide(data.card, group, pin)} label={pin.endpoint} readOnly={data.readOnly} />
+      <NodeSocket id={pin.endpoint} side={side} label={pin.endpoint} readOnly={data.readOnly} />
     </div>
   );
 }

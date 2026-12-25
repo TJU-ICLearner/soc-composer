@@ -18,3 +18,12 @@ it('localizes actions and retains RTL terminology', () => {
   expect(strings('zh').verilatorRunning).toContain('Verilator');
   expect(busToggleLabel('zh', true)).toBe('总线已折叠');
 });
+
+it('uses Tie 值 and Float (NC) for Chinese pin annotations', () => {
+  const copy = strings('zh');
+  expect(copy).toMatchObject({
+    tiePin: '⊥ Tie 值', tieOffValue: 'Tie 值', applyTieOff: '应用 Tie 值', clearTieOff: '清除 Tie 值',
+    floatPin: '⊘ NC', floating: 'Float (NC)', unmarkFloating: 'Float (NC) — 点击取消',
+  });
+  expect(JSON.stringify(copy)).not.toContain('\u7ed1值');
+});

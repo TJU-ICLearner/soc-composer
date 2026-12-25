@@ -77,7 +77,7 @@ it('shows Enter only for hierarchical IPs and drills down from the button or the
   expect(post).toHaveBeenCalledTimes(2);
 });
 
-it('shows pin annotations, exposes inline actions on editable rows and preserves the badges in read-only mode', () => {
+it('renders Tie and NC stubs at their sockets and keeps quick actions on editable rows', () => {
   const card = acceptanceNodes().find((node) => node.id === 'u_fifo')!;
   const group = card.busGroups.find((candidate) => candidate.label === 'FIFO_IF')!;
   const tied = group.pins.find((pin) => pin.portName === 'wr_en')!;
@@ -99,16 +99,24 @@ it('shows pin annotations, exposes inline actions on editable rows and preserves
   const floatingRow = row(/^OUT empty/);
   const freeOutputRow = row(/^OUT full/);
 
-  fireEvent.click(tiedRow.getByRole('button', { name: "⊥ 1'b0" }), { clientX: 90, clientY: 30 });
-  expect(editTieOff).toHaveBeenCalledWith(tied, 90, 30);
+  const tieStub = tiedRow.getByRole('button', { name: "⊥ 1'b0" });
+  expect(tieStub.matches('.port-stub-tie[data-side="left"]')).toBe(true);
+  expect(tieStub.parentElement?.querySelector('.react-flow__handle-left')?.getAttribute('data-handleid')).toBe(tied.endpoint);
+  expect(tiedRow.getByRole('button', { name: /^IN wr_en/ }).textContent).toBe('INwr_en');
+  vi.spyOn(tieStub, 'getBoundingClientRect').mockReturnValue(new DOMRect(60, 21, 54, 18));
+  fireEvent.click(tieStub, { clientX: 90, clientY: 32 });
+  expect(editTieOff).toHaveBeenCalledWith(tied, 87, 30);
   expect(untiedRow.getByRole('button', { name: 'Promote rd_en to Top' })).toBeTruthy();
   const tieAction = untiedRow.getByRole('button', { name: '⊥ Tie' });
   expect(tieAction.classList.contains('pin-action')).toBe(true);
   fireEvent.click(tieAction);
   expect(editTieOff).toHaveBeenLastCalledWith(untied, 0, 0);
-  const floatingBadge = floatingRow.getByRole('button', { name: '⊘ NC' });
-  expect(floatingBadge.getAttribute('title')).toBe('Intentional Float (NC) — click to unmark');
-  fireEvent.click(floatingBadge);
+  const floatStub = floatingRow.getByRole('button', { name: '⊘ NC' });
+  expect(floatStub.matches('.port-stub-float[data-side="right"]')).toBe(true);
+  expect(floatStub.parentElement?.querySelector('.react-flow__handle-right')?.getAttribute('data-handleid')).toBe('u_fifo.empty');
+  expect(floatingRow.getByRole('button', { name: /^OUT empty/ }).textContent).toBe('OUTempty');
+  expect(floatStub.getAttribute('title')).toBe('Intentional Float (NC) — click to unmark');
+  fireEvent.click(floatStub);
   expect(setFloating).toHaveBeenLastCalledWith('u_fifo.empty', false);
   expect(freeOutputRow.getByRole('button', { name: 'Promote full to Top' })).toBeTruthy();
   const floatAction = freeOutputRow.getByRole('button', { name: '⊘ NC' });
@@ -117,12 +125,13 @@ it('shows pin annotations, exposes inline actions on editable rows and preserves
   expect(setFloating).toHaveBeenLastCalledWith('u_fifo.full', true);
 
   rerender(<ReactFlowProvider><IpNode {...props} data={{ ...props.data, language: 'zh' }} /></ReactFlowProvider>);
-  expect(untiedRow.getByRole('button', { name: '⊥ 绑值' })).toBeTruthy();
-  expect(freeOutputRow.getByRole('button', { name: '⊘ 悬空' })).toBeTruthy();
-  expect(floatingRow.getByTitle('有意悬空 (NC) — 点击取消')).toBeTruthy();
+  expect(untiedRow.getByRole('button', { name: '⊥ Tie 值' })).toBeTruthy();
+  expect(freeOutputRow.getByRole('button', { name: '⊘ NC' })).toBeTruthy();
+  expect(tiedRow.getByTitle("Tie 值 · 1'b0")).toBeTruthy();
+  expect(floatingRow.getByTitle('Float (NC) — 点击取消')).toBeTruthy();
 
   rerender(<ReactFlowProvider><IpNode {...props} data={{ ...props.data, readOnly: true }} /></ReactFlowProvider>);
-  expect(tiedRow.getByText("⊥ 1'b0").tagName).toBe('SPAN');
-  expect(floatingRow.getByText('⊘ NC').tagName).toBe('SPAN');
+  expect(tiedRow.getByText("⊥ 1'b0").closest('.port-stub')?.tagName).toBe('SPAN');
+  expect(floatingRow.getByText('⊘ NC').closest('.port-stub')?.tagName).toBe('SPAN');
   expect(screen.queryByRole('button', { name: /⊥|⊘|Promote/ })).toBeNull();
 });

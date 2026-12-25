@@ -61,9 +61,12 @@ it('clamps the localized popover within the canvas at a bottom-right anchor', ()
   vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(320);
   vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(280);
   vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(160);
-  render(<TieOffPopover prompt={{ ...prompt, screenX: 390, screenY: 310 }} language="zh" onClose={vi.fn()} onApply={vi.fn()} />);
-  const dialog = screen.getByRole('dialog', { name: '输入绑值 · enable' });
+  render(<TieOffPopover prompt={{ ...prompt, tieOff: "8'b0", screenX: 390, screenY: 310 }}
+    language="zh" onClose={vi.fn()} onApply={vi.fn()} />);
+  const dialog = screen.getByRole('dialog', { name: 'Tie 值 · enable' });
   expect(dialog.style.left).toBe('96px');
   expect(dialog.style.top).toBe('152px');
-  expect(screen.getByRole('button', { name: '应用绑值' })).toBeTruthy();
+  expect(screen.getByRole('button', { name: '应用 Tie 值' })).toBeTruthy();
+  expect(screen.getByRole('button', { name: '清除 Tie 值' })).toBeTruthy();
+  expect(dialog.textContent).not.toContain('\u7ed1值');
 });

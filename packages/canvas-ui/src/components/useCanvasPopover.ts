@@ -16,23 +16,29 @@ export function useCanvasPopover(form: RefObject<HTMLFormElement | null>, screen
       const anchorX = bounds.left + screenX;
       const anchorY = bounds.top + screenY;
       const obstacles = Array.from(container.querySelectorAll(
-        '.smart-connect-banner, .ip-card, .boundary-rail, .canvas-controls, .breadcrumb-bar, .signal-legend, .edge-badge',
-      ), (node) => node.getBoundingClientRect());
-      const anchor = obstacles.find((rect) => anchorX >= rect.left && anchorX <= rect.right &&
-        anchorY >= rect.top && anchorY <= rect.bottom) ?? new DOMRect(anchorX, anchorY, 0, 0);
+        '.smart-connect-banner, .ip-card, .port-stub, .boundary-rail, .canvas-controls, .breadcrumb-bar, .signal-legend, .edge-badge',
+      ), (node) => ({ bounds: node.getBoundingClientRect(), stubSide: node.matches('.port-stub') ? node.getAttribute('data-side') : null }));
+      const anchorObstacle = obstacles.find(({ bounds }) => anchorX >= bounds.left && anchorX <= bounds.right &&
+        anchorY >= bounds.top && anchorY <= bounds.bottom);
+      const anchor = anchorObstacle?.bounds ?? new DOMRect(anchorX, anchorY, 0, 0);
+      const stubSide = anchorObstacle?.stubSide;
       const { offsetWidth: width, offsetHeight: height } = element;
       const gap = 14;
       const left = { x: anchor.left - bounds.left - width - gap, y: screenY + 10 };
       const right = { x: anchor.right - bounds.left + gap, y: screenY + 10 };
-      const preferLeft = anchorX < (anchor.left + anchor.right) / 2 || right.x + width > container.clientWidth - 8;
+      const preferLeft = stubSide ? stubSide === 'left' :
+        anchorX < (anchor.left + anchor.right) / 2 || right.x + width > container.clientWidth - 8;
+      const verticalX = stubSide === 'left' ? anchor.right - bounds.left - width + gap / 2 :
+        stubSide === 'right' ? anchor.left - bounds.left - gap / 2 : screenX - width / 2;
       const candidates = [preferLeft ? left : right, preferLeft ? right : left,
-        { x: screenX - width / 2, y: anchor.bottom - bounds.top + gap },
-        { x: screenX - width / 2, y: anchor.top - bounds.top - height - gap },
+        { x: verticalX, y: anchor.bottom - bounds.top + gap },
+        { x: verticalX, y: anchor.top - bounds.top - height - gap },
       ];
       const positions = candidates.map(({ x, y }) => {
         const left = Math.max(8, Math.min(x, container.clientWidth - width - 8));
         const top = Math.max(8, Math.min(y, container.clientHeight - height - 8));
-        const overlap = obstacles.reduce((area, rect) => area + overlapArea(bounds.left + left, bounds.top + top, width, height, rect), 0);
+        const overlap = obstacles.reduce((area, obstacle) =>
+          area + overlapArea(bounds.left + left, bounds.top + top, width, height, obstacle.bounds), 0);
         return { left, top, overlap };
       });
       const best = positions.reduce((preferred, position) => position.overlap < preferred.overlap ? position : preferred);

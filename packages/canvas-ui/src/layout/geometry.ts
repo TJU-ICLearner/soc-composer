@@ -9,6 +9,8 @@ export const PIN_HEIGHT = 27;
 export const CARD_BOTTOM = 8;
 export const NODE_GAP = 40;
 export const LAYER_GAP = 118;
+export const PORT_STUB_LENGTH = 14;
+export const PORT_STUB_WIDTH = { tie: 84, float: 42 } as const;
 
 export type OpenGroups = ReadonlySet<string>;
 export type Point = { x: number; y: number };
@@ -42,6 +44,12 @@ export function pinSide(node: CanvasNode, group: BusGroup, pin: PinPort) {
   return pin.direction === 'OUTPUT' ? 'right' : 'left';
 }
 
+export function pinStub(pin: PinPort) {
+  if (pin.tieOff) return 'tie';
+  if (pin.direction === 'OUTPUT' && pin.isFloating) return 'float';
+  return undefined;
+}
+
 export function sockets(node: CanvasNode, group: BusGroup) {
   const ports = [{ id: group.id, side: group.side, endpoint: group.id }];
   const otherSide = group.side === 'left' ? 'right' : 'left';
@@ -54,13 +62,19 @@ export function sockets(node: CanvasNode, group: BusGroup) {
 
 export function nodeGeometry(node: CanvasNode, open: OpenGroups) {
   const ports: { id: string; side: BusGroup['side']; y: number }[] = [];
+  const stubClearance = { left: 0, right: 0 };
   const isIp = node.kind === 'ip';
   let y = isIp ? HEADER_HEIGHT : BOUNDARY_HEADER_HEIGHT;
+  const addPin = (group: BusGroup, pin: PinPort) => {
+    const side = pinSide(node, group, pin);
+    ports.push({ id: pin.endpoint, side, y: y + PIN_HEIGHT / 2 });
+    const stub = isIp && pinStub(pin);
+    if (stub) stubClearance[side] = Math.max(stubClearance[side], PORT_STUB_LENGTH + PORT_STUB_WIDTH[stub]);
+    y += PIN_HEIGHT;
+  };
   for (const group of layoutGroups(node)) {
     if (isIndividualGroup(group)) {
-      const pin = group.pins[0];
-      ports.push({ id: pin.endpoint, side: pinSide(node, group, pin), y: y + PIN_HEIGHT / 2 });
-      y += PIN_HEIGHT;
+      addPin(group, group.pins[0]);
       continue;
     }
     const expanded = open.has(groupKey(node, group));
@@ -72,12 +86,9 @@ export function nodeGeometry(node: CanvasNode, open: OpenGroups) {
     }
     y += GROUP_HEIGHT;
     if (!expanded) continue;
-    for (const pin of group.pins) {
-      ports.push({ id: pin.endpoint, side: pinSide(node, group, pin), y: y + PIN_HEIGHT / 2 });
-      y += PIN_HEIGHT;
-    }
+    for (const pin of group.pins) addPin(group, pin);
   }
-  return { width: isIp ? CARD_WIDTH : BOUNDARY_WIDTH, height: y + CARD_BOTTOM, ports };
+  return { width: isIp ? CARD_WIDTH : BOUNDARY_WIDTH, height: y + CARD_BOTTOM, ports, stubClearance };
 }
 
 function resolveHandle(node: CanvasNode, handle: string, endpoint: string, open: OpenGroups, bundled: boolean) {
