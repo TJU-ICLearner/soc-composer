@@ -1,0 +1,9 @@
+.gitignore
+src/**
+test/**
+tsconfig.json
+package-lock.json
+node_modules/**
+out/**
+!out/*.js
+**/*.vsix

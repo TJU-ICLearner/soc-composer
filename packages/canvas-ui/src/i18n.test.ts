@@ -1,0 +1,20 @@
+import { expect, it } from 'vitest';
+import { busToggleLabel, strings } from './i18n';
+
+it('localizes actions and retains RTL terminology', () => {
+  expect(strings('en').syncedLine('verilog', 9)).toBe('Synced · Wrapper Line 9');
+  expect(strings('zh').syncedLine('verilog', 9)).toBe('已同步 · RTL 第 9 行');
+  expect(strings('en').syncedLine('yaml', 9)).toBe('Synced · YAML Line 9');
+  expect(strings('zh').syncedLine('yaml', 9)).toBe('已同步 · YAML 第 9 行');
+  expect(strings('zh').smartConnect).toBe('智能连线');
+  expect(strings('zh').wrapper).toBe('Wrapper');
+  expect(strings('zh').openRtl).toContain('RTL');
+  expect(strings('zh').openYaml).toContain('YAML');
+  expect(strings('zh').promoteTop).toBe('↗ 引出');
+  expect(strings('en').promoteTop).toBe('↗ Top');
+  expect(strings('zh').top_inputs).toBe('TOP INPUTS');
+  expect(strings('zh').top_outputs).toBe('TOP OUTPUTS');
+  expect(strings('zh').top_inouts).toBe('TOP INOUTS');
+  expect(strings('zh').verilatorRunning).toContain('Verilator');
+  expect(busToggleLabel('zh', true)).toBe('总线已折叠');
+});

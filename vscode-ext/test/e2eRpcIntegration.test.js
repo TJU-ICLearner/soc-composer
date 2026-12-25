@@ -1,0 +1,196 @@
+const assert = require("node:assert/strict");
+const { cp, mkdtemp, readFile, rm } = require("node:fs/promises");
+const { tmpdir } = require("node:os");
+const { dirname, join } = require("node:path");
+const { test } = require("node:test");
+const { RpcClient } = require("../out/rpcClient");
+
+const repo = join(__dirname, "../..");
+const python = process.env.SOC_COMPOSER_TEST_PYTHON || process.env.RTL_STITCH_TEST_PYTHON || (process.platform === "win32"
+  ? join(repo, ".venv", "Scripts", "python.exe")
+  : join(repo, ".venv", "bin", "python"));
+
+test("the real Python backend loads, fixes, connects, generates and lints the acceptance design", { timeout: 60_000 }, async (t) => {
+  const workspace = await mkdtemp(join(tmpdir(), "soc-composer-rpc-"));
+  const example = join(workspace, "examples", "acceptance_example");
+  const filePath = join(example, "soc_top.stitch.yaml");
+  await cp(join(repo, "examples", "acceptance_example"), example, { recursive: true });
+  let backendLog = "";
+  const rpc = new RpcClient({ cwd: workspace, pythonPath: python, log: (line) => { backendLog += line; } });
+  t.after(async () => {
+    rpc.dispose();
+    await rm(workspace, { recursive: true, force: true });
+    if (backendLog) t.diagnostic(backendLog);
+  });
+
+  const ping = await rpc.request("ping");
+  assert.equal(ping.ok, true);
+  assert.match(ping.version, /^\d+\.\d+\.\d+/);
+  assert.match(ping.pyslang, /^\d+\.\d+/);
+  assert.match(ping.verilator, /^Verilator 5\.050\b/);
+
+  const { state, yamlText } = await rpc.request("project.load", { filePath });
+  assert.equal(state.protocolVersion, 2);
+  assert.equal(state.stats.ips, 7);
+  assert.equal(state.nodes.filter((node) => node.kind === "ip").length, 7);
+  assert.ok(state.nodes.find((node) => node.id === "u_apb").busGroups.some((group) => group.protocol === "apb"));
+  assert.ok(state.ipTree.some((ip) => ip.instanceNames.includes("u_fifo64")));
+  assert.equal(state.stats.drcErrors, 0);
+  assert.deepEqual(state.drcFindings.map(({ ruleId, severity }) => [ruleId, severity]),
+    Array(3).fill(["FLOATING_OUTPUT", "WARNING"]));
+  const apb = state.edges.find((edge) => edge.targetNode === "u_apb" && edge.isBus);
+  assert.ok(apb.busCount > 1);
+  for (const [index, signal] of apb.signals.entries()) {
+    const member = apb.members[index];
+    const id = `${apb.id}/${apb.connIds[index]}`;
+    assert.ok(yamlText.split("\n")[member.yamlLine - 1].includes(signal));
+    assert.ok(state.lineIndex.yaml[member.yamlLine].includes(id));
+    assert.ok(state.lineIndex.verilog[member.verilogLine].includes(id));
+  }
+
+  const withoutPin = (text, signal) => {
+    assert.ok(text.includes(`  - pin: ${signal}\n`));
+    return text.replace(`  - pin: ${signal}\n`, "");
+  };
+  const text = withoutPin(withoutPin(yamlText, "TOP:pwrite -> u_apb.pwrite"), "TOP:pwdata -> u_apb.pwdata");
+  const update = await rpc.request("project.updateText", { filePath, text });
+  const finding = update.state.drcFindings.find((item) => item.endpoint === "u_apb.pwrite");
+  assert.equal(finding.ruleId, "UNCONNECTED_INPUT");
+  assert.equal(finding.severity, "ERROR");
+  const fix = finding.quickFixes.find((item) => item.action === "tie_off_0");
+  assert.ok(fix);
+  const fixed = await rpc.request("project.applyQuickFix", { filePath, text, action: fix.action, endpoint: fix.endpoint });
+  assert.notEqual(fixed.yamlText, text);
+  assert.equal(fixed.state.stats.drcErrors, update.state.stats.drcErrors - 1);
+  assert.ok(fixed.state.drcFindings.length < update.state.drcFindings.length);
+
+  const link = { filePath, text: fixed.yamlText, source: "TOP:paddr", target: "u_apb.pwdata" };
+  const prompt = await rpc.request("project.connect", link);
+  assert.deepEqual(prompt, {
+    needsWidthMapping: true, source: link.source, target: link.target, sourceWidth: 8, targetWidth: 32,
+    allowedMappings: ["EXTEND_ZERO", "EXTEND_SIGN", "EXTEND_CUSTOM"],
+  });
+  const connected = await rpc.request("project.connect", { ...link, widthMapping: "EXTEND_ZERO", bundleBuses: false });
+  assert.equal(connected.needsWidthMapping, false);
+  assert.notEqual(connected.yamlText, fixed.yamlText);
+  assert.equal(connected.state.stats.drcErrors, 0);
+  assert.ok(connected.state.edges.some((edge) => edge.targetEndpoint === link.target && edge.widthMapping === "EXTEND_ZERO"));
+
+  const smart = await rpc.request("project.smartConnect", {
+    filePath, text: withoutPin(connected.yamlText, "TOP:paddr -> u_apb.paddr"),
+  });
+  assert.ok(smart.connectedCount >= 1);
+  assert.equal(smart.state.stats.drcErrors, 0);
+  assert.match(smart.yamlText, /TOP:paddr -> u_apb\.paddr/);
+
+  const generated = await rpc.request("project.generateWrapper", { filePath, text: yamlText });
+  assert.equal(dirname(generated.outputPath), dirname(state.yamlPath));
+  assert.equal(generated.outputPath, state.wrapperPath);
+  assert.equal(generated.wrapperCode, state.wrapperCode);
+  assert.equal(await readFile(generated.outputPath, "utf8"), generated.wrapperCode);
+  const lint = await rpc.request("project.runVerilator", { filePath, text: yamlText });
+  assert.equal(lint.available, true);
+  assert.equal(lint.passed, true, lint.stderr);
+  assert.equal(lint.exitCode, 0);
+  assert.equal(lint.version, ping.verilator);
+  assert.equal(await readFile(filePath, "utf8"), yamlText);
+});
+
+test("the real Python backend loads subsys_demo hierarchy, lints with Verilator 5.050, and round-trips timer_ip + top ports + wrapper sync", { timeout: 90_000 }, async (t) => {
+  const workspace = await mkdtemp(join(tmpdir(), "soc-composer-subsys-"));
+  const subsys = join(workspace, "examples", "subsys_demo");
+  const filePath = join(subsys, "peri_subsys_top.stitch.yaml");
+  await cp(join(repo, "examples", "subsys_demo"), subsys, { recursive: true });
+  let backendLog = "";
+  const rpc = new RpcClient({ cwd: workspace, pythonPath: python, log: (line) => { backendLog += line; } });
+  t.after(async () => {
+    rpc.dispose();
+    await rm(workspace, { recursive: true, force: true });
+    if (backendLog) t.diagnostic(backendLog);
+  });
+
+  const scan = await rpc.request("workspace.scan", { workspaceRoot: workspace });
+  assert.ok(scan.projects.some((path) => path.endsWith("peri_subsys_top.stitch.yaml")));
+
+  const { state, yamlText } = await rpc.request("project.load", { filePath });
+  assert.equal(state.protocolVersion, 2);
+  assert.equal(state.designHierarchy.topModule, "peri_subsys_top");
+  assert.equal(state.designHierarchy.instances.length, 6);
+  assert.equal(state.stats.ips, 6);
+  assert.equal(state.stats.drcErrors, 0);
+  assert.equal(state.stats.drcWarnings, 0);
+
+  const dma = state.designHierarchy.instances.find((item) => item.instance === "u_dma");
+  assert.ok(dma, "expected u_dma instance in designHierarchy");
+  const fifo = dma.children.find((child) => child.instance === "u_fifo");
+  assert.ok(fifo, "expected u_dma -> u_fifo child");
+  const mem = fifo.children.find((child) => child.instance === "u_mem");
+  assert.ok(mem, "expected u_dma -> u_fifo -> u_mem 3-level hierarchy");
+
+  const lint = await rpc.request("project.runVerilator", { filePath, text: yamlText });
+  assert.equal(lint.available, true);
+  assert.equal(lint.passed, true, lint.stderr);
+  assert.equal(lint.exitCode, 0);
+  assert.match(lint.version, /^Verilator 5\.050\b/);
+
+  // Strip the pre-declared timer_ip package so project.addIp exercises a real import from filelist.f.
+  const withoutTimerPkg = yamlText.replace(/\npackages:\n  timer_ip:\n    from: ip\/timer_ip\/filelist\.f\n    top: timer_top\n/, "\n");
+  assert.notEqual(withoutTimerPkg, yamlText);
+
+  const added = await rpc.request("project.addIp", {
+    filePath,
+    text: withoutTimerPkg,
+    sourcePath: join(subsys, "ip", "timer_ip", "filelist.f"),
+  });
+  assert.ok(added.state.ipTree.some((ip) => ip.topModule === "timer_top" && !ip.inCanvas));
+
+  const instantiated = await rpc.request("project.instantiateIp", {
+    filePath,
+    text: added.yamlText,
+    moduleName: "timer_top",
+    instanceName: "u_timer",
+  });
+  assert.equal(instantiated.state.designHierarchy.instances.length, 7);
+  const timerInst = instantiated.state.designHierarchy.instances.find((item) => item.instance === "u_timer");
+  assert.ok(timerInst);
+  assert.ok(timerInst.children.some((child) => child.instance === "u_cnt"));
+
+  const promoted = await rpc.request("project.promoteToTop", {
+    filePath,
+    text: instantiated.yamlText,
+    endpoint: "u_timer.timer_irq",
+  });
+  assert.equal(promoted.topPortName, "timer_irq");
+  assert.ok(promoted.state.designHierarchy.topPorts.some((port) => port.name === "timer_irq"));
+
+  const renamed = await rpc.request("project.renameTopPort", {
+    filePath,
+    text: promoted.yamlText,
+    oldName: "timer_irq",
+    newName: "timer0_irq",
+  });
+  assert.ok(renamed.state.designHierarchy.topPorts.some((port) => port.name === "timer0_irq"));
+  assert.ok(!renamed.state.designHierarchy.topPorts.some((port) => port.name === "timer_irq"));
+
+  const removed = await rpc.request("project.removeTopPort", {
+    filePath,
+    text: renamed.yamlText,
+    portName: "timer0_irq",
+  });
+  assert.ok(!removed.state.designHierarchy.topPorts.some((port) => port.name === "timer0_irq"));
+
+  // Round-trip syncFromWrapper on the clean peri_subsys_top wrapper by renaming dma_irq -> dma_done_irq in RTL.
+  const modifiedWrapper = state.wrapperCode
+    .replace(/output logic(\s+)dma_irq,/, "output logic$1dma_done_irq,")
+    .replace(/\.dma_irq(\s+)\(dma_irq\)/, ".dma_irq$1(dma_done_irq)");
+  assert.notEqual(modifiedWrapper, state.wrapperCode);
+  const synced = await rpc.request("project.syncFromWrapper", {
+    filePath,
+    text: yamlText,
+    wrapperText: modifiedWrapper,
+  });
+  assert.ok(synced.state.designHierarchy.topPorts.some((port) => port.name === "dma_done_irq"));
+  assert.ok(!synced.state.designHierarchy.topPorts.some((port) => port.name === "dma_irq"));
+  assert.equal(synced.state.stats.drcErrors, 0);
+  assert.equal(synced.state.stats.drcWarnings, 0);
+});

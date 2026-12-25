@@ -1,0 +1,76 @@
+# APB pages: DMA 0x0000, UART 0x0100, SPI and GPIO 0x0200.
+# Drive the APB slave in the divided system clock domain.
+top: peri_subsys_top
+language: sv
+ansi: true
+output: peri_subsys_top.sv
+
+packages:
+  timer_ip:
+    from: ip/timer_ip/filelist.f
+    top: timer_top
+
+ips:
+  u_clk_rst:
+    from: ip/clk_rst_unit/filelist.f
+    top: clk_rst_top
+  u_apb_xbar:
+    from: ip/apb_interconnect/filelist.f
+    top: apb_xbar
+  u_dma:
+    from: ip/dma_engine/filelist.f
+    top: dma_top
+  u_uart:
+    from: ip/uart_ip/filelist.f
+    top: uart_top
+    params:
+      CLKS_PER_BIT: 8
+  u_spi:
+    from: ip/spi_ip/filelist.f
+    top: spi_top
+  u_sram:
+    from: ip/sram_bank/filelist.f
+    top: sram_bank_top
+
+top_ports:
+  - {name: clk_in, dir: INPUT, width: 1}
+  - {name: arst_n, dir: INPUT, width: 1}
+  - {name: paddr, dir: INPUT, width: 16}
+  - {name: psel, dir: INPUT, width: 1}
+  - {name: penable, dir: INPUT, width: 1}
+  - {name: pwrite, dir: INPUT, width: 1}
+  - {name: pwdata, dir: INPUT, width: 32}
+  - {name: prdata, dir: OUTPUT, width: 32}
+  - {name: pready, dir: OUTPUT, width: 1}
+  - {name: pslverr, dir: OUTPUT, width: 1}
+  - {name: uart_tx, dir: OUTPUT, width: 1}
+  - {name: uart_rx, dir: INPUT, width: 1}
+  - {name: uart_irq, dir: OUTPUT, width: 1}
+  - {name: spi_sclk, dir: OUTPUT, width: 1}
+  - {name: spi_mosi, dir: OUTPUT, width: 1}
+  - {name: spi_miso, dir: INPUT, width: 1}
+  - {name: spi_cs_n, dir: OUTPUT, width: 1}
+  - {name: dma_irq, dir: OUTPUT, width: 1}
+  - {name: gpio_io, dir: INOUT, width: 4}
+
+connect:
+  - pin: TOP:clk_in -> u_clk_rst.clk_in
+  - pin: TOP:arst_n -> u_clk_rst.arst_n
+  - clk: u_clk_rst.sys_clk -> [u_apb_xbar.sys_clk, u_dma.sys_clk, u_uart.sys_clk, u_spi.sys_clk, u_sram.sys_clk]
+  - rst: u_clk_rst.sys_rst_n -> [u_apb_xbar.sys_rst_n, u_dma.sys_rst_n, u_uart.sys_rst_n, u_spi.sys_rst_n, u_sram.sys_rst_n]
+  - bus: TOP:apb <-> u_apb_xbar.apb
+  - bus: u_apb_xbar.m0 <-> u_dma.apb
+  - bus: u_apb_xbar.m1 <-> u_uart.apb
+  - bus: u_apb_xbar.m2 <-> u_spi.apb
+  - bus: u_dma.mem <-> u_sram.mem
+  - pin: u_uart.uart_tx -> TOP:uart_tx
+  - pin: TOP:uart_rx -> u_uart.uart_rx
+  - pin: u_uart.uart_irq -> TOP:uart_irq
+  - pin: u_spi.spi_sclk -> TOP:spi_sclk
+  - pin: u_spi.spi_mosi -> TOP:spi_mosi
+  - pin: TOP:spi_miso -> u_spi.spi_miso
+  - pin: u_spi.spi_cs_n -> TOP:spi_cs_n
+  - pin: u_dma.dma_irq -> TOP:dma_irq
+  - inout: TOP:gpio_io <-> u_spi.gpio_io
+
+waivers: []

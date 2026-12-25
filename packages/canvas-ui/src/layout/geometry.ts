@@ -1,0 +1,113 @@
+import type { BusGroup, CanvasEdge, CanvasNode, PinPort } from '../types';
+
+export const CARD_WIDTH = 254;
+export const HEADER_HEIGHT = 59;
+export const BOUNDARY_WIDTH = 206;
+export const BOUNDARY_HEADER_HEIGHT = 43;
+export const GROUP_HEIGHT = 30;
+export const PIN_HEIGHT = 27;
+export const CARD_BOTTOM = 8;
+export const NODE_GAP = 40;
+export const LAYER_GAP = 118;
+
+export type OpenGroups = ReadonlySet<string>;
+export type Point = { x: number; y: number };
+
+export function groupKey(node: CanvasNode, group: BusGroup) {
+  return `${node.id}/${group.id}`;
+}
+
+export function isIndividualGroup(group: BusGroup) {
+  return group.pins.length === 1 && group.id === group.pins[0].endpoint;
+}
+
+export function layoutGroups(node: CanvasNode): (BusGroup & { overflow?: true })[] {
+  if (node.kind === 'ip') return node.busGroups;
+  const singlePins = node.busGroups.filter(isIndividualGroup);
+  const excess = singlePins.slice(12);
+  if (!excess.length) return node.busGroups;
+  const hidden = new Set(excess);
+  return [...node.busGroups.filter((group) => !hidden.has(group)), {
+    id: '::misc', label: 'Misc Ports', protocol: '', side: excess[0].side,
+    count: excess.length, pins: excess.map((group) => group.pins[0]), overflow: true,
+  }];
+}
+
+export function pinSide(node: CanvasNode, group: BusGroup, pin: PinPort) {
+  if (node.kind === 'top_inputs') return 'right';
+  if (node.kind === 'top_outputs') return 'left';
+  if (pin.direction === 'INOUT') {
+    return group.id === '::misc' ? node.busGroups.find((item) => item.id === pin.endpoint)?.side ?? group.side : group.side;
+  }
+  return pin.direction === 'OUTPUT' ? 'right' : 'left';
+}
+
+export function sockets(node: CanvasNode, group: BusGroup) {
+  const ports = [{ id: group.id, side: group.side, endpoint: group.id }];
+  const otherSide = group.side === 'left' ? 'right' : 'left';
+  const opposite = (group as BusGroup & { oppositeId?: string }).oppositeId;
+  if (group.pins.some((pin) => pinSide(node, group, pin) === otherSide)) {
+    ports.push({ id: opposite ?? `${group.id}::opposite`, side: otherSide, endpoint: opposite ?? group.id });
+  }
+  return ports;
+}
+
+export function nodeGeometry(node: CanvasNode, open: OpenGroups) {
+  const ports: { id: string; side: BusGroup['side']; y: number }[] = [];
+  const isIp = node.kind === 'ip';
+  let y = isIp ? HEADER_HEIGHT : BOUNDARY_HEADER_HEIGHT;
+  for (const group of layoutGroups(node)) {
+    if (isIndividualGroup(group)) {
+      const pin = group.pins[0];
+      ports.push({ id: pin.endpoint, side: pinSide(node, group, pin), y: y + PIN_HEIGHT / 2 });
+      y += PIN_HEIGHT;
+      continue;
+    }
+    const expanded = open.has(groupKey(node, group));
+    if (!group.overflow) {
+      ports.push(...sockets(node, group).map((socket) => ({ ...socket, y: y + GROUP_HEIGHT / 2 })));
+    } else if (!expanded) {
+      // Collapsed overflow pins share a row while retaining their individual wire IDs.
+      ports.push(...group.pins.map((pin) => ({ id: pin.endpoint, side: pinSide(node, group, pin), y: y + GROUP_HEIGHT / 2 })));
+    }
+    y += GROUP_HEIGHT;
+    if (!expanded) continue;
+    for (const pin of group.pins) {
+      ports.push({ id: pin.endpoint, side: pinSide(node, group, pin), y: y + PIN_HEIGHT / 2 });
+      y += PIN_HEIGHT;
+    }
+  }
+  return { width: isIp ? CARD_WIDTH : BOUNDARY_WIDTH, height: y + CARD_BOTTOM, ports };
+}
+
+function resolveHandle(node: CanvasNode, handle: string, endpoint: string, open: OpenGroups, bundled: boolean) {
+  const group = node.busGroups.find((candidate) =>
+    sockets(node, candidate).some((socket) => socket.id === handle) ||
+      candidate.pins.some((pin) => pin.endpoint === endpoint || pin.endpoint === handle),
+  );
+  if (!group) return handle;
+  if (isIndividualGroup(group)) return group.pins[0].endpoint;
+  const pin = group.pins.find((candidate) => candidate.endpoint === endpoint || candidate.endpoint === handle);
+  if (pin && !bundled && open.has(groupKey(node, group))) return pin.endpoint;
+  const side = pin ? pinSide(node, group, pin) : group.side;
+  return sockets(node, group).find((socket) => socket.side === side)?.id ?? group.id;
+}
+
+export function visibleEdges<Edge extends CanvasEdge>(nodes: CanvasNode[], edges: Edge[], open: OpenGroups): (Edge & { protocol: string })[] {
+  const byId = new Map(nodes.map((node) => [node.id, node]));
+  return edges.flatMap((edge) => {
+    const source = byId.get(edge.sourceNode);
+    const target = byId.get(edge.targetNode);
+    if (!source || !target) return [];
+    const sourceGroup = source.busGroups.find((group) => group.pins.some((pin) => pin.endpoint === edge.sourceEndpoint));
+    const targetGroup = target.busGroups.find((group) => group.pins.some((pin) => pin.endpoint === edge.targetEndpoint));
+    const protocol = sourceGroup?.protocol || targetGroup?.protocol || 'BUS';
+    return [{
+      ...edge,
+      protocol,
+      label: edge.isBus ? `${protocol.toUpperCase().split(/[_:]/)[0]} · ${edge.busCount}` : edge.label,
+      sourceHandle: resolveHandle(source, edge.sourceHandle, edge.sourceEndpoint, open, edge.isBus),
+      targetHandle: resolveHandle(target, edge.targetHandle, edge.targetEndpoint, open, edge.isBus),
+    }];
+  });
+}

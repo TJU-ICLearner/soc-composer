@@ -1,0 +1,295 @@
+export type Language = 'en' | 'zh';
+export type FileKind = 'yaml' | 'verilog';
+export type CanvasTheme = 'light' | 'dark';
+export type ThemeSetting = 'auto' | CanvasTheme;
+
+export interface PinPort {
+  endpoint: string;
+  portName: string;
+  direction: 'INPUT' | 'OUTPUT' | 'INOUT';
+  width: number | null;
+  range: string;
+  connected: boolean;
+  tieOff: string;
+  stale: boolean;
+  hasError: boolean;
+  hasWarning: boolean;
+  yamlLine: number | null;
+  verilogLine: number | null;
+}
+
+export interface BusGroup {
+  id: string;
+  label: string;
+  protocol: string;
+  side: 'left' | 'right';
+  count: number;
+  pins: PinPort[];
+}
+
+export interface CanvasNode {
+  id: string;
+  kind: 'top_input' | 'top_inout' | 'top_output' | 'ip';
+  title: string;
+  subtitle: string;
+  params: Record<string, string>;
+  yamlLine: number | null;
+  verilogLine: number | null;
+  sourceFile: string;
+  sourceLine: number | null;
+  hasError: boolean;
+  hasWarning: boolean;
+  busGroups: BusGroup[];
+}
+
+export interface CanvasEdge {
+  id: string;
+  netId: string;
+  netName: string;
+  sourceNode: string;
+  sourceHandle: string;
+  targetNode: string;
+  targetHandle: string;
+  sourceEndpoint: string;
+  targetEndpoint: string;
+  isBus: boolean;
+  busCount: number;
+  label: string;
+  signals: string[];
+  connIds: string[];
+  members?: Pick<CanvasEdge, 'yamlLine' | 'verilogLine' | 'widthMapping' | 'mappingLabel'>[];
+  widthMapping: string;
+  mappingLabel: string;
+  isInout: boolean;
+  isStale: boolean;
+  hasError: boolean;
+  hasWarning: boolean;
+  yamlLine: number | null;
+  verilogLine: number | null;
+}
+
+export interface CanvasState {
+  protocolVersion: 2;
+  topModule: string;
+  language: string;
+  yamlPath: string;
+  wrapperPath: string;
+  wrapperCode: string;
+  stats: {
+    ips: number;
+    modules: number;
+    connections: number;
+    topPorts: number;
+    drcErrors: number;
+    drcWarnings: number;
+  };
+  ipTree: IpTreeEntry[];
+  designHierarchy?: DesignHierarchy;
+  nodes: CanvasNode[];
+  edges: CanvasEdge[];
+  drcFindings: DrcFinding[];
+  lineIndex: { yaml: Record<string, string[]>; verilog: Record<string, string[]> };
+}
+
+export interface IpTreeEntry {
+  kind: 'ip_package';
+  id: string;
+  label: string;
+  sourcePath: string;
+  topModule: string;
+  inCanvas: boolean;
+  instanceNames: string[];
+  hierarchy: HierarchyNode[];
+}
+
+export interface HierarchyNode {
+  instance: string;
+  module: string;
+  ports: number;
+  params: Record<string, string>;
+  sourceFile: string;
+  sourceLine: number;
+  isBlackbox: boolean;
+  children: HierarchyNode[];
+}
+
+export interface TopPortTreeEntry {
+  endpoint: string;
+  name: string;
+  direction: 'INPUT' | 'OUTPUT' | 'INOUT';
+  width: number | null;
+  range: string;
+  verilogLine: number;
+  yamlLine: number;
+}
+
+export interface InstanceHierarchyEntry {
+  instance: string;
+  module: string;
+  ipPackage: string;
+  ports: number;
+  params: Record<string, string>;
+  wrapperLine: number;
+  yamlLine: number;
+  sourceFile: string;
+  sourceLine: number;
+  children: HierarchyNode[];
+}
+
+export interface DesignHierarchy {
+  topModule: string;
+  wrapperFile: string;
+  wrapperLine: number;
+  topPorts: TopPortTreeEntry[];
+  instances: InstanceHierarchyEntry[];
+}
+
+export interface DrcFinding {
+  ruleId: string;
+  severity: 'ERROR' | 'WARNING' | 'INFO';
+  instance: string;
+  port: string;
+  endpoint: string;
+  net: string;
+  description: string;
+  rtlFile: string;
+  rtlLine: number;
+  yamlLine: number;
+  verilogLine: number;
+  waived: boolean;
+  quickFixes: QuickFix[];
+}
+
+export interface QuickFix {
+  id: string;
+  action: 'export_to_top' | 'import_from_top' | 'tie_off_0' | 'waive';
+  title: string;
+  endpoint: string;
+  ruleId?: string;
+}
+
+export interface WidthMismatchPrompt {
+  source: string;
+  target: string;
+  sourceWidth: number;
+  targetWidth: number;
+  allowedMappings: string[];
+  screenX: number;
+  screenY: number;
+}
+
+export type ConnectMessage = {
+  type: 'connect';
+  source: string;
+  target: string;
+  isBus?: boolean;
+  widthMapping?: string;
+  msb?: number | null;
+  lsb?: number | null;
+  customPad?: string;
+  replaceExisting?: boolean;
+};
+
+export type HostMessage =
+  | { type: 'ready' }
+  | { type: 'revealSource'; file: FileKind | 'rtl'; path?: string; line: number }
+  | ConnectMessage
+  | { type: 'disconnect'; connIds?: string[]; endpoint?: string }
+  | { type: 'smartConnect' }
+  | { type: 'promoteToTop'; endpoint: string; portName?: string }
+  | { type: 'renameTopPort'; oldName: string; newName: string }
+  | { type: 'removeTopPort'; portName: string }
+  | { type: 'toggleTheme'; theme: CanvasTheme }
+  | { type: 'openYaml' }
+  | { type: 'toggleBundle'; bundleBuses: boolean }
+  | { type: 'runVerilator' }
+  | { type: 'applyQuickFix'; action: string; endpoint: string; ruleId?: string }
+  | { type: 'toggleLanguage'; language: Language };
+
+export type VerilatorResult = { type: 'verilatorResult'; passed: boolean; walltimeMs?: number; message: string };
+
+export type CanvasMessage =
+  | { type: 'state'; state: CanvasState; language?: Language; bundleBuses?: boolean; theme: CanvasTheme }
+  | { type: 'cursorChanged'; fileKind: FileKind; line: number }
+  | { type: 'themeChanged'; theme: CanvasTheme }
+  | { type: 'widthMismatch'; prompt: WidthMismatchPrompt }
+  | VerilatorResult
+  | { type: 'languageChanged'; language: Language };
+
+export interface ProjectResult {
+  state: CanvasState;
+  yamlText: string;
+}
+
+export type WidthMismatchResult = Omit<WidthMismatchPrompt, 'screenX' | 'screenY'> & { needsWidthMapping: true };
+
+export interface WorkspaceScanResult {
+  projects: string[];
+  filelists: string[];
+}
+
+interface ProjectSource {
+  filePath: string;
+  text?: string;
+}
+
+interface ProjectParams extends ProjectSource {
+  bundleBuses?: boolean;
+}
+
+export interface RpcMethods {
+  ping: { params: undefined; result: { ok: boolean; version: string; pyslang: string; verilator: string } };
+  'workspace.scan': { params: { workspaceRoot: string }; result: WorkspaceScanResult };
+  'project.load': { params: ProjectParams; result: ProjectResult };
+  'project.updateText': { params: ProjectParams & { text: string }; result: ProjectResult };
+  'project.syncFromWrapper': {
+    params: ProjectParams & { wrapperText: string; text: string };
+    result: ProjectResult;
+  };
+  'project.promoteToTop': { params: ProjectParams & { endpoint: string; portName?: string }; result: ProjectResult };
+  'project.renameTopPort': { params: ProjectParams & { oldName: string; newName: string }; result: ProjectResult };
+  'project.removeTopPort': { params: ProjectParams & { portName: string }; result: ProjectResult };
+  'project.addIp': {
+    params: ProjectParams & { sourcePath: string; ipName?: string; autoInstantiate?: boolean };
+    result: ProjectResult;
+  };
+  'project.instantiateIp': {
+    params: ProjectParams & { moduleName: string; instanceName?: string; params?: Record<string, string> };
+    result: ProjectResult;
+  };
+  'project.connect': {
+    params: ProjectParams & Omit<ConnectMessage, 'type'>;
+    result: (ProjectResult & { needsWidthMapping: false }) | WidthMismatchResult;
+  };
+  'project.disconnect': {
+    params: ProjectParams & { connIds?: string[]; endpoint?: string };
+    result: ProjectResult;
+  };
+  'project.applyQuickFix': {
+    params: ProjectParams & { action: QuickFix['action']; endpoint: string; ruleId?: string; reason?: string };
+    result: ProjectResult;
+  };
+  'project.smartConnect': {
+    params: ProjectParams & { mode?: 'auto' | 'clk-rst' | 'exact' | 'bus'; dryRun?: boolean };
+    result: ProjectResult & { connectedCount: number; planSummary: string };
+  };
+  'project.generateWrapper': {
+    params: ProjectSource & { outputPath?: string; language?: string; ansiStyle?: boolean; force?: boolean };
+    result: { outputPath: string; wrapperCode: string };
+  };
+  'project.runVerilator': {
+    params: ProjectSource & { language?: string };
+    result: { available: boolean; passed: boolean; exitCode: number | null; walltimeMs: number; version: string; message: string; stderr: string };
+  };
+  'project.reverseImport': {
+    params: { sources: string[]; topModule: string; outputYamlPath: string; bundleBuses?: boolean };
+    result: ProjectResult & { report: Record<string, unknown> };
+  };
+}
+
+export interface RpcRequest<M extends keyof RpcMethods> {
+  jsonrpc: '2.0';
+  id: number;
+  method: M;
+  params?: RpcMethods[M]['params'];
+}

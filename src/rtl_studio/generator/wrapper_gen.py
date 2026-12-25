@@ -1,0 +1,310 @@
+"""Generate structural Verilog-2001 and SystemVerilog wrappers."""
+
+import os
+import re
+from dataclasses import dataclass
+from datetime import datetime
+from itertools import count
+from pathlib import Path
+
+from rtl_studio.checker.drc import DrcChecker, DrcReport
+from rtl_studio.core.models import NetType, PortDirection, WidthMapping, make_inst_ref, make_top_ref
+from rtl_studio.core.naming import is_valid_identifier, sanitize_identifier
+from rtl_studio.core.width_mapping import render_mapping_expression
+
+
+@dataclass
+class GenerationOptions:
+    top_module_name: str = ""
+    language: str = "verilog"
+    ansi_style: bool = True
+    emit_header: bool = True
+    include_drc_status: bool = True
+    force: bool = False
+    project_label: str = ""
+
+    @classmethod
+    def from_project(cls, project):
+        settings = project.settings
+        return cls(
+            top_module_name=settings.top_module_name,
+            language=settings.wrapper_language,
+            ansi_style=settings.ansi_style,
+            emit_header=settings.generator_options.get("emit_header", True),
+            include_drc_status=settings.generator_options.get("include_drc_status", True),
+        )
+
+
+class DrcBlockedError(ValueError):
+    def __init__(self, report: DrcReport):
+        self.report = report
+        super().__init__(f"DRC blocked wrapper generation ({report.error_count} error(s))")
+
+
+def _normalize_language(language):
+    if language == "systemverilog":
+        return "sv"
+    if language not in ("verilog", "sv"):
+        raise ValueError(f"Unsupported wrapper language: {language!r}")
+    return language
+
+
+def normalize_output_path(path, language) -> Path:
+    extension = ".v" if _normalize_language(language) == "verilog" else ".sv"
+    return Path(path).with_suffix(extension)
+
+
+def _top_name(project, requested=None):
+    top = requested or project.settings.top_module_name
+    if not is_valid_identifier(top) and top.upper() != "TOP":
+        raise ValueError(f"Invalid top module name: {top!r}")
+    return top
+
+
+def _range(width):
+    if width is None or width <= 1:
+        return ""
+    # Internal nets and width mappings use normalized zero-based bit positions.
+    return f"[{width - 1}:0]"
+
+
+def _net_order(net):
+    suffix = re.search(r"[0-9]+$", net.net_id)
+    return (suffix is None, int(suffix[0]) if suffix else 0, net.net_id)
+
+
+def _clean_comment(value):
+    return " ".join(str(value).splitlines())
+
+
+def _header(project, options, report, top, language):
+    if not options.emit_header and report.passed:
+        return []
+    language_label = "Verilog-2001" if language == "verilog" else "SystemVerilog"
+    label = _clean_comment(options.project_label or project.project_name)
+    result = [
+        "// RTL Integration Studio",
+        f"// Top module  : {top}",
+        f"// Language    : {language_label}",
+        f"// Project     : {label}",
+        f"// Generated   : {datetime.now().isoformat(timespec='seconds')}",
+    ]
+    if report.error_count:
+        result.extend([
+            f"// DRC STATUS : NOT PASSED - {report.error_count} error(s) remain - FORCE GENERATED WRAPPER",
+            "// WARNING: DRC NOT PASSED - THIS WRAPPER WAS FORCE GENERATED WITH UNRESOLVED DRC ERRORS",
+        ])
+    elif options.include_drc_status:
+        result.append(f"// DRC STATUS : PASSED (0 error(s), {report.warning_count} warning(s))")
+    return result + [""]
+
+
+def _port_lines(ports, language):
+    rows = [
+        (
+            port.direction.lower(),
+            "wire" if language == "verilog" or port.direction == PortDirection.INOUT else "logic",
+            "signed" if port.signed else "",
+            _range(port.width),
+            port.port_name,
+        )
+        for port in ports
+    ]
+    widths = [max(map(len, column)) for column in zip(*rows)] if rows else []
+    return [
+        " ".join(value.ljust(width) for value, width in zip(row[:-1], widths) if width) + " " + row[-1]
+        for row in rows
+    ]
+
+
+def _named_lines(items):
+    max_width = max((len(name) for name, _ in items), default=0)
+    return ",\n".join(f"        .{name:<{max_width}} ({expr})" for name, expr in items)
+
+
+class WrapperGenerator:
+    @staticmethod
+    def generate(project, options=None, drc_report=None, *, allow_blocked_preview=False) -> str:
+        options = options if options is not None else GenerationOptions.from_project(project)
+        report = drc_report if drc_report is not None else DrcChecker.run(project)
+        if not report.passed and not (options.force or allow_blocked_preview):
+            raise DrcBlockedError(report)
+        top = _top_name(project, options.top_module_name)
+        language = _normalize_language(options.language)
+        layout = _WrapperLayout(project, language)
+        lines = _header(project, options, report, top, language)
+        top_ports = sorted(project.top_ports.values(), key=lambda port: port.order)
+        declarations = _port_lines(top_ports, language)
+        if not top_ports:
+            lines.append(f"module {top} ();")
+        elif options.ansi_style:
+            lines.extend([f"module {top} (", ",\n".join(f"    {line}" for line in declarations), ");"])
+        else:
+            lines.extend([
+                f"module {top} (",
+                ",\n".join(f"    {port.port_name}" for port in top_ports),
+                ");",
+                *(f"    {line};" for line in declarations),
+            ])
+        for section in (layout.declarations, layout.assignments(), layout.instances()):
+            if section:
+                lines.extend(["", *section])
+        return "\n".join([*lines, "", "endmodule", ""])
+
+    @classmethod
+    def preview(cls, project, options=None, drc_report=None) -> str:
+        return cls.generate(project, options, drc_report, allow_blocked_preview=True)
+
+    @classmethod
+    def save(cls, project, path, options=None, drc_report=None) -> Path:
+        options = options if options is not None else GenerationOptions.from_project(project)
+        code = cls.generate(project, options, drc_report)
+        target = normalize_output_path(path, options.language)
+        imported = {
+            *(Path(file).resolve() for file in project.ordered_rtl_files()),
+            *(Path(file).resolve() for file in project.source_fingerprints),
+            *(Path(module.source_file).resolve() for module in project.modules.values() if module.source_file),
+        }
+        if target.resolve() in imported:
+            raise ValueError(f"Wrapper output would overwrite imported RTL: {target}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temporary = target.with_name(f"{target.name}.tmp")
+        with temporary.open("x", encoding="utf-8") as stream:
+            try:
+                stream.write(code)
+                stream.flush()
+                os.fsync(stream.fileno())
+                os.replace(temporary, target)
+            except BaseException:
+                temporary.unlink(missing_ok=True)
+                raise
+        return target
+
+
+class _WrapperLayout:
+    def __init__(self, project, language):
+        self.project = project
+        self.net_names = {}
+        self.declarations = []
+        self.by_driver = {}
+        self.by_sink = {}
+        self.by_inout = {}
+        self.top_aliases = []
+        used = set(project.top_ports) | set(project.instances)
+        by_net = {}
+        for conn in project.connections.values():
+            by_net.setdefault(conn.net_id, []).append(conn)
+            if project.get_endpoint(conn.source) is not None:
+                self.by_sink.setdefault(conn.destination, conn)
+        for net in sorted(project.nets.values(), key=_net_order):
+            connections = by_net.get(net.net_id, [])
+            if net.net_type == NetType.NORMAL and not net.sinks and not connections:
+                continue
+            name = self._existing_port(net, connections)
+            if not name:
+                base = sanitize_identifier(net.net_name)
+                name = base
+                for number in count(2):
+                    if name not in used:
+                        break
+                    name = f"{base}_{number}"
+                used.add(name)
+                kind = "wire" if language == "verilog" or net.net_type == NetType.INOUT else "logic"
+                parts = [kind, "signed" if net.signed else "", _range(net.width), name]
+                self.declarations.append("    " + " ".join(part for part in parts if part) + ";")
+            self.net_names[net.net_id] = name
+            if net.net_type == NetType.INOUT:
+                for ref in net.inout_members:
+                    self.by_inout.setdefault(ref, name)
+            elif net.driver:
+                self.by_driver.setdefault(net.driver, name)
+
+    def _existing_port(self, net, connections):
+        if net.net_type == NetType.INOUT:
+            top_members = [
+                name for name, port in self.project.top_ports.items()
+                if port.direction == PortDirection.INOUT and make_top_ref(name) in net.inout_members
+            ]
+            if not top_members:
+                return ""
+            primary = net.net_name if net.net_name in top_members else top_members[0]
+            for name in top_members:
+                if name != primary:
+                    self.top_aliases.append((name, primary, self.project.top_ports[name].width))
+            return primary
+        driver = self.project.get_endpoint(net.driver)
+        if driver is None:
+            return ""
+        if net.driver.startswith("TOP:"):
+            return driver.port_name if driver.direction == PortDirection.INPUT else ""
+        if driver.direction != PortDirection.OUTPUT:
+            return ""
+        for conn in connections:
+            if conn.source != net.driver or conn.destination != make_top_ref(net.net_name):
+                continue
+            target = self.project.get_endpoint(conn.destination)
+            if (
+                target is not None and target.direction == PortDirection.OUTPUT
+                and conn.width_mapping == WidthMapping.FULL
+                and target.width == driver.width == net.width and target.signed == driver.signed == net.signed
+            ):
+                return target.port_name
+        return ""
+
+    def _expression(self, conn, target):
+        source = self.project.get_endpoint(conn.source)
+        name = self.net_names.get(conn.net_id)
+        if name is None or source is None or not source.type_ok or not target.type_ok:
+            return ""
+        try:
+            return render_mapping_expression(
+                name, conn.width_mapping, source.width, target.width,
+                conn.mapping_msb, conn.mapping_lsb, conn.mapping_custom,
+            )
+        except ValueError:
+            return ""
+
+    def assignments(self):
+        lines = []
+        for name, port in sorted(self.project.top_ports.items()):
+            if port.direction != PortDirection.OUTPUT:
+                continue
+            conn = self.by_sink.get(make_top_ref(name))
+            if conn is not None:
+                expression = self._expression(conn, port)
+                if expression and expression != name:
+                    lines.append(f"    assign {name} = {expression};")
+        for name, primary, width in sorted(self.top_aliases):
+            for index in range(width):
+                suffix = f"[{index}]" if width > 1 else ""
+                lines.append(f"    tran ({name}{suffix}, {primary}{suffix});")
+        return lines
+
+    def instances(self):
+        blocks = []
+        for instance in self.project.instances.values():
+            ports = []
+            for port in sorted(instance.resolved_ports, key=lambda port: port.declaration_order):
+                ref = make_inst_ref(instance.instance_name, port.port_name)
+                if port.direction == PortDirection.INPUT:
+                    conn = self.by_sink.get(ref)
+                    expression = self.project.tie_offs.get(ref, "")
+                    if not expression and conn is not None:
+                        expression = self._expression(conn, port)
+                elif port.direction == PortDirection.OUTPUT:
+                    expression = self.by_driver.get(ref, "")
+                else:
+                    expression = self.by_inout.get(ref, "")
+                ports.append((port.port_name, expression))
+
+            module = self.project.modules.get(instance.module_name)
+            params = instance.parameter_overrides
+            param_names = [param.name for param in module.parameters if param.name in params] if module else []
+            param_names.extend(sorted(params.keys() - set(param_names)))
+            declaration = f"    {instance.module_name} "
+            if param_names:
+                declaration += f"#(\n{_named_lines([(name, params[name]) for name in param_names])}\n    ) "
+            declaration += f"{instance.instance_name} "
+            declaration += f"(\n{_named_lines(ports)}\n    );" if ports else "();"
+            blocks.append(declaration)
+        return ["\n\n".join(blocks)] if blocks else []

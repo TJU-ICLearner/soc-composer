@@ -1,0 +1,133 @@
+top: acceptance_top
+language: verilog
+ansi: true
+output: acceptance_top.v
+
+ips:
+  u_clk_gen:
+    from: rtl/clk_gen.sv
+    top: clk_gen
+  u_rst_ctrl:
+    from: rtl/rst_ctrl.sv
+    top: rst_ctrl
+  u_apb:
+    from: rtl/apb_slave.sv
+    top: apb_slave
+  u_sram_ctrl:
+    from: rtl/sram_ctrl.sv
+    top: sram_ctrl
+  u_fifo:
+    from: rtl/fifo.sv
+    top: fifo
+  u_fifo64:
+    from: rtl/fifo.sv
+    top: fifo
+    params:
+      DATA_WIDTH: 64
+      ADDR_WIDTH: 6
+  u_gpio:
+    from: rtl/gpio_ctrl.sv
+    top: gpio_ctrl
+
+top_ports:
+  - name: clk_in
+    dir: INPUT
+    width: 1
+  - name: arst_n
+    dir: INPUT
+    width: 1
+  - name: paddr
+    dir: INPUT
+    width: 8
+  - name: pwrite
+    dir: INPUT
+    width: 1
+  - name: pwdata
+    dir: INPUT
+    width: 32
+  - name: sram_req
+    dir: INPUT
+    width: 1
+  - name: sram_we
+    dir: INPUT
+    width: 1
+  - name: sram_addr
+    dir: INPUT
+    width: 8
+  - name: sram_wdata
+    dir: INPUT
+    width: 32
+  - name: fifo64_wr_en
+    dir: INPUT
+    width: 1
+  - name: fifo64_rd_en
+    dir: INPUT
+    width: 1
+  - name: fifo64_din
+    dir: INPUT
+    width: 64
+  - name: gpio_oe
+    dir: INPUT
+    width: 8
+  - name: gpio_out
+    dir: INPUT
+    width: 8
+  - name: prdata
+    dir: OUTPUT
+    width: 32
+  - name: pslverr
+    dir: OUTPUT
+    width: 1
+  - name: sram_rdata
+    dir: OUTPUT
+    width: 32
+  - name: sram_ready
+    dir: OUTPUT
+    width: 1
+  - name: fifo64_dout
+    dir: OUTPUT
+    width: 64
+  - name: fifo64_empty
+    dir: OUTPUT
+    width: 1
+  - name: fifo64_full
+    dir: OUTPUT
+    width: 1
+  - name: gpio_in
+    dir: OUTPUT
+    width: 8
+  - name: gpio
+    dir: INOUT
+    width: 8
+
+connect:
+  - pin: TOP:clk_in -> u_clk_gen.clk_in
+  - rst: TOP:arst_n -> [u_rst_ctrl.arst_n, u_clk_gen.rst_n]
+  - pin: TOP:paddr -> u_apb.paddr
+  - pin: TOP:pwrite -> u_apb.pwrite
+  - pin: TOP:pwdata -> u_apb.pwdata
+  - pin: TOP:sram_req -> u_sram_ctrl.req
+  - pin: TOP:sram_we -> u_sram_ctrl.we
+  - pin: TOP:sram_addr -> u_sram_ctrl.addr
+  - pin: TOP:sram_wdata -> u_sram_ctrl.wdata
+  - pin: TOP:fifo64_wr_en -> u_fifo64.wr_en
+  - pin: TOP:fifo64_rd_en -> u_fifo64.rd_en
+  - pin: TOP:fifo64_din -> u_fifo64.din
+  - pin: TOP:gpio_oe -> u_gpio.oe
+  - pin: TOP:gpio_out -> u_gpio.out_data
+  - clk: u_clk_gen.clk_out -> [u_rst_ctrl.clk, u_apb.pclk, u_sram_ctrl.clk, u_fifo.clk, u_fifo64.clk, u_gpio.clk]
+  - rst: u_rst_ctrl.srst_n -> [u_apb.presetn, u_sram_ctrl.rst_n, u_fifo.rst_n, u_fifo64.rst_n, u_gpio.rst_n]
+  - pin: u_apb.prdata -> TOP:prdata
+  - pin: u_apb.pslverr -> TOP:pslverr
+  - pin: u_sram_ctrl.rdata -> TOP:sram_rdata
+  - pin: u_sram_ctrl.ready -> TOP:sram_ready
+  - pin: u_fifo64.dout -> TOP:fifo64_dout
+  - pin: u_fifo64.empty -> TOP:fifo64_empty
+  - pin: u_fifo64.full -> TOP:fifo64_full
+  - pin: u_gpio.in_data -> TOP:gpio_in
+  - inout: TOP:gpio <-> u_gpio.gpio
+  - tie: u_fifo.wr_en = 1'b0
+  - tie: u_fifo.rd_en = 1'b0
+  - tie: u_fifo.din = 32'b0
+
+waivers: []

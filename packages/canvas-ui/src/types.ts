@@ -1,0 +1,215 @@
+export type Language = 'en' | 'zh';
+export type Theme = 'light' | 'dark';
+export type FileKind = 'yaml' | 'verilog';
+
+export interface PinPort {
+  endpoint: string;
+  portName: string;
+  direction: 'INPUT' | 'OUTPUT' | 'INOUT';
+  width: number | null;
+  range: string;
+  connected: boolean;
+  tieOff: string;
+  stale: boolean;
+  hasError: boolean;
+  hasWarning: boolean;
+  yamlLine: number | null;
+  verilogLine: number | null;
+}
+
+export interface BusGroup {
+  id: string;
+  label: string;
+  protocol: string;
+  side: 'left' | 'right';
+  count: number;
+  pins: PinPort[];
+}
+
+export interface CanvasNode {
+  id: string;
+  kind: 'top_inputs' | 'top_inouts' | 'top_outputs' | 'ip';
+  title: string;
+  subtitle: string;
+  params: Record<string, string>;
+  yamlLine: number | null;
+  verilogLine: number | null;
+  sourceFile: string;
+  sourceLine: number | null;
+  hasError: boolean;
+  hasWarning: boolean;
+  busGroups: BusGroup[];
+}
+
+export type SourceLines = Pick<PinPort, 'yamlLine' | 'verilogLine'>;
+
+export interface CanvasNodeData extends Record<string, unknown> {
+  card: CanvasNode;
+  open: ReadonlySet<string>;
+  synced: ReadonlySet<string>;
+  language: Language;
+  onToggle: (key: string, nodeId: string) => void;
+  onReveal: (source: SourceLines) => void;
+}
+
+export interface CanvasEdge {
+  id: string;
+  netId: string;
+  netName: string;
+  sourceNode: string;
+  sourceHandle: string;
+  targetNode: string;
+  targetHandle: string;
+  sourceEndpoint: string;
+  targetEndpoint: string;
+  isBus: boolean;
+  busCount: number;
+  label: string;
+  signals: string[];
+  connIds: string[];
+  members?: Pick<CanvasEdge, 'yamlLine' | 'verilogLine' | 'widthMapping' | 'mappingLabel'>[];
+  widthMapping: string;
+  mappingLabel: string;
+  isInout: boolean;
+  isStale: boolean;
+  hasError: boolean;
+  hasWarning: boolean;
+  yamlLine: number | null;
+  verilogLine: number | null;
+}
+
+export interface CanvasState {
+  protocolVersion: 2;
+  topModule: string;
+  language: string;
+  yamlPath: string;
+  wrapperPath: string;
+  wrapperCode: string;
+  stats: {
+    ips: number;
+    modules: number;
+    connections: number;
+    topPorts: number;
+    drcErrors: number;
+    drcWarnings: number;
+  };
+  ipTree: IpTreeEntry[];
+  designHierarchy?: DesignHierarchy;
+  nodes: CanvasNode[];
+  edges: CanvasEdge[];
+  drcFindings: DrcFinding[];
+  lineIndex: { yaml: Record<string, string[]>; verilog: Record<string, string[]> };
+}
+
+export type HostCanvasState = Omit<CanvasState, 'nodes'> & {
+  nodes: (Omit<CanvasNode, 'kind'> & { kind: CanvasNode['kind'] | 'top_input' | 'top_inout' | 'top_output' })[];
+};
+
+export interface IpTreeEntry {
+  kind: 'ip_package';
+  id: string;
+  label: string;
+  sourcePath: string;
+  topModule: string;
+  inCanvas: boolean;
+  instanceNames: string[];
+  hierarchy: HierarchyNode[];
+}
+
+export interface HierarchyNode {
+  instance: string;
+  module: string;
+  ports: number;
+  params: Record<string, string>;
+  sourceFile: string;
+  sourceLine: number;
+  isBlackbox: boolean;
+  children: HierarchyNode[];
+}
+
+export interface DesignHierarchy {
+  topModule: string;
+  wrapperFile: string;
+  wrapperLine: number | null;
+  topPorts: (Pick<PinPort, 'endpoint' | 'direction' | 'range' | 'width' | 'verilogLine' | 'yamlLine'> & {
+    name: string;
+  })[];
+  instances: (Omit<HierarchyNode, 'isBlackbox'> & {
+    isBlackbox?: boolean;
+    ipPackage: string;
+    wrapperLine: number | null;
+    yamlLine: number | null;
+  })[];
+}
+
+export interface DrcFinding {
+  ruleId: string;
+  severity: 'ERROR' | 'WARNING' | 'INFO';
+  instance: string;
+  port: string;
+  endpoint: string;
+  net: string;
+  description: string;
+  rtlFile: string;
+  rtlLine: number;
+  yamlLine: number;
+  verilogLine: number;
+  waived: boolean;
+  quickFixes: QuickFix[];
+}
+
+export interface QuickFix {
+  id: string;
+  action: 'export_to_top' | 'import_from_top' | 'tie_off_0' | 'waive';
+  title: string;
+  endpoint: string;
+  ruleId?: string;
+}
+
+export interface WidthMismatchPrompt {
+  source: string;
+  target: string;
+  sourceWidth: number;
+  targetWidth: number;
+  allowedMappings: string[];
+  screenX: number;
+  screenY: number;
+}
+
+export type ConnectMessage = {
+  type: 'connect';
+  source: string;
+  target: string;
+  isBus?: boolean;
+  widthMapping?: string;
+  msb?: number | null;
+  lsb?: number | null;
+  customPad?: string;
+  replaceExisting?: boolean;
+};
+
+export type HostMessage =
+  | { type: 'ready' }
+  | { type: 'revealSource'; file: FileKind | 'rtl'; path?: string; line: number }
+  | ConnectMessage
+  | { type: 'disconnect'; connIds?: string[]; endpoint?: string }
+  | { type: 'smartConnect' }
+  | { type: 'toggleBundle'; bundleBuses: boolean }
+  | { type: 'runVerilator' }
+  | { type: 'applyQuickFix'; action: string; endpoint: string; ruleId?: string }
+  | { type: 'toggleLanguage'; language: Language }
+  | { type: 'toggleTheme'; theme: Theme }
+  | { type: 'openYaml' }
+  | { type: 'promoteToTop'; endpoint: string; portName?: string }
+  | { type: 'renameTopPort'; oldName: string; newName: string }
+  | { type: 'removeTopPort'; portName: string };
+
+export type VerilatorResult = { type: 'verilatorResult'; passed: boolean; walltimeMs?: number; message: string };
+
+export type CanvasMessage =
+  | { type: 'state'; state: HostCanvasState; language?: Language; bundleBuses?: boolean; theme?: Theme }
+  | { type: 'cursorChanged'; fileKind: FileKind; line: number }
+  | { type: 'widthMismatch'; prompt: WidthMismatchPrompt }
+  | VerilatorResult
+  | { type: 'languageChanged'; language: Language }
+  | { type: 'themeChanged'; theme: Theme };

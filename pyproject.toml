@@ -1,0 +1,29 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "rtl-studio"
+version = "0.1.0"
+description = "RTL Integration Studio core engine"
+readme = "README.md"
+requires-python = ">=3.12,<3.14"
+dependencies = ["pyslang>=12.2", "jinja2>=3.1"]
+
+[project.optional-dependencies]
+gui = ["PySide6"]
+
+[project.scripts]
+rtl-studio = "rtl_studio.cli.main:main"
+
+[dependency-groups]
+dev = ["pytest>=9.0"]
+
+[tool.hatch.build.targets.sdist]
+include = ["/src", "/examples", "/tests", "/pyproject.toml", "/README.md", "/.python-version"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"examples/acceptance_example" = "rtl_studio/_examples/acceptance_example"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

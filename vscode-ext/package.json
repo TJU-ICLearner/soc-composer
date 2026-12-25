@@ -1,0 +1,146 @@
+{
+  "name": "soc-composer",
+  "displayName": "SoC Composer",
+  "description": "Visual IP/SoC Integration & RTL Co-Debugging Workbench for VS Code",
+  "version": "1.1.0",
+  "publisher": "tju-iclearner",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": ["Other"],
+  "capabilities": { "untrustedWorkspaces": { "supported": false } },
+  "main": "./out/extension.js",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/TJU-ICLearner/soc-composer.git",
+    "directory": "vscode-ext"
+  },
+  "activationEvents": [
+    "workspaceContains:**/*.soc.yaml",
+    "workspaceContains:**/*.composer.yaml",
+    "workspaceContains:**/*.stitch.yaml",
+    "workspaceContains:**/soc_top.yaml",
+    "workspaceContains:**/*.rtlis",
+    "workspaceContains:**/*.ldrit",
+    "onCommand:socComposer.openCanvas",
+    "onView:socComposer.ipHierarchy"
+  ],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        { "id": "socComposer", "title": "SoC Composer", "icon": "media/icon.svg" }
+      ]
+    },
+    "views": {
+      "socComposer": [
+        { "id": "socComposer.ipHierarchy", "name": "IP & Hierarchy", "icon": "media/icon.svg" }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "socComposer.ipHierarchy",
+        "contents": "[Import IP (filelist.f)...](command:socComposer.importIpFilelist)\n[Open IP Canvas](command:socComposer.openCanvas)"
+      }
+    ],
+    "commands": [
+      { "command": "socComposer.openCanvas", "title": "Preview Canvas", "category": "SoC Composer", "icon": "$(zap)" },
+      { "command": "socComposer.importIpFilelist", "title": "Import IP (filelist.f)...", "category": "SoC Composer", "icon": "$(file-add)" },
+      { "command": "socComposer.refreshTree", "title": "Refresh IP & Hierarchy", "category": "SoC Composer", "icon": "$(refresh)" },
+      { "command": "socComposer.addIpToCanvas", "title": "Add IP Top to Canvas", "category": "SoC Composer", "icon": "$(add)" },
+      { "command": "socComposer.reverseImportTop", "title": "Reverse-Import Existing Top Wrapper...", "category": "SoC Composer" },
+      { "command": "socComposer.smartConnect", "title": "Smart Auto-Connect", "category": "SoC Composer" },
+      { "command": "socComposer.generateWrapper", "title": "Generate Wrapper (.v/.sv)", "category": "SoC Composer" },
+      { "command": "socComposer.runVerilator", "title": "Run Verilator Lint", "category": "SoC Composer" },
+      { "command": "socComposer.switchLanguage", "title": "Toggle Language (EN / 中文)", "category": "SoC Composer" },
+      { "command": "socComposer.toggleTheme", "title": "Toggle Canvas Theme (Light / Dark)", "category": "SoC Composer" },
+      { "command": "socComposer.openSpecYaml", "title": "Open Spec YAML", "category": "SoC Composer" },
+      { "command": "socComposer.undoCanvas", "title": "Undo Canvas Edit", "category": "SoC Composer" },
+      { "command": "socComposer.redoCanvas", "title": "Redo Canvas Edit", "category": "SoC Composer" },
+      { "command": "socComposer.applyQuickFix", "title": "Apply DRC Quick Fix", "category": "SoC Composer" }
+    ],
+    "keybindings": [
+      {
+        "command": "socComposer.undoCanvas",
+        "key": "ctrl+z",
+        "mac": "cmd+z",
+        "when": "activeWebviewPanelId == socComposer.canvas && !inputFocus && !inQuickOpen"
+      },
+      {
+        "command": "socComposer.redoCanvas",
+        "key": "ctrl+shift+z",
+        "mac": "cmd+shift+z",
+        "when": "activeWebviewPanelId == socComposer.canvas && !inputFocus && !inQuickOpen"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "socComposer.openCanvas",
+          "when": "resourceScheme == file && resourceFilename =~ /(?:\\.(?:soc|composer|stitch)\\.yaml|^soc_top\\.yaml|\\.rtlis|\\.ldrit|\\.v|\\.sv)$/",
+          "group": "navigation"
+        }
+      ],
+      "view/title": [
+        { "command": "socComposer.importIpFilelist", "when": "view == socComposer.ipHierarchy", "group": "navigation@1" },
+        { "command": "socComposer.refreshTree", "when": "view == socComposer.ipHierarchy", "group": "navigation@2" }
+      ],
+      "view/item/context": [
+        { "command": "socComposer.addIpToCanvas", "when": "view == socComposer.ipHierarchy && viewItem == ipPackage", "group": "inline" }
+      ],
+      "commandPalette": [
+        { "command": "socComposer.applyQuickFix", "when": "false" },
+        { "command": "socComposer.addIpToCanvas", "when": "false" }
+      ]
+    },
+    "configuration": {
+      "title": "SoC Composer",
+      "properties": {
+        "socComposer.pythonPath": {
+          "type": "string",
+          "default": "",
+          "scope": "machine-overridable",
+          "description": "Python executable for SoC Composer. When empty, searches for .venv from the project and workspace up to four parents, then tries rtl-studio, uv, and python3."
+        },
+        "socComposer.language": {
+          "type": "string",
+          "enum": ["en", "zh"],
+          "default": "en",
+          "description": "Language displayed by IP & Hierarchy and the Canvas."
+        },
+        "socComposer.theme": {
+          "type": "string",
+          "enum": ["auto", "light", "dark"],
+          "default": "auto",
+          "description": "Canvas color theme. Auto follows the active VS Code color theme."
+        },
+        "socComposer.bundleBuses": {
+          "type": "boolean",
+          "default": true,
+          "description": "Fold compatible protocol signals into bus bundles on the canvas by default."
+        },
+        "socComposer.autoVerilatorOnSave": {
+          "type": "boolean",
+          "default": false,
+          "description": "Run Verilator lint automatically when the RTL wrapper or spec YAML is saved."
+        },
+        "socComposer.autoGenerateWrapper": {
+          "type": "boolean",
+          "default": true,
+          "description": "Regenerate the RTL wrapper when the spec YAML is saved."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p tsconfig.json",
+    "pretest": "npm run compile",
+    "test": "node --test test/*.test.js",
+    "vscode:prepublish": "npm run compile"
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.0",
+    "@types/vscode": "1.90.0",
+    "typescript": "^5.9.3"
+  }
+}

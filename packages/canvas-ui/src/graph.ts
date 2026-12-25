@@ -1,0 +1,134 @@
+import type { Connection } from '@xyflow/react';
+import { groupKey, isIndividualGroup, layoutGroups, sockets, type OpenGroups } from './layout/geometry';
+import type { BusGroup, CanvasEdge, CanvasNode, CanvasState, FileKind, HostCanvasState, PinPort } from './types';
+
+export type DisplayEdge = CanvasEdge & { originId?: string };
+
+const nodeKinds = {
+  top_input: 'top_inputs', top_inout: 'top_inouts', top_output: 'top_outputs',
+  top_inputs: 'top_inputs', top_inouts: 'top_inouts', top_outputs: 'top_outputs', ip: 'ip',
+} satisfies Record<HostCanvasState['nodes'][number]['kind'], CanvasNode['kind']>;
+
+function interfaceLabel(node: CanvasNode, group: BusGroup) {
+  const protocol = group.protocol.toLowerCase();
+  if (protocol === 'clk_rst') return 'CLK/RST';
+  if (node.kind !== 'ip') return group.label;
+  if (protocol === 'apb' && group.label === 'APB' && group.pins.some((pin) =>
+    pin.portName.toLowerCase() === 'paddr' && pin.direction === 'INPUT')) return 'APB_S';
+  if (protocol === 'sram' && group.label === 'SRAM' && group.pins.some((pin) =>
+    pin.portName.toLowerCase() === 'req' && pin.direction === 'INPUT')) return 'SRAM_S';
+  if (protocol === 'fifo' && group.label === 'FIFO') return 'FIFO_IF';
+  return group.label;
+}
+
+export function presentationState(state: HostCanvasState): CanvasState {
+  const nodes = state.nodes.map((node) => {
+    const kind = nodeKinds[node.kind];
+    const card = { ...node, kind };
+    const groups = new Map<string, BusGroup & { oppositeId?: string }>();
+    for (const group of card.busGroups) {
+      const key = group.id.includes('::bus:') ? group.id.replace(/:out$/, '') : group.id;
+      const existing = groups.get(key);
+      if (existing && existing.side !== group.side) {
+        const primary = existing.side === 'left' ? existing : group;
+        const opposite = primary === existing ? group : existing;
+        groups.set(key, { ...primary, oppositeId: opposite.id, count: primary.count + opposite.count,
+          pins: [...primary.pins, ...opposite.pins] });
+      } else groups.set(key, group);
+    }
+    card.busGroups = [...groups.values()].map((group) => ({ ...group, label: interfaceLabel(card, group) }));
+    return card;
+  });
+  return { ...state, nodes };
+}
+
+export const allGroups = (nodes: CanvasNode[]) => new Set(nodes.flatMap((node) =>
+  layoutGroups(node).filter((group) => !isIndividualGroup(group)).map((group) => groupKey(node, group)),
+));
+
+function pinRole(node: CanvasNode, pin: PinPort) {
+  if (node.kind === 'top_inputs') return 'right';
+  if (node.kind === 'top_outputs') return 'left';
+  if (pin.direction === 'INOUT') return 'both';
+  return pin.direction === 'OUTPUT' ? 'right' : 'left';
+}
+
+export function connectionEndpoints(nodes: CanvasNode[], connection: Pick<Connection, 'source' | 'target'> & Partial<Connection>) {
+  function find(nodeId: string, handleId: string | null | undefined) {
+    const node = nodes.find((candidate) => candidate.id === nodeId);
+    if (!node || !handleId) return;
+    for (const group of node.busGroups) {
+      const pin = group.pins.find((candidate) => candidate.endpoint === handleId);
+      if (pin) return { endpoint: pin.endpoint, side: pinRole(node, pin), bus: false };
+      const socket = sockets(node, group).find((candidate) => candidate.id === handleId);
+      if (socket) return { endpoint: socket.endpoint, side: socket.side, bus: true };
+    }
+  }
+  const source = find(connection.source, connection.sourceHandle);
+  const target = find(connection.target, connection.targetHandle);
+  if (!source || !target || source.bus !== target.bus || source.endpoint === target.endpoint) return;
+  if (source.side !== 'left' && target.side !== 'right') {
+    return { source: source.endpoint, target: target.endpoint, isBus: source.bus };
+  }
+  if (target.side !== 'left' && source.side !== 'right') {
+    return { source: target.endpoint, target: source.endpoint, isBus: source.bus };
+  }
+}
+
+export function expandBundles(state: CanvasState, edges: CanvasEdge[], open: OpenGroups): DisplayEdge[] {
+  if (!open.size) return edges;
+  const assignments = new Map<string, number>();
+  state.wrapperCode.split('\n').forEach((line, index) => {
+    const assignment = /^\s*assign\s+(\S+)\s*=/.exec(line);
+    if (assignment) assignments.set(`TOP:${assignment[1]}`, index + 1);
+  });
+  const pins = new Map(state.nodes.flatMap((node) => node.busGroups.flatMap((group) =>
+    group.pins.map((pin) => [pin.endpoint, { pin, key: groupKey(node, group) }] as const),
+  )));
+  return edges.flatMap((edge) => {
+    if (!edge.isBus || edge.signals.length !== edge.connIds.length) return [edge];
+    const members = edge.signals.map((signal) => {
+      const [source, target] = signal.split(' -> ');
+      return { signal, source: pins.get(source), target: pins.get(target) };
+    });
+    if (!members.every(({ source, target }) => source && target) || !members.some(({ source, target }) =>
+      open.has(source!.key) || open.has(target!.key))) return [edge];
+    return members.map(({ signal, source, target }, index) => {
+      const from = source!.pin;
+      const to = target!.pin;
+      const lines = edge.members?.[index];
+      return {
+        ...edge, id: `${edge.id}/${edge.connIds[index]}`, originId: edge.id, label: from.portName,
+        isBus: false, busCount: 1, signals: [signal], connIds: [edge.connIds[index]],
+        widthMapping: lines?.widthMapping ?? edge.widthMapping,
+        mappingLabel: lines?.mappingLabel ?? edge.mappingLabel,
+        sourceHandle: from.endpoint, targetHandle: to.endpoint, sourceEndpoint: from.endpoint, targetEndpoint: to.endpoint,
+        yamlLine: lines?.yamlLine ?? (to.yamlLine || from.yamlLine || edge.yamlLine),
+        verilogLine: lines?.verilogLine ?? (assignments.get(to.endpoint) || to.verilogLine || from.verilogLine || edge.verilogLine),
+      };
+    });
+  });
+}
+
+export function syncIds(state: CanvasState | undefined, cursor?: { fileKind: FileKind; line: number }) {
+  if (!state || !cursor) return new Set<string>();
+  const { fileKind, line } = cursor;
+  const field = fileKind === 'yaml' ? 'yamlLine' : 'verilogLine';
+  const ids = new Set(state.lineIndex[fileKind][line] ?? []);
+  for (const node of state.nodes) {
+    if (node[field] === line) ids.add(node.id);
+    for (const group of node.busGroups) {
+      for (const pin of group.pins) {
+        if (pin[field] === line) ids.add(pin.endpoint);
+      }
+    }
+  }
+  for (const edge of state.edges) {
+    if (edge[field] === line || ids.has(edge.id)) {
+      ids.add(edge.id);
+      ids.add(edge.sourceNode);
+      ids.add(edge.targetNode);
+    }
+  }
+  return ids;
+}

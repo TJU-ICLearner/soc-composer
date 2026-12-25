@@ -1,0 +1,410 @@
+"""Build the protocol v2 editor state from the shared project graph."""
+
+from collections import defaultdict
+from functools import cached_property
+
+from rtl_studio.checker.drc import DrcReport, DrcSeverity
+from rtl_studio.core.models import ConnectionStatus, NetStatus, NetType, PortDirection, parse_endpoint_ref
+from rtl_studio.core.smart_wiring import detect_bus_groups
+from rtl_studio.parser.hierarchy import analyze_hierarchy, analyze_project_hierarchy
+from rtl_studio.schematic.builder import _blocks, _mapping_label
+
+from .yaml_spec import LoadedSpec, _clock_kind, wrapper_path
+
+
+def _hierarchy(node):
+    return {
+        "instance": node.instance_name,
+        "module": node.module_name,
+        "ports": node.port_count,
+        "params": node.parameters,
+        "sourceFile": node.source_file,
+        "sourceLine": node.source_line,
+        "isBlackbox": node.is_blackbox,
+        "children": [_hierarchy(child) for child in node.children],
+    }
+
+
+class _HierarchyLookup:
+    def __init__(self, project):
+        self.project = project
+        self.reports = {}
+
+    @cached_property
+    def project_report(self):
+        return analyze_project_hierarchy(self.project)
+
+    def report(self, package, module):
+        key = (package.ip_name if package is not None else None, module)
+        if key not in self.reports:
+            if package is not None:
+                report = analyze_hierarchy(
+                    package.rtl_files, include_paths=package.include_paths, defines=package.defines,
+                    top_modules=[module] if module else [],
+                )
+            else:
+                report = analyze_project_hierarchy(self.project, top_modules=[module])
+            self.reports[key] = report
+        return self.reports[key]
+
+    def children(self, package, module):
+        if package is not None:
+            report = self.report(package, module)
+            if report.roots and not report.unresolved_modules:
+                return report.roots[0].children
+        report = self.project_report
+        root = next((root for root in report.roots if root.module_name == module), None)
+        if root is None:
+            root = next(iter(self.report(None, module).roots), None)
+        return root.children if root is not None else []
+
+
+def _ip_tree(project, hierarchy):
+    def item(name, source, top, names, roots):
+        return {
+            "id": f"ip:{name}", "label": _basename(source) or name, "kind": "ip_package",
+            "sourcePath": source, "topModule": top, "inCanvas": bool(names), "instanceNames": names,
+            "hierarchy": [_hierarchy(child) for root in roots for child in root.children],
+        }
+
+    def instances_for(module, package=None):
+        associations = getattr(project, "instance_packages", {})
+        return [
+            inst.instance_name for inst in project.instances.values() if inst.module_name == module
+            and (package is None or associations.get(inst.instance_name, package) == package)
+        ]
+
+    entries = []
+    known = set()
+    for package in project.ip_packages.values():
+        known.update(package.module_names)
+        top = package.top_module
+        source = getattr(project, "package_sources", {}).get(package.ip_name)
+        if not isinstance(source, str):
+            source = package.filelist_path or next(iter(package.rtl_files), "")
+        report = hierarchy.report(package, top)
+        entries.append(item(package.ip_name, source, top, instances_for(top, package.ip_name), report.roots))
+    if project.modules.keys() - known:
+        placed = [inst.module_name for inst in project.instances.values() if inst.module_name not in known]
+        report = hierarchy.project_report
+        candidates = dict.fromkeys((*report.top_candidates, *placed))
+        by_module = {root.module_name: root for root in report.roots}
+        for top in candidates:
+            if top in project.modules and top not in known:
+                module = project.modules[top]
+                root = by_module.get(top)
+                entries.append(item(top, module.source_file, top, instances_for(top), [root] if root else []))
+    return entries
+
+
+def _design_hierarchy(canvas, hierarchy):
+    project = canvas.project
+    top_ports = []
+    for port in project.top_ports.values():
+        endpoint = f"TOP:{port.port_name}"
+        yaml, verilog = canvas._pin_positions(endpoint)
+        top_ports.append({
+            "endpoint": endpoint, "name": port.port_name, "direction": port.direction.name,
+            "width": port.width, "range": port.effective_range, "verilogLine": verilog or 1,
+            "yamlLine": yaml or 1,
+        })
+
+    packages = project.ip_packages
+    packages_by_top = {}
+    for package in packages.values():
+        packages_by_top.setdefault(package.top_module, package)
+    associations = getattr(project, "instance_packages", {})
+    instances = []
+    for inst in project.instances.values():
+        key = f"ip:{inst.instance_name}"
+        module = project.modules.get(inst.module_name)
+        package = packages.get(associations.get(inst.instance_name)) or packages_by_top.get(inst.module_name)
+        instances.append({
+            "instance": inst.instance_name, "module": inst.module_name,
+            "ipPackage": package.ip_name if package else "", "ports": len(inst.resolved_ports),
+            "params": dict(inst.parameter_overrides), "wrapperLine": canvas._line("verilog", key) or 1,
+            "yamlLine": canvas._line("yaml", key) or 1, "sourceFile": module.source_file if module else "",
+            "sourceLine": module.source_line if module else 1,
+            "children": [_hierarchy(child) for child in hierarchy.children(package, inst.module_name)],
+        })
+    return {
+        "topModule": project.settings.top_module_name, "wrapperFile": str(wrapper_path(project)),
+        "wrapperLine": canvas._line("verilog", "top") or 1, "topPorts": top_ports, "instances": instances,
+    }
+
+
+def _basename(path):
+    return path.replace("\\", "/").rsplit("/", 1)[-1]
+
+
+def _flags(severities):
+    return {"hasError": DrcSeverity.ERROR in severities, "hasWarning": DrcSeverity.WARNING in severities}
+
+
+def _fixes(finding, port):
+    if finding.severity not in (DrcSeverity.ERROR, DrcSeverity.WARNING):
+        return []
+    ref = finding.endpoint
+    fixes = []
+
+    def fix(action, title, **fields):
+        fixes.append({"id": action, "title": title, "action": action, "endpoint": ref, **fields})
+
+    if port and port.type_ok and ref and not ref.startswith("TOP:"):
+        if finding.rule_id == "FLOATING_OUTPUT" and port.direction == PortDirection.OUTPUT:
+            fix("export_to_top", "Export to Wrapper Top Port")
+        if finding.rule_id == "UNCONNECTED_INPUT" and port.direction == PortDirection.INPUT:
+            fix("import_from_top", "Connect from Wrapper Top Port")
+            fix("tie_off_0", "Tie Input to Zero")
+    fix("waive", f"Add DRC Waiver ({finding.rule_id})", ruleId=finding.rule_id)
+    return fixes
+
+
+def _groups(project, blocks):
+    detected = {}
+    for group in detect_bus_groups(project):
+        name = group["protocol"]
+        prefix = group["prefix"].rstrip("_")
+        if prefix:
+            name += f":{prefix}"
+        for ref in group["ports"]:
+            detected.setdefault(ref, (name, group["protocol"], (prefix or group["protocol"]).upper()))
+    for block in blocks:
+        pins_by_group = defaultdict(list)
+        for pin in block.pins:
+            if pin.endpoint in detected:
+                name, protocol, label = detected[pin.endpoint]
+            elif _clock_kind(pin.endpoint):
+                name, protocol, label = "clk_rst", "clk_rst", "Clock / Reset"
+            else:
+                name, protocol, label = pin.endpoint, "", pin.port_name
+            pins_by_group[name, protocol, label, pin.side].append(pin)
+        counts = defaultdict(int)
+        for name, protocol, _, _ in pins_by_group:
+            if protocol:
+                counts[name] += 1
+        for (name, protocol, label, side), pins in pins_by_group.items():
+            if len(pins) == 1 and protocol == "clk_rst":
+                yield block.block_id, pins[0].endpoint, "", pins[0].port_name, side, pins
+                continue
+            handle = f"{block.block_id}::bus:{name}" if protocol else name
+            if counts[name] > 1 and side == "right":
+                handle += ":out"
+            yield block.block_id, handle, protocol, label, side, pins
+
+
+class _Canvas:
+    def __init__(self, loaded, report):
+        self.loaded = loaded
+        self.project = loaded.project
+        self.report = report
+        self.positions = {"yaml": loaded.line_map, "verilog": loaded.verilog_line_map}
+        self.index = {"yaml": defaultdict(dict), "verilog": defaultdict(dict)}
+        self.endpoint_flags = defaultdict(set)
+        self.node_flags = defaultdict(set)
+        self.net_flags = defaultdict(set)
+        for finding in report.findings:
+            if finding.endpoint:
+                self.endpoint_flags[finding.endpoint].add(finding.severity)
+            if finding.instance:
+                self.node_flags[finding.instance].add(finding.severity)
+            if finding.net_id:
+                self.net_flags[finding.net_id].add(finding.severity)
+        self.edges_by_pin = defaultdict(list)
+        for conn in self.project.connections.values():
+            self.edges_by_pin[conn.source].append(conn)
+            self.edges_by_pin[conn.destination].append(conn)
+
+    def _line(self, document, *keys):
+        index = self.positions[document]
+        return next((index[key] for key in keys if index.get(key)), 0)
+
+    def _index(self, document, line, *ids):
+        if line:
+            self.index[document][str(line)].update(dict.fromkeys(ids))
+
+    def _pin_positions(self, ref):
+        is_top, owner, name = parse_endpoint_ref(ref)
+        if is_top:
+            key = f"top_port:{name}"
+            return self._line("yaml", key), self._line("verilog", f"port:{ref}", key)
+        connections = self.edges_by_pin[ref]
+        key = f"ip:{owner}"
+        yaml = self._line("yaml", f"tie:{ref}", *(f"conn:{conn.conn_id}" for conn in connections), key)
+        return yaml, self._line("verilog", f"pin:{ref}", f"port:{ref}", key)
+
+    def nodes(self):
+        blocks = _blocks(self.project)
+        groups = defaultdict(list)
+        self.handles = {}
+        self.pin_nodes = {}
+        for node, handle, protocol, label, side, pins in _groups(self.project, blocks):
+            payloads = []
+            for pin in pins:
+                ref = pin.endpoint
+                self.handles[ref] = handle
+                self.pin_nodes[ref] = node
+                connections = self.edges_by_pin[ref]
+                yaml, verilog = self._pin_positions(ref)
+                self._index("yaml", yaml, node)
+                self._index("verilog", verilog, node)
+                tie = self.project.tie_offs.get(ref, "")
+                stale = any(self._stale(conn) for conn in connections)
+                port = self.project.get_endpoint(ref)
+                payloads.append({
+                    "endpoint": ref, "portName": pin.port_name, "direction": pin.direction,
+                    "width": pin.width, "range": port.effective_range, "connected": bool(connections),
+                    "tieOff": tie, "stale": stale, "yamlLine": yaml, "verilogLine": verilog,
+                    **_flags(self.endpoint_flags[ref]),
+                })
+            groups[node].append({
+                "id": handle, "label": label, "protocol": protocol, "side": side, "count": len(payloads),
+                "pins": payloads,
+            })
+
+        nodes = []
+        for block in blocks:
+            node = block.block_id
+            instance = self.project.instances.get(node)
+            module = self.project.modules.get(instance.module_name) if instance else None
+            pins = [pin for group in groups[node] for pin in group["pins"]]
+            if instance:
+                yaml = self._line("yaml", f"ip:{node}")
+                verilog = self._line("verilog", f"ip:{node}")
+                severities = self.node_flags[node]
+            else:
+                yaml = min((pin["yamlLine"] for pin in pins if pin["yamlLine"]), default=self._line("yaml", "top"))
+                verilog = min((pin["verilogLine"] for pin in pins if pin["verilogLine"]), default=0)
+                severities = set().union(*(self.endpoint_flags[pin["endpoint"]] for pin in pins))
+                self._index("yaml", self._line("yaml", "top"), node)
+                self._index("verilog", self._line("verilog", "top"), node)
+            flags = _flags(severities)
+            flags["hasError"] |= block.is_error
+            self._index("yaml", yaml, node)
+            self._index("verilog", verilog, node)
+            nodes.append({
+                "id": node, "kind": "ip" if instance else block.kind.lower(),
+                "title": node if instance else node.replace("_", " "),
+                "subtitle": instance.module_name if instance else self.project.settings.top_module_name,
+                "params": instance.parameter_overrides if instance else {}, "yamlLine": yaml, "verilogLine": verilog,
+                "sourceFile": module.source_file if module else "", "sourceLine": module.source_line if module else 0,
+                **flags, "busGroups": groups[node],
+            })
+        return nodes
+
+    def _stale(self, conn):
+        net = self.project.nets.get(conn.net_id)
+        return conn.status == ConnectionStatus.STALE or bool(net and net.status == NetStatus.STALE)
+
+    def _edge(self, connections):
+        first = connections[0]
+        net = self.project.nets.get(first.net_id)
+        name = net.net_name if net else first.net_id
+        source = self.pin_nodes[first.source]
+        target = self.pin_nodes[first.destination]
+        source_handle = self.handles[first.source]
+        target_handle = self.handles[first.destination]
+        edge = f"edge_{first.conn_id.removeprefix('conn_')}"
+        bundled = len(connections) > 1
+        members = []
+        severities = set()
+        for conn in connections:
+            net_record = self.project.nets.get(conn.net_id)
+            yaml = self._line("yaml", f"conn:{conn.conn_id}", f"conn:{conn.source}->{conn.destination}")
+            _, source_line = self._pin_positions(conn.source)
+            _, target_line = self._pin_positions(conn.destination)
+            if conn.destination.startswith("TOP:"):
+                target_line = self._line("verilog", "assignment:" + conn.destination[4:]) or target_line
+            net_line = self._line("verilog", f"net:{net_record.net_name}") if net_record else 0
+            members.append({
+                "yamlLine": yaml, "verilogLine": target_line or net_line or source_line,
+                "widthMapping": str(conn.width_mapping), "mappingLabel": _mapping_label(conn),
+            })
+            member = f"{edge}/{conn.conn_id}" if bundled else edge
+            self._index("yaml", yaml, source, edge, member, target, conn.source, conn.destination)
+            self._index("verilog", source_line, source, edge, member, conn.source)
+            self._index("verilog", target_line, target, edge, member, conn.destination)
+            self._index("verilog", net_line, source, edge, member, target, conn.source, conn.destination)
+            severities.update(self.endpoint_flags[conn.source], self.endpoint_flags[conn.destination],
+                              self.net_flags[conn.net_id])
+        mappings = {member["widthMapping"] for member in members}
+        labels = {member["mappingLabel"] for member in members}
+        return {
+            "id": edge, "netId": first.net_id, "netName": name, "sourceNode": source, "sourceHandle": source_handle,
+            "targetNode": target, "targetHandle": target_handle, "sourceEndpoint": first.source,
+            "targetEndpoint": first.destination, "isBus": bundled, "busCount": len(connections),
+            "label": f"{len(connections)} signals" if bundled else name,
+            "signals": [f"{conn.source} -> {conn.destination}" for conn in connections],
+            "connIds": [conn.conn_id for conn in connections],
+            "members": members,
+            "widthMapping": next(iter(mappings)) if len(mappings) == 1 else "MIXED",
+            "mappingLabel": next(iter(labels)) if len(labels) == 1 else "Mixed width mappings",
+            "isInout": bool(net and net.net_type == NetType.INOUT),
+            "isStale": any(self._stale(conn) for conn in connections), **_flags(severities),
+            "yamlLine": members[0]["yamlLine"], "verilogLine": members[0]["verilogLine"],
+        }
+
+    def edges(self, bundle_buses):
+        groups = {}
+        for conn in self.project.connections.values():
+            if conn.source not in self.handles or conn.destination not in self.handles:
+                continue
+            source, target = self.handles[conn.source], self.handles[conn.destination]
+            if (bundle_buses and "::bus:" in source and "::bus:" in target and
+                    not self._stale(conn) and self.project.nets.get(conn.net_id) and
+                    self.project.nets[conn.net_id].net_type != NetType.INOUT):
+                key = (source, target)
+            else:
+                key = conn.conn_id
+            groups.setdefault(key, []).append(conn)
+        return [self._edge(connections) for connections in groups.values()]
+
+    def findings(self):
+        results = []
+        for finding in self.report.findings:
+            ref = finding.endpoint
+            port = self.project.get_endpoint(ref) if ref else None
+            instance = self.project.instances.get(finding.instance)
+            module = self.project.modules.get(instance.module_name) if instance else None
+            yaml = self._line("yaml", f"net:{finding.net}", f"ip:{finding.instance}")
+            verilog = self._line("verilog", f"net:{finding.net}", f"ip:{finding.instance}")
+            if ref:
+                pin_yaml, pin_verilog = self._pin_positions(ref)
+                yaml, verilog = pin_yaml or yaml, pin_verilog or verilog
+            waived = finding.severity == DrcSeverity.WAIVED
+            severity = finding.original_severity if waived else finding.severity
+            fixes = _fixes(finding, port)
+            if not ref and fixes:
+                for fix in fixes:
+                    fix["endpoint"] = f"{finding.instance or '*'}.{finding.port or '*'}"
+            results.append({
+                "ruleId": finding.rule_id, "severity": severity.name, "instance": finding.instance, "port": finding.port,
+                "endpoint": ref, "net": finding.net, "description": finding.description,
+                "rtlFile": module.source_file if module else "",
+                "rtlLine": (getattr(port, "source_line", 0) or module.source_line) if module else 0,
+                "yamlLine": yaml, "verilogLine": verilog, "waived": waived, "quickFixes": fixes,
+            })
+        return results
+
+
+def build_canvas_state(loaded: LoadedSpec, drc_report: DrcReport, *, bundle_buses: bool = True) -> dict:
+    canvas = _Canvas(loaded, drc_report)
+    project = loaded.project
+    nodes = canvas.nodes()
+    edges = canvas.edges(bundle_buses)
+    findings = canvas.findings()
+    language = project.settings.wrapper_language
+    hierarchy = _HierarchyLookup(project)
+    return {
+        "protocolVersion": 2, "topModule": project.settings.top_module_name,
+        "language": "sv" if language == "systemverilog" else language, "yamlPath": str(loaded.yaml_path),
+        "wrapperPath": str(wrapper_path(project)), "wrapperCode": loaded.wrapper_code,
+        "stats": {
+            "ips": len(project.instances), "modules": len(project.modules), "connections": len(project.connections),
+            "topPorts": len(project.top_ports), "drcErrors": drc_report.error_count, "drcWarnings": drc_report.warning_count,
+        },
+        "ipTree": _ip_tree(project, hierarchy), "designHierarchy": _design_hierarchy(canvas, hierarchy),
+        "nodes": nodes, "edges": edges, "drcFindings": findings,
+        "lineIndex": {document: {line: list(ids) for line, ids in index.items()}
+                      for document, index in canvas.index.items()},
+    }

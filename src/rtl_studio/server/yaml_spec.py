@@ -1,0 +1,1071 @@
+"""Read and edit the line-addressable YAML dialect used by RTL Stitch."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+from dataclasses import dataclass
+from itertools import chain, count
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from rtl_studio.checker.drc import DrcChecker, DrcReport
+from rtl_studio.core.connection_engine import ConnectionValidationError
+from rtl_studio.core.models import (
+    Connection, ConnectionStatus, IpPackage, NetType, PortDirection, ProjectSettings, Waiver, WidthMapping,
+    make_top_ref, parse_endpoint_ref,
+)
+from rtl_studio.core.naming import (
+    VERILOG_KEYWORDS, is_scope_name_available, is_valid_identifier, sanitize_identifier,
+    suggest_inout_net_name, suggest_net_name,
+)
+from rtl_studio.core.project import Project
+from rtl_studio.core.smart_wiring import (
+    CLOCK_PATTERNS, RESET_PATTERNS, apply_wiring_plan, detect_bus_groups, plan_bus_bundle_match,
+)
+from rtl_studio.generator.wrapper_gen import (
+    GenerationOptions, WrapperGenerator, _WrapperLayout, normalize_output_path,
+)
+from rtl_studio.parser.dependency import collect_rtl_files
+from rtl_studio.parser.slang_parser import parse_files
+
+
+@dataclass
+class LoadedSpec:
+    project: Project
+    yaml_path: Path
+    line_map: dict[str, int]
+    verilog_line_map: dict[str, int]
+    wrapper_code: str
+    parse_warnings: list[str]
+
+
+_WRAPPER_IDENTIFIER = r"[A-Za-z_][A-Za-z0-9_$]*"
+
+
+class _EditorProject(Project):
+    def _require_name(self, name, **exceptions):
+        if not _editor_name_available(self, name, **exceptions):
+            raise ValueError(f"Invalid or unavailable name: {name!r}")
+
+
+def _editor_name_available(project, name, *, allow_top_port=None, ignore_net_id=None, ignore_instance=None):
+    if "$" not in name:
+        return is_scope_name_available(
+            project, name, allow_top_port=allow_top_port, ignore_net_id=ignore_net_id, ignore_instance=ignore_instance,
+        )
+    # The shared core naming helper disallows dollars even inside valid HDL identifiers.
+    return (
+        re.fullmatch(_WRAPPER_IDENTIFIER, name) is not None
+        and (name not in project.instances or name == ignore_instance)
+        and (name not in project.top_ports or name == allow_top_port)
+        and all(net.net_name != name or net.net_id == ignore_net_id for net in project.nets.values())
+    )
+
+
+class _StitchProject(_EditorProject):
+    def __init__(self, path: Path, settings: ProjectSettings, output: str):
+        super().__init__(settings.top_module_name, path=path, settings=settings)
+        self.output = output
+        self.package_sources: dict[str, str | list[str]] = {}
+        self.instance_packages: dict[str, str] = {}
+        self.declared_packages: set[str] = set()
+        self.document_includes: list[str] = []
+        self.document_defines: list[str] = []
+
+
+@dataclass
+class _Node:
+    value: object
+    line: int
+    end: int
+
+    def plain(self):
+        if isinstance(self.value, dict):
+            return {key: item.plain() for key, item in self.value.items()}
+        if isinstance(self.value, list):
+            return [item.plain() for item in self.value]
+        return self.value
+
+
+def _outside(text):
+    """Yield characters outside YAML quotes and flow collections."""
+    quote = ""
+    escaped = False
+    stack = []
+    for index, char in enumerate(text):
+        previous = text[index - 1] if index else ""
+        if quote:
+            if escaped:
+                escaped = False
+            elif char == "\\" and quote == '"':
+                escaped = True
+            elif char == quote:
+                if quote == "'" and text[index + 1:index + 2] == "'":
+                    escaped = True
+                else:
+                    quote = ""
+        elif char in "\"'" and (not previous or previous.isspace() or previous in ":[{,") and (
+            char == '"' or text[:index].rstrip().endswith((":", "[", "{", ",", "-")) or not text[:index].strip()
+        ):
+            quote = char
+        elif char in "[{":
+            stack.append(char)
+        elif char in "]}" and stack:
+            stack.pop()
+        elif not stack:
+            if char == "#" and (not previous or previous.isspace()):
+                yield index, char
+                return
+            yield index, char
+
+
+def _split_flow(value):
+    start = 0
+    for index, char in _outside(value):
+        if char == ",":
+            yield value[start:index].strip()
+            start = index + 1
+    if tail := value[start:].strip():
+        yield tail
+
+
+def _field(value, line):
+    for index, char in _outside(value):
+        if char == ":" and (index + 1 == len(value) or value[index + 1].isspace()
+                            or value[:index].endswith(('"', "'"))):
+            key = _inline(value[:index].strip(), line).value
+            if not isinstance(key, str) or not key:
+                raise ValueError(f"Line {line}: expected a nonempty mapping key")
+            return key, value[index + 1:].strip()
+    raise ValueError(f"Line {line}: expected 'key: value'")
+
+
+def _put(mapping, key, node):
+    if key in mapping:
+        raise ValueError(f"Line {node.line}: duplicate key {key!r}")
+    mapping[key] = node
+
+
+def _inline(value, line):
+    if value.startswith("{") and value.endswith("}"):
+        result = {}
+        for entry in _split_flow(value[1:-1]):
+            key, item = _field(entry, line)
+            _put(result, key, _inline(item, line))
+    elif value.startswith("[") and value.endswith("]"):
+        result = [_inline(item, line) for item in _split_flow(value[1:-1])]
+    elif value.startswith('"'):
+        try:
+            result = json.loads(value)
+        except ValueError as error:
+            raise ValueError(f"Line {line}: invalid double-quoted value") from error
+    elif value.startswith("'") and value.endswith("'") and len(value) > 1:
+        result = value[1:-1].replace("''", "'")
+    elif value.startswith(("{", "[", "'")):
+        raise ValueError(f"Line {line}: unterminated flow value or quote")
+    else:
+        # Keep scalar spelling intact for HDL constants and parameter expressions.
+        result = value
+    return _Node(result, line, line)
+
+
+class _Document:
+    def __init__(self, text):
+        self.rows = text.splitlines(keepends=True)
+        self.tokens = []
+        for number, raw in enumerate(self.rows, 1):
+            raw = raw.rstrip("\r\n")
+            comment = next((index for index, char in _outside(raw) if char == "#"), len(raw))
+            content = raw[:comment].rstrip()
+            if not content.strip() or content.strip() in ("---", "..."):
+                continue
+            indent = len(content) - len(content.lstrip())
+            if "\t" in content[:indent]:
+                raise ValueError(f"Line {number}: use spaces for indentation")
+            self.tokens.append((number, indent, content[indent:]))
+        self.cursor = 0
+        self.root = self._block(0).value if self.tokens else {}
+        if self.cursor != len(self.tokens) or not isinstance(self.root, dict):
+            raise ValueError("Expected a top-level YAML mapping")
+
+    def _block(self, indent):
+        start, _, first = self.tokens[self.cursor]
+        sequence = first == "-" or first.startswith("- ")
+        entries = [] if sequence else {}
+        while self.cursor < len(self.tokens):
+            number, column, content = self.tokens[self.cursor]
+            if column < indent:
+                break
+            if column > indent:
+                raise ValueError(f"Line {number}: unexpected indentation")
+            if sequence and content != "-" and not content.startswith("- "):
+                break
+            self.cursor += 1
+            if sequence:
+                tail = content[1:].lstrip()
+                if not tail:
+                    node = self._value(tail, number, indent)
+                    node.line = number
+                elif tail.startswith(("{", "[")):
+                    node = _inline(tail, number)
+                else:
+                    try:
+                        key, value = _field(tail, number)
+                    except ValueError:
+                        node = _inline(tail, number)
+                    else:
+                        item_indent = column + len(content) - len(tail)
+                        items = {key: self._value(value, number, item_indent)}
+                        if self.cursor < len(self.tokens) and self.tokens[self.cursor][1] > indent:
+                            rest = self._block(item_indent)
+                            if not isinstance(rest.value, dict):
+                                raise ValueError(f"Line {rest.line}: expected item fields")
+                            for field, child in rest.value.items():
+                                _put(items, field, child)
+                        node = _Node(items, number, self.tokens[self.cursor - 1][0])
+                entries.append(node)
+            else:
+                key, value = _field(content, number)
+                node = self._value(value, number, indent)
+                node.line = number
+                _put(entries, key, node)
+        return _Node(entries, start, self.tokens[self.cursor - 1][0])
+
+    def _value(self, value, line, indent):
+        if not value and self.cursor < len(self.tokens):
+            _, column, content = self.tokens[self.cursor]
+            if column > indent or (column == indent and (content == "-" or content.startswith("- "))):
+                return self._block(column)
+        return _inline(value, line)
+
+    def map(self, key):
+        node = self.root.get(key, _Node({}, 0, 0))
+        if node.value == "":
+            return {}
+        if not isinstance(node.value, dict):
+            raise ValueError(f"Line {node.line}: {key} must be a mapping")
+        return node.value
+
+    def sequence(self, key):
+        node = self.root.get(key, _Node([], 0, 0))
+        if node.value == "":
+            return []
+        if not isinstance(node.value, list):
+            raise ValueError(f"Line {node.line}: {key} must be a sequence")
+        return node.value
+
+    def get(self, key, default=None):
+        node = self.root.get(key)
+        return node.plain() if node else default
+
+
+def _boolean(value):
+    token = str(value).lower()
+    if token not in ("true", "false"):
+        raise ValueError(f"Expected true or false, got {value!r}")
+    return token == "true"
+
+
+def _mapping(node):
+    if not isinstance(node.value, dict):
+        raise ValueError(f"Line {node.line}: expected a mapping")
+    return node.plain()
+
+
+def _resolve(base, value):
+    return str((base / value).resolve())
+
+
+def _generated_output_in(project, directory):
+    output = wrapper_path(project)
+    if not output.is_relative_to(directory) or not output.is_file():
+        return None
+    with output.open(encoding="utf-8", errors="replace") as stream:
+        if stream.readline().strip() == "// RTL Integration Studio" and (
+            stream.readline().strip() == f"// Top module  : {project.settings.top_module_name}"
+        ):
+            return str(output)
+    return None
+
+
+def import_stitch_ip(project, source, *, ip_name="", top_module=""):
+    """Import an IP through the core catalog and retain its declarative source."""
+    base = project.path.parent if project.path else Path.cwd()
+    if isinstance(source, list):
+        if not source or any(not isinstance(item, str) for item in source):
+            raise ValueError("IP source list must contain RTL paths")
+        resolved = [_resolve(base, item) for item in source]
+        inputs = resolved
+        paths = resolved
+    elif isinstance(source, (str, Path)) and source:
+        resolved = _resolve(base, source)
+        path = Path(resolved)
+        inputs = [resolved] if path.suffix.lower() in (".v", ".sv") and not path.is_dir() else resolved
+        paths = [resolved]
+        if path.is_dir() and (generated := _generated_output_in(project, path)):
+            paths = inputs = [file for file in collect_rtl_files(paths) if file != generated]
+            ip_name = ip_name or path.name
+    else:
+        raise ValueError("IP requires a source path or list of RTL paths")
+    for path in paths:
+        if not Path(path).exists():
+            raise FileNotFoundError(f"IP source does not exist: {path}")
+    # A filelist carries its own preprocessing environment. A plain source can
+    # inherit the document's explicit preprocessing environment.
+    includes = getattr(project, "document_includes", [])
+    defines = getattr(project, "document_defines", [])
+    if (includes or defines) and not (isinstance(inputs, str) and inputs.lower().endswith(".f")):
+        files = collect_rtl_files(paths)
+        parsed = parse_files(files, includes, defines)
+        tops = [name for name in parsed.modules
+                if not any(name in module.dependencies for module in parsed.modules.values())]
+        top = top_module or next(iter(tops), "")
+        package = IpPackage(
+            ip_name or top or "ip", "files", rtl_files=files, include_paths=includes, defines=defines,
+            top_module=top, candidate_tops=tops, module_names=list(parsed.modules),
+            internal_modules=[name for name in parsed.modules if name != top], diagnostics=parsed.diagnostics,
+        )
+        if package.ip_name in project.ip_packages:
+            raise ValueError(f"IP package already exists: {package.ip_name!r}")
+        for name, module in parsed.modules.items():
+            if name in project.modules and project.modules[name] != module:
+                raise ValueError(f"Module {name!r} from IP {package.ip_name!r} conflicts with the project catalog")
+        project.modules.update(parsed.modules)
+        project.source_fingerprints.update(parsed.file_fingerprints)
+        project.settings.rtl_files = list(dict.fromkeys([*project.settings.rtl_files, *files]))
+        project.ip_packages[package.ip_name] = package
+    else:
+        package = project.import_ip(inputs, ip_name=ip_name, top_module=top_module)
+    if not package.top_module or package.top_module not in package.module_names:
+        raise ValueError(f"IP {package.ip_name!r} has no usable top module {package.top_module!r}")
+    if isinstance(project, _StitchProject):
+        project.package_sources[package.ip_name] = resolved
+    return package
+
+
+def _bus_handle(project, handle):
+    """Resolve a canvas bus handle or declarative owner.prefix shorthand."""
+    if "::bus:" in handle:
+        owner, name = handle.split("::bus:", 1)
+        name = name.removesuffix("::opposite").removesuffix(":out")
+        if owner in ("TOP_INPUTS", "TOP_OUTPUTS", "TOP_INOUTS"):
+            owner = "TOP"
+    elif handle.startswith("TOP:"):
+        owner, name = "TOP", handle[4:]
+    elif "." in handle:
+        owner, name = handle.split(".", 1)
+    else:
+        owner, name = handle, ""
+    if owner != "TOP" and owner not in project.instances:
+        raise ValueError(f"Unknown bus owner {owner!r}")
+    groups = [group for group in detect_bus_groups(project) if group["owner"] == owner]
+    for group in groups:
+        prefix = group["prefix"].rstrip("_")
+        if name in (f"{group['protocol']}:{prefix}", prefix or group["protocol"]):
+            return owner, prefix, set(group["ports"])
+    matching = [group for group in groups if group["protocol"] == name]
+    if len(matching) == 1:
+        return owner, matching[0]["prefix"].rstrip("_"), set(matching[0]["ports"])
+    if name == "clk_rst":
+        return owner, "", None
+    return owner, name, None
+
+
+def connect_bus(project, source, target, *, replace_existing=False):
+    source_owner, source_prefix, source_pins = _bus_handle(project, source)
+    target_owner, target_prefix, target_pins = _bus_handle(project, target)
+    plan = plan_bus_bundle_match(
+        project, source_owner=source_owner, target_owner=target_owner, source_prefix=source_prefix,
+        target_prefix=target_prefix, replace_existing=replace_existing,
+    )
+    for pins in (source_pins, target_pins):
+        if pins is not None:
+            plan.proposals[:] = [item for item in plan.proposals if item.source in pins or item.destination in pins]
+    previous = set(project.connections)
+    _, errors = apply_wiring_plan(project, plan)
+    if errors:
+        raise ValueError("\n".join(errors))
+    return [conn for key, conn in project.connections.items() if key not in previous]
+
+
+def _declare_connection(project, source, target, mapping, msb, lsb, pad, *, inout):
+    """Retain declarative bindings when an existing port's width or type changes."""
+    engine = project.connection_engine
+    source_port = project.get_endpoint(source)
+    if inout and (source_port is None or source_port.direction != PortDirection.INOUT):
+        raise ValueError("An inout rule requires two inout endpoints")
+    verdict = engine.validate(source, target, mapping, msb, lsb, pad)
+    if verdict.ok:
+        return engine.connect(source, target, mapping, msb, lsb, pad)
+    if verdict.error_code not in ("WIDTH_MISMATCH", "TYPE_MISMATCH", "UNKNOWN_WIDTH", "UNRESOLVED_TYPE", "INOUT_CONFLICT"):
+        raise ConnectionValidationError(verdict)
+    if source_port.direction == PortDirection.INOUT:
+        net = engine._join_inout(source, target)
+    else:
+        net = project.find_net_by_driver(source) or engine._create_net(
+            suggest_net_name(project, source, target), source,
+        )
+        net.sinks.append(target)
+    conn_id = _identity("conn_", source, target)
+    conn = Connection(
+        conn_id, source, target, net.net_id, mapping, msb, lsb, pad, engine.connection_type(source, target),
+        ConnectionStatus.STALE, verdict.message,
+    )
+    project.connections[conn_id] = conn
+    return conn
+
+
+def _wiring(project, entry, line):
+    engine = project.connection_engine
+    kinds = [key for key in ("pin", "clk", "rst", "reset", "bus", "inout", "tie") if key in entry]
+    if len(kinds) != 1:
+        raise ValueError("Expected one connection rule per item")
+    kind = kinds[0]
+    expression = entry[kind]
+    separator = {"tie": "=", "bus": "<->", "inout": "<->"}.get(kind, "->")
+    if not isinstance(expression, str) or separator not in expression:
+        raise ValueError(f"Expected {separator!r} in {kind} rule")
+    source, targets = (token.strip() for token in expression.split(separator, 1))
+    if kind == "tie":
+        engine.set_tie_off(source, targets)
+        return []
+    if kind == "bus":
+        connections = connect_bus(project, source, targets)
+        if not connections:
+            raise ValueError(f"No compatible bus signals for {expression!r}")
+    else:
+        destinations = _inline(targets, line).plain() if targets.startswith("[") else [targets]
+        if not destinations:
+            raise ValueError("Connection target list cannot be empty")
+        mapping = WidthMapping(entry.get("mapping", "FULL"))
+        msb = int(entry["msb"]) if "msb" in entry else None
+        lsb = int(entry["lsb"]) if "lsb" in entry else None
+        connections = [_declare_connection(project, source, target, mapping, msb, lsb, entry.get("pad", ""),
+                                            inout=kind == "inout") for target in destinations]
+    if entry.get("net"):
+        for net_id in dict.fromkeys(conn.net_id for conn in connections):
+            engine.rename_net(net_id, entry["net"])
+    return connections
+
+
+def _identity(prefix, *parts):
+    return prefix + hashlib.sha256("\0".join(parts).encode()).hexdigest()[:24]
+
+
+def _stabilize_ids(project):
+    net_ids = {}
+    for net in project.nets.values():
+        old = net.net_id
+        net.net_id = _identity("net_", net.driver or "", *sorted(net.inout_members))
+        net_ids[old] = net.net_id
+    project.nets = {net.net_id: net for net in project.nets.values()}
+    for connection in project.connections.values():
+        connection.conn_id = _identity("conn_", connection.source, connection.destination)
+        connection.net_id = net_ids[connection.net_id]
+    project.connections = {conn.conn_id: conn for conn in project.connections.values()}
+
+
+def _load_yaml(text, path):
+    doc = _Document(text)
+    top = doc.get("top", "top_wrapper")
+    if not isinstance(top, str) or not (is_valid_identifier(top) or top.upper() == "TOP"):
+        raise ValueError(f"Invalid top module name: {top!r}")
+    language = doc.get("language", "verilog")
+    if language == "systemverilog":
+        language = "sv"
+    if language not in ("verilog", "sv"):
+        raise ValueError(f"Unsupported wrapper language: {language!r}")
+    includes = [_resolve(path.parent, item) for item in doc.get("include_paths", [])]
+    defines = doc.get("defines", [])
+    project = _StitchProject(path, ProjectSettings(
+        top_module_name=top, wrapper_language=language, ansi_style=_boolean(doc.get("ansi", "true")),
+        include_paths=includes, defines=defines,
+    ), doc.get("output", ""))
+    project.document_includes = includes
+    project.document_defines = defines
+    lines = {"top": doc.root.get("top", _Node(None, 1, 1)).line}
+    packages = {}
+    diagnostics = []
+    for entry in doc.sequence("sources"):
+        project.settings.rtl_files.append(_resolve(path.parent, entry.plain()))
+    with project.transaction("Load Stitch specification"):
+        for section in ("packages", "ips"):
+            for name, node in doc.map(section).items():
+                fields = _mapping(node)
+                try:
+                    source = fields.get("from")
+                    package_name = fields.get("package", name if section == "packages" else "")
+                    if source is None:
+                        package = project.ip_packages[package_name]
+                    else:
+                        if not source or not isinstance(source, (str, list)):
+                            raise ValueError("IP requires a source path or list of RTL paths")
+                        base = path.parent
+                        resolved = ([_resolve(base, item) for item in source] if isinstance(source, list)
+                                    else _resolve(base, source))
+                        key = (tuple(resolved) if isinstance(resolved, list) else resolved, fields.get("top", ""))
+                        package = project.ip_packages.get(package_name) if package_name else packages.get(key)
+                        if package is None:
+                            package = import_stitch_ip(project, resolved, ip_name=package_name, top_module=key[1])
+                            packages[key] = package
+                            diagnostics.extend(package.diagnostics)
+                        else:
+                            if project.package_sources[package.ip_name] != resolved or (
+                                key[1] and key[1] != package.top_module
+                            ):
+                                raise ValueError(f"Conflicting source or top for package {package.ip_name!r}")
+                    if section == "packages":
+                        project.declared_packages.add(package.ip_name)
+                    else:
+                        if fields.get("top", package.top_module) != package.top_module:
+                            raise ValueError(f"Instances must use the IP top {package.top_module!r}")
+                        raw_params = fields.get("params") or {}
+                        project.add_instance(package.top_module, name, {key: str(value) for key, value in raw_params.items()})
+                        project.instance_packages[name] = package.ip_name
+                        lines[f"ip:{name}"] = node.line
+                except (KeyError, AttributeError, OSError, TypeError, ValueError) as error:
+                    raise ValueError(f"Line {node.line}: {error}") from error
+        for node in doc.sequence("top_ports"):
+            row = _mapping(node)
+            try:
+                attrs = {key: row[key] for key in ("range", "data_type", "description") if key in row}
+                port = project.add_top_port(
+                    row["name"], row["dir"], width=int(row.get("width", 1)),
+                    signed=_boolean(row.get("signed", "false")), **attrs,
+                )
+                lines[f"top_port:{port.port_name}"] = node.line
+            except (KeyError, TypeError, ValueError) as error:
+                raise ValueError(f"Line {node.line}: {error}") from error
+        for node in doc.sequence("connect"):
+            entry = _mapping(node)
+            try:
+                for conn in _wiring(project, entry, node.line):
+                    lines[f"conn:{conn.source}->{conn.destination}"] = node.line
+                if "tie" in entry:
+                    lines["tie:" + entry["tie"].split("=", 1)[0].strip()] = node.line
+            except (KeyError, TypeError, ValueError) as error:
+                raise ValueError(f"Line {node.line}: {error}") from error
+        for node in doc.sequence("waivers"):
+            row = _mapping(node)
+            try:
+                waiver = project.add_waiver(row["rule"], row.get("instance", "*"), row.get("port", "*"), row["reason"])
+                lines[f"waiver:{waiver.waiver_id}"] = node.line
+            except (KeyError, TypeError, ValueError) as error:
+                raise ValueError(f"Line {node.line}: {error}") from error
+    _stabilize_ids(project)
+    for conn in project.connections.values():
+        line = lines[f"conn:{conn.source}->{conn.destination}"]
+        lines[f"conn:{conn.conn_id}"] = line
+        lines.setdefault(f"net:{project.nets[conn.net_id].net_name}", line)
+    return project, lines, list(dict.fromkeys(diagnostics))
+
+
+def read_project_text(path):
+    with Path(path).open(encoding="utf-8", newline="") as stream:
+        return stream.read()
+
+
+def _load_legacy(path, text, from_disk):
+    if from_disk:
+        return _EditorProject.load(path)
+    # The core legacy loader accepts a file. Resolve source paths from the
+    # original document before staging an editor overlay for that loader.
+    data = json.loads(text)
+    for section in ("modules", "ip_packages"):
+        rows = data.setdefault(section, [])
+        if isinstance(rows, dict):
+            key = "module_name" if section == "modules" else "ip_name"
+            data[section] = [{key: name, **row} for name, row in rows.items()]
+    data.setdefault("settings", {})
+    Project._normalize_paths(data, path.parent, for_save=False)
+    with TemporaryDirectory(prefix="rtl-stitch-legacy-") as directory:
+        snapshot = Path(directory) / path.name
+        snapshot.write_text(json.dumps(data), encoding="utf-8")
+        project = _EditorProject.load(snapshot)
+    project.path = path
+    return project
+
+
+def wrapper_path(project, *, language=None, base_dir=None):
+    language = language or project.settings.wrapper_language
+    base = project.path.parent if project.path else base_dir or Path.cwd()
+    output = getattr(project, "output", "") or (
+        Path(project.settings.output_dir) / project.settings.top_module_name
+    )
+    return normalize_output_path(base / output, language).resolve()
+
+
+def render_wrapper(project, options=None, report: DrcReport | None = None, *, preview=True):
+    report = report if report is not None else DrcChecker.run(project)
+    code = WrapperGenerator.generate(project, options, report, allow_blocked_preview=preview)
+    return re.sub(r"^// Generated   : .*\n", "", code, flags=re.MULTILINE)
+
+
+def _wrapper_lines(project, code):
+    lines = {}
+    instance = ""
+    nets = {}
+    named = _WrapperLayout(project, project.settings.wrapper_language).net_names
+    for number, raw in enumerate(code.splitlines(), 1):
+        line = raw.strip()
+        if line.startswith("module "):
+            lines["top"] = number
+        elif declaration := re.fullmatch(rf"(?:input|output|inout)\s+(?:.*\s+)?({_WRAPPER_IDENTIFIER})[,;]?", line):
+            lines[f"top_port:{declaration[1]}"] = number
+            lines[f"port:TOP:{declaration[1]}"] = number
+        elif declaration := re.fullmatch(rf"(?:wire|logic)\s+(?:.*\s+)?({_WRAPPER_IDENTIFIER});", line):
+            nets[declaration[1]] = number
+        elif assignment := re.match(rf"assign ({_WRAPPER_IDENTIFIER})\s*=", line):
+            lines[f"assignment:{assignment[1]}"] = number
+        elif match := re.fullmatch(rf"(?:{_WRAPPER_IDENTIFIER}|\))\s+({_WRAPPER_IDENTIFIER})\s+\((?:\);)?", line):
+            instance = match[1]
+            if instance in project.instances:
+                lines[f"ip:{instance}"] = number
+        elif line == ");":
+            instance = ""
+        elif instance and (match := re.match(rf"\.({_WRAPPER_IDENTIFIER})\s+\(", line)):
+            lines[f"port:{instance}.{match[1]}"] = number
+            lines[f"pin:{instance}.{match[1]}"] = number
+    for net in project.nets.values():
+        alias = named.get(net.net_id, "")
+        number = nets.get(alias) or lines.get(f"top_port:{alias}")
+        if number:
+            lines[f"net:{net.net_name}"] = number
+    return lines
+
+
+def promote_top_port(project, endpoint, name=None):
+    is_top, owner, pin_name = parse_endpoint_ref(endpoint)
+    pin = project.get_endpoint(endpoint)
+    if is_top or pin is None or not pin.type_ok:
+        raise ValueError(f"Expected a resolved instance port: {endpoint!r}")
+    engine = project.connection_engine
+    net = None
+    if pin.direction == PortDirection.OUTPUT:
+        net = project.find_net_by_driver(endpoint)
+    elif pin.direction == PortDirection.INOUT:
+        net = engine._find_inout_net(endpoint)
+    reusable = net.net_id if net is not None else None
+    if name is None:
+        plain = pin_name if re.fullmatch(_WRAPPER_IDENTIFIER, pin_name) else sanitize_identifier(pin_name)
+        qualified = f"{owner}_{plain}"
+        names = chain((plain, qualified), (f"{qualified}_{index}" for index in count(2)))
+        name = next(item for item in names if _editor_name_available(project, item, ignore_net_id=reusable))
+    project._require_name(name, ignore_net_id=reusable)
+    ref = make_top_ref(name)
+    with project.transaction("Promote instance port"):
+        reuse_net_name = net is not None and name == net.net_name
+        if reuse_net_name:
+            # The existing net and its new port will share the same wrapper signal.
+            net.net_name = ""
+        project.add_top_port(name, pin.direction, width=pin.width, range=pin.range,
+                             data_type=pin.data_type, signed=pin.signed)
+        engine.clear_tie_off(endpoint)
+        if pin.direction == PortDirection.OUTPUT:
+            engine.connect(endpoint, ref)
+        else:
+            engine.connect(ref, endpoint)
+        if reuse_net_name:
+            net.net_name = name
+    return name
+
+
+def rename_top_port(project, old_name, new_name):
+    if old_name not in project.top_ports:
+        raise ValueError(f"Unknown top port: {old_name!r}")
+    if not re.fullmatch(_WRAPPER_IDENTIFIER, new_name) or new_name in VERILOG_KEYWORDS:
+        raise ValueError(f"Invalid Verilog identifier: {new_name!r}")
+    if old_name == new_name:
+        return
+    old_ref = make_top_ref(old_name)
+    alias = next((net for net in project.nets.values() if net.net_name == old_name and old_ref in (
+        net.driver, *net.sinks, *net.inout_members,
+    )), None)
+    with project.transaction("Rename top port"):
+        project.edit_top_port(old_name, new_name)
+        if alias is not None and is_valid_identifier(new_name):
+            project.connection_engine.rename_net(alias.net_id, new_name)
+        for waiver in list(project.waivers.values()):
+            if waiver.instance == "TOP" and waiver.port == old_name:
+                project.remove_waiver(waiver.waiver_id)
+                project.add_waiver(Waiver(waiver.rule_id, "TOP", new_name, waiver.reason))
+
+
+def reconcile_wrapper(project, imported):
+    """Apply the imported graph while retaining the document's catalog and waivers."""
+    for name, port in imported.top_ports.items():
+        prior = project.top_ports.get(name)
+        if prior is not None:
+            port.description = prior.description
+    if isinstance(project, _StitchProject):
+        project.instance_packages = {
+            name: package for name, package in project.instance_packages.items()
+            if name in imported.instances and imported.instances[name].module_name == project.ip_packages[package].top_module
+        }
+    project.modules = {**imported.modules, **project.modules}
+    project.top_ports = imported.top_ports
+    project.instances = imported.instances
+    project.connections = imported.connections
+    project.nets = imported.nets
+    project.tie_offs = imported.tie_offs
+
+
+def load_stitch_yaml(path: str | Path, *, text_override: str | None = None) -> LoadedSpec:
+    path = Path(path).resolve()
+    text = read_project_text(path) if text_override is None else text_override
+    if is_legacy_text(path, text):
+        project = _load_legacy(path, text, text_override is None)
+        lines, warnings = {}, []
+    else:
+        project, lines, warnings = _load_yaml(text, path)
+    code = render_wrapper(project)
+    return LoadedSpec(project, path, lines, _wrapper_lines(project, code), code, warnings)
+
+
+def _relative(base, path):
+    return Path(os.path.relpath(path, base)).as_posix()
+
+
+def _source_value(project, package, base):
+    source = getattr(project, "package_sources", {}).get(package.ip_name)
+    if source is None:
+        source = package.filelist_path or package.rtl_files
+    if isinstance(source, str):
+        return _relative(base, source)
+    files = [_relative(base, item) for item in source]
+    return files[0] if len(files) == 1 else files
+
+
+def _default_ip_name(source, top):
+    if isinstance(source, str):
+        path = Path(source)
+        if path.suffix.lower() == ".f":
+            return path.parent.name if path.stem == "filelist" else path.stem
+        if path.suffix.lower() not in (".v", ".sv"):
+            return path.name
+    return top
+
+
+def _port_row(port):
+    row = {"name": port.port_name, "dir": str(port.direction), "width": port.width}
+    if port.range and port.range != (f"[{port.width - 1}:0]" if port.width > 1 else ""):
+        row["range"] = port.range
+    if port.data_type not in ("wire", "logic"):
+        row["data_type"] = port.data_type
+    if port.signed:
+        row["signed"] = True
+    if port.description:
+        row["description"] = port.description
+    return row
+
+
+def _clock_kind(ref):
+    pin = re.split(r"[.:]", ref)[-1]
+    for patterns, kind in ((CLOCK_PATTERNS, "clk"), (RESET_PATTERNS, "rst")):
+        if any(re.search(pattern, pin, re.IGNORECASE) for pattern in patterns):
+            return kind
+    return ""
+
+
+def _connect_rows(project):
+    rows = {}
+    first = {}
+    counts = {}
+    for conn in project.connections.values():
+        first.setdefault(conn.net_id, conn)
+        counts[conn.net_id] = counts.get(conn.net_id, 0) + 1
+    # Reproduce the engine's default names in connection order, retaining an
+    # explicit name only when it changes the generated net.
+    shadow = Project()
+    shadow.instances = project.instances
+    shadow.top_ports = project.top_ports
+    explicit = {}
+    for net_id, conn in first.items():
+        net = project.nets[net_id]
+        suggest = suggest_inout_net_name if net.net_type == NetType.INOUT else suggest_net_name
+        if net.net_name != suggest(shadow, conn.source, conn.destination):
+            explicit[net_id] = net.net_name
+        shadow.nets[net_id] = net
+    for conn in project.connections.values():
+        inout = project.nets[conn.net_id].net_type == NetType.INOUT
+        kind = "inout" if inout else "pin"
+        if not inout and counts[conn.net_id] > 1 and conn.width_mapping == WidthMapping.FULL:
+            kind = _clock_kind(conn.source) or _clock_kind(conn.destination) or "pin"
+        separator = "<->" if inout else "->"
+        row = {kind: f"{conn.source} {separator} {conn.destination}"}
+        if conn.width_mapping != WidthMapping.FULL:
+            row["mapping"] = str(conn.width_mapping)
+        if conn.mapping_msb is not None:
+            row["msb"] = conn.mapping_msb
+        if conn.mapping_lsb is not None:
+            row["lsb"] = conn.mapping_lsb
+        if conn.mapping_custom:
+            row["pad"] = conn.mapping_custom
+        name = explicit.get(conn.net_id)
+        if name is not None and (name not in project.top_ports or make_top_ref(name) in (conn.source, conn.destination)):
+            # A wrapper port becomes a legal net alias when its own connection is added.
+            row["net"] = name
+        rows[(conn.source, conn.destination)] = row
+    rows.update({(ref,): {"tie": f"{ref} = {value}"} for ref, value in project.tie_offs.items()})
+    return rows
+
+
+def _sections(project, base):
+    packages = project.ip_packages
+    assigned = {}
+    associations = getattr(project, "instance_packages", {})
+    for instance in project.instances.values():
+        package = packages.get(associations.get(instance.instance_name))
+        if package is None:
+            package = next((item for item in packages.values() if item.top_module == instance.module_name), None)
+        if package is not None:
+            assigned[instance.instance_name] = package
+    declared = (packages.keys() - {package.ip_name for package in assigned.values()}) | (
+        getattr(project, "declared_packages", set()) & packages.keys()
+    )
+    catalog = {
+        name: {"from": _source_value(project, package, base), "top": package.top_module}
+        for name, package in packages.items() if name in declared
+    }
+    ips = {}
+    files = project.ordered_rtl_files()
+    represented = {path for package in packages.values() for path in package.rtl_files}
+    for name, instance in project.instances.items():
+        module = project.modules.get(instance.module_name)
+        package = assigned.get(name)
+        if package is not None and package.ip_name in declared:
+            row = {"package": package.ip_name}
+        elif package is not None:
+            source = _source_value(project, package, base)
+            row = {"from": source, "top": instance.module_name}
+            if package.ip_name != _default_ip_name(source, instance.module_name):
+                row["package"] = package.ip_name
+        else:
+            if module is None or not module.source_file:
+                raise ValueError(f"No RTL source for module {instance.module_name!r}")
+            use_files = files if module.dependencies or module.package_dependencies else [module.source_file]
+            use_files = use_files or [module.source_file]
+            represented.update(use_files)
+            paths = [_relative(base, path) for path in use_files]
+            row = {"from": paths[0] if len(paths) == 1 else paths, "top": instance.module_name}
+        if instance.parameter_overrides:
+            row["params"] = dict(instance.parameter_overrides)
+        ips[name] = row
+    return {
+        "sources": {path: _relative(base, path) for path in files if path not in represented},
+        "packages": catalog,
+        "ips": ips,
+        "top_ports": {port.port_name: _port_row(port) for port in project.top_ports.values()},
+        "connect": _connect_rows(project),
+        "waivers": {
+            waiver.waiver_id: {"rule": waiver.rule_id, "instance": waiver.instance, "port": waiver.port,
+                               "reason": waiver.reason}
+            for waiver in project.waivers.values()
+        },
+    }
+
+
+def _scalar(value, *, rule=False):
+    if isinstance(value, bool):
+        return str(value).lower()
+    if isinstance(value, list):
+        return "[" + ", ".join(_scalar(item) for item in value) + "]"
+    value = str(value)
+    if (not value or value != value.strip() or value.endswith(":") or value[0] in "-?:,[]{}#&*!|>'\"%@`"
+            or re.search(r"[:#]\s|[\r\n\t]|\s#", value)
+            or (not rule and any(char in value for char in "[],{}"))):
+        return json.dumps(value, ensure_ascii=False)
+    return value
+
+
+def _groups(rows):
+    groups = {}
+    ordered = []
+    for row in rows:
+        kind = next(iter(row))
+        if kind in ("clk", "rst") and "mapping" not in row:
+            source, target = row[kind].split(" -> ", 1)
+            fields = {key: value for key, value in row.items() if key != kind}
+            key = (kind, source, tuple(fields.items()))
+            if key not in groups:
+                groups[key] = []
+                ordered.append(key)
+            groups[key].append(target)
+        else:
+            ordered.append(row)
+    for item in ordered:
+        if isinstance(item, tuple):
+            kind, source, fields = item
+            targets = groups[item]
+            target = "[" + ", ".join(targets) + "]" if len(targets) > 1 else targets[0]
+            yield {kind: f"{source} -> {target}", **dict(fields)}
+        else:
+            yield item
+
+
+def _finish_group(group):
+    kind, source, fields, targets = group
+    target = "[" + ", ".join(targets) + "]" if len(targets) > 1 else targets[0]
+    return {kind: f"{source} -> {target}", **fields}
+
+
+def _render_entries(section, entries):
+    if section in ("packages", "ips"):
+        for name, fields in entries.items():
+            yield f"  {_scalar(name)}:"
+            for key, value in fields.items():
+                if key == "params":
+                    yield "    params:"
+                    for param, override in value.items():
+                        yield f"      {_scalar(param)}: {_scalar(override)}"
+                else:
+                    yield f"    {key}: {_scalar(value)}"
+    elif section == "sources":
+        yield from (f"  - {_scalar(value)}" for value in entries.values())
+    else:
+        rows = _groups(entries.values()) if section == "connect" else entries.values()
+        for row in rows:
+            for index, (key, value) in enumerate(row.items()):
+                prefix = "  - " if index == 0 else "    "
+                yield f"{prefix}{key}: {_scalar(value, rule=section == 'connect' and index == 0)}"
+
+
+def _render_section(section, entries):
+    if not entries:
+        empty = "{}" if section in ("ips", "packages") else "[]"
+        return [f"{section}: {empty}"]
+    return [f"{section}:", *_render_entries(section, entries)]
+
+
+def dump_stitch_yaml(project: Project, *, base_dir: Path | None = None) -> str:
+    base = Path(base_dir or (project.path.parent if project.path else Path.cwd())).resolve()
+    settings = project.settings
+    language = "sv" if settings.wrapper_language == "systemverilog" else settings.wrapper_language
+    rows = [
+        f"top: {_scalar(settings.top_module_name)}", f"language: {language}",
+        f"ansi: {_scalar(settings.ansi_style)}", f"output: {_scalar(_relative(base, wrapper_path(project, base_dir=base)))}",
+    ]
+    for key, values in (
+        ("include_paths", [_relative(base, path) for path in getattr(project, "document_includes", settings.include_paths)]),
+        ("defines", getattr(project, "document_defines", settings.defines)),
+    ):
+        if values:
+            rows.append(f"{key}: {_scalar(values)}")
+    for key, entries in _sections(project, base).items():
+        if entries or key not in ("packages", "sources"):
+            rows.extend(["", *_render_section(key, entries)])
+    return "\n".join(rows) + "\n"
+
+
+def snapshot_spec(project):
+    """Capture editable declarative rows before an RPC mutates the project."""
+    return _sections(project, project.path.parent)
+
+
+def is_legacy_text(path, text):
+    return Path(path).suffix.lower() in (".rtlis", ".ldrit") and text.lstrip().startswith("{")
+
+
+def _dump_legacy(project, path):
+    original_path, original_dirty = project.path, project.dirty
+    with TemporaryDirectory(prefix="rtl-stitch-legacy-") as directory:
+        snapshot = Path(directory) / path.name
+        try:
+            project.save(snapshot)
+            data = json.loads(snapshot.read_text(encoding="utf-8"))
+        finally:
+            project.path, project.dirty = original_path, original_dirty
+        Project._normalize_paths(data, snapshot.parent, for_save=False)
+    Project._normalize_paths(data, path.parent, for_save=True)
+    return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+
+
+def _original_entries(doc, section, loaded, original):
+    if section in ("ips", "packages"):
+        for name, node in doc.map(section).items():
+            yield node, [name]
+    elif section == "sources":
+        for node in doc.sequence(section):
+            yield node, [_resolve(loaded.yaml_path.parent, node.plain())]
+    elif section == "connect":
+        by_line = {}
+        for key in original:
+            mark = f"conn:{key[0]}->{key[1]}" if len(key) == 2 else f"tie:{key[0]}"
+            by_line.setdefault(loaded.line_map[mark], []).append(key)
+        for node in doc.sequence(section):
+            yield node, by_line.get(node.line, [])
+    else:
+        for node in doc.sequence(section):
+            row = node.plain()
+            key = row["name"] if section == "top_ports" else "|".join((
+                row["rule"], row.get("instance", "*"), row.get("port", "*"),
+            ))
+            yield node, [key]
+
+
+def _preserve_comments(old, new):
+    comments = []
+    for row in old:
+        if (index := next((i for i, char in _outside(row) if char == "#"), None)) is not None:
+            comments.append((not row[:index].strip(), row[index:].rstrip(), row[:index].rstrip()))
+    for standalone, comment, prefix in comments:
+        if new and not standalone and prefix == old[0][:len(prefix)] and "#" not in new[0]:
+            new[0] += "  " + comment
+        else:
+            indent = len(old[0]) - len(old[0].lstrip()) if old else 0
+            new.append(" " * indent + comment)
+    return new
+
+
+def edit_stitch_yaml(loaded, text, before):
+    """Apply semantic row changes while retaining untouched YAML text verbatim."""
+    if is_legacy_text(loaded.yaml_path, text):
+        return _dump_legacy(loaded.project, loaded.yaml_path)
+    doc = _Document(text)
+    after = snapshot_spec(loaded.project)
+    edits = []
+    for section, original in before.items():
+        current = after[section]
+        reorder = False
+        if section == "top_ports":
+            existing_order = [key for key in original if key in current]
+            appended_order = [key for key in current if key not in original]
+            reorder = existing_order + appended_order != list(current)
+        if original == current and not reorder:
+            continue
+        header = doc.root.get(section)
+        if header is None:
+            edits.append((len(doc.rows), len(doc.rows), ["", *_render_section(section, current)]))
+            continue
+        entries = list(_original_entries(doc, section, loaded, original))
+        if reorder or not entries or any(node.line == header.line for node, _ in entries):
+            start, end = header.line - 1, header.end
+            replacement = _preserve_comments(doc.rows[start:end], _render_section(section, current))
+            edits.append((start, end, replacement))
+            continue
+        claimed = set()
+        for node, keys in entries:
+            claimed.update(keys)
+            if all(key in current and original.get(key) == current[key] for key in keys):
+                continue
+            retained = {key: current[key] for key in keys if key in current}
+            start, end = node.line - 1, node.end
+            old = doc.rows[start:end]
+            indent = len(old[0]) - len(old[0].lstrip())
+            replacement = [" " * indent + line[2:] for line in _render_entries(section, retained)]
+            edits.append((start, end, _preserve_comments(old, replacement)))
+        additions = {key: value for key, value in current.items() if key not in claimed}
+        if additions:
+            old = doc.rows[entries[0][0].line - 1]
+            indent = len(old) - len(old.lstrip())
+            additions = [" " * indent + line[2:] for line in _render_entries(section, additions)]
+            edits.append((header.end, header.end, additions))
+    newline = "\r\n" if "\r\n" in text else "\n"
+    for start, end, replacement in sorted(reversed(edits), key=lambda edit: edit[:2], reverse=True):
+        if replacement and start and not doc.rows[start - 1].endswith(("\n", "\r")):
+            doc.rows[start - 1] += newline
+        doc.rows[start:end] = [line + newline for line in replacement]
+    return "".join(doc.rows)

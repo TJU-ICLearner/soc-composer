@@ -1,0 +1,56 @@
+import { busToggleLabel, strings } from '../i18n';
+import type { FileKind, Language, Theme, VerilatorResult } from '../types';
+
+interface Props {
+  language: Language;
+  theme: Theme;
+  folded: boolean;
+  cursor?: { fileKind: FileKind; line: number };
+  running: boolean;
+  result?: VerilatorResult;
+  onSmartConnect: () => void;
+  onFold: () => void;
+  onLayout: () => void;
+  onVerilator: () => void;
+  onLanguage: (language: Language) => void;
+  onTheme: (theme: Theme) => void;
+  onOpenYaml: () => void;
+}
+
+export function TopToolbar(props: Props) {
+  const { language, theme, folded, cursor, running, result } = props;
+  const copy = strings(language);
+  const elapsed = result?.walltimeMs === undefined ? '' : ` · ${result.walltimeMs}ms`;
+  const verilator = result ? `Verilator ${result.passed ? 'PASS' : 'FAIL'}${elapsed}` : 'Verilator';
+  const themeLabel = theme === 'light' ? copy.switchDark : copy.switchLight;
+  return (
+    <div className="toolbar-area">
+      <div className="canvas-controls">
+        <div className="canvas-toolbar" role="toolbar" aria-label={copy.canvas}>
+          <button type="button" onClick={props.onSmartConnect}><span aria-hidden="true">✨</span> {copy.smartConnect}</button>
+          <button type="button" aria-pressed={folded} onClick={props.onFold}><span aria-hidden="true">▤</span> {busToggleLabel(language, folded)}</button>
+          <button type="button" onClick={props.onLayout}><span aria-hidden="true">⊞</span> {copy.autoLayout}</button>
+          <button type="button" onClick={props.onVerilator} disabled={running} title={result?.message}
+            data-result={result && (result.passed ? 'pass' : 'fail')}>
+            <span aria-hidden="true">{result ? '▷' : '▶'}</span> {running ? copy.verilatorRunning : verilator}
+          </button>
+          <div className="toolbar-utilities">
+            <button type="button" className="yaml-button" onClick={props.onOpenYaml} title={copy.openYaml} aria-label={copy.openYaml}>
+              <span aria-hidden="true">{'</>'}</span> YAML
+            </button>
+            <button type="button" className="theme-toggle" title={themeLabel} aria-label={themeLabel}
+              onClick={() => props.onTheme(theme === 'light' ? 'dark' : 'light')}>
+              <span aria-hidden="true" data-current={theme === 'light'}>☀</span><span aria-hidden="true">/</span>
+              <span aria-hidden="true" data-current={theme === 'dark'}>☾</span>
+            </button>
+            <button type="button" className="language-toggle" title={copy.language}
+              aria-label={copy.language} onClick={() => props.onLanguage(language === 'en' ? 'zh' : 'en')}>
+              <span data-current={language === 'en'}>EN</span><span aria-hidden="true">/</span><span data-current={language === 'zh'}>中文</span>
+            </button>
+          </div>
+        </div>
+      </div>
+      {cursor && <span className="sync-pill" role="status">⇄ {copy.syncedLine(cursor.fileKind, cursor.line)}</span>}
+    </div>
+  );
+}
