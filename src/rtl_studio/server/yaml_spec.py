@@ -11,11 +11,13 @@ from itertools import chain, count
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from pyslang import ast, syntax
+
 from rtl_studio.checker.drc import DrcChecker, DrcReport
 from rtl_studio.core.connection_engine import ConnectionValidationError
 from rtl_studio.core.models import (
     Connection, ConnectionStatus, IpPackage, NetType, PortDirection, ProjectSettings, Waiver, WidthMapping,
-    make_top_ref, parse_endpoint_ref,
+    make_inst_ref, make_top_ref, parse_endpoint_ref,
 )
 from rtl_studio.core.naming import (
     VERILOG_KEYWORDS, is_scope_name_available, is_valid_identifier, sanitize_identifier,
@@ -29,17 +31,18 @@ from rtl_studio.generator.wrapper_gen import (
     GenerationOptions, WrapperGenerator, _WrapperLayout, normalize_output_path,
 )
 from rtl_studio.parser.dependency import collect_rtl_files
-from rtl_studio.parser.slang_parser import parse_files
+from rtl_studio.parser.slang_parser import _compile, _line_at, _path_at, _read_sources, parse_files
 
 
 @dataclass
 class LoadedSpec:
     project: Project
-    yaml_path: Path
+    yaml_path: Path | None
     line_map: dict[str, int]
     verilog_line_map: dict[str, int]
     wrapper_code: str
     parse_warnings: list[str]
+    rtl_path: Path | None = None
 
 
 _WRAPPER_IDENTIFIER = r"[A-Za-z_][A-Za-z0-9_$]*"
@@ -348,7 +351,8 @@ def import_stitch_ip(project, source, *, ip_name="", top_module=""):
 
 def _bus_handle(project, handle):
     """Resolve a canvas bus handle or declarative owner.prefix shorthand."""
-    if "::bus:" in handle:
+    canvas_handle = "::bus:" in handle
+    if canvas_handle:
         owner, name = handle.split("::bus:", 1)
         name = name.removesuffix("::opposite").removesuffix(":out")
         if owner in ("TOP_INPUTS", "TOP_OUTPUTS", "TOP_INOUTS"):
@@ -361,6 +365,12 @@ def _bus_handle(project, handle):
         owner, name = handle, ""
     if owner != "TOP" and owner not in project.instances:
         raise ValueError(f"Unknown bus owner {owner!r}")
+    if canvas_handle and name in ("clock", "clk_rst", "reset"):
+        kind = "rst" if name == "reset" else "clk"
+        refs = (map(make_top_ref, project.top_ports) if owner == "TOP" else (
+            make_inst_ref(owner, port.port_name) for port in project.instances[owner].resolved_ports
+        ))
+        return owner, "", {ref for ref in refs if _clock_kind(ref) == kind}
     groups = [group for group in detect_bus_groups(project) if group["owner"] == owner]
     for group in groups:
         prefix = group["prefix"].rstrip("_")
@@ -568,6 +578,23 @@ def read_project_text(path):
         return stream.read()
 
 
+def find_sub_spec(source_file, module):
+    if not source_file:
+        return None
+    suffixes = (".soc.yaml", ".composer.yaml", ".stitch.yaml")
+    directory = Path(source_file).resolve().parent
+    preferred = [directory / f"{module}{suffix}" for suffix in suffixes]
+    siblings = sorted(path for path in directory.glob("*.yaml") if path.name.endswith(suffixes))
+    for path in dict.fromkeys([*preferred, *siblings]):
+        if path.is_file():
+            try:
+                if _Document(read_project_text(path)).get("top") == module:
+                    return path.resolve()
+            except (OSError, ValueError):
+                continue
+    return None
+
+
 def _load_legacy(path, text, from_disk):
     if from_disk:
         return _EditorProject.load(path)
@@ -635,6 +662,50 @@ def _wrapper_lines(project, code):
         if number:
             lines[f"net:{net.net_name}"] = number
     return lines
+
+
+def load_rtl_preview(project, source_file, rtl_files, *, include_paths, defines, warnings):
+    """Use the original source and its syntax locations for an imported RTL preview."""
+    path = Path(source_file).resolve()
+    top = project.settings.top_module_name
+    manager, trees, _, _ = _read_sources(rtl_files, include_paths, defines)
+    compilation = _compile(trees, [top])
+    root = next(instance for instance in compilation.getRoot().topInstances if instance.name == top)
+    lines = {}
+
+    def mark(location, *keys):
+        if _path_at(manager, location) == str(path):
+            lines.update(dict.fromkeys(keys, _line_at(manager, location)))
+
+    mark(root.definition.syntax.header.getFirstToken().location, "top")
+    for port in root.body.portList:
+        if port.name in project.top_ports:
+            mark(port.location, f"top_port:{port.name}", f"port:TOP:{port.name}")
+
+    net_names = {net.net_name for net in project.nets.values()}
+    for symbol in root.body:
+        if isinstance(symbol, ast.InstanceSymbol) and symbol.name in project.instances:
+            mark(symbol.location, f"ip:{symbol.name}")
+            positional = iter(symbol.body.portList)
+            for binding in symbol.syntax.connections:
+                if isinstance(binding, syntax.NamedPortConnectionSyntax):
+                    name = binding.name.valueText
+                elif isinstance(binding, (syntax.OrderedPortConnectionSyntax, syntax.EmptyPortConnectionSyntax)):
+                    port = next(positional, None)
+                    if port is None or isinstance(binding, syntax.EmptyPortConnectionSyntax):
+                        continue
+                    name = port.name
+                else:
+                    continue
+                ref = make_inst_ref(symbol.name, name)
+                mark(binding.getFirstToken().location, f"pin:{ref}", f"port:{ref}")
+        elif isinstance(symbol, (ast.NetSymbol, ast.VariableSymbol)) and symbol.name in net_names:
+            mark(symbol.location, f"net:{symbol.name}")
+        elif isinstance(symbol, ast.ContinuousAssignSymbol):
+            left = symbol.assignment.left
+            if isinstance(left, ast.NamedValueExpression) and left.symbol.name in project.top_ports:
+                mark(symbol.syntax.getFirstToken().location, f"assignment:{left.symbol.name}")
+    return LoadedSpec(project, None, {}, lines, read_project_text(path), warnings, rtl_path=path)
 
 
 def promote_top_port(project, endpoint, name=None):
@@ -764,7 +835,10 @@ def _port_row(port):
 
 def _clock_kind(ref):
     pin = re.split(r"[.:]", ref)[-1]
-    for patterns, kind in ((CLOCK_PATTERNS, "clk"), (RESET_PATTERNS, "rst")):
+    for patterns, kind in (
+        ((*CLOCK_PATTERNS, r"(^|_)(sys_clk|clk_in|clk_out|sclk|mclk|hclk|aclk)(_|$)"), "clk"),
+        ((*RESET_PATTERNS, r"(^|_)(a?s?p?h?rst_?n?|presetn|reset_?n?)(_|$)"), "rst"),
+    ):
         if any(re.search(pattern, pin, re.IGNORECASE) for pattern in patterns):
             return kind
     return ""

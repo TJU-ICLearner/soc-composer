@@ -1,5 +1,6 @@
 """Build the protocol v2 editor state from the shared project graph."""
 
+import re
 from collections import defaultdict
 from functools import cached_property
 
@@ -9,7 +10,48 @@ from rtl_studio.core.smart_wiring import detect_bus_groups
 from rtl_studio.parser.hierarchy import analyze_hierarchy, analyze_project_hierarchy
 from rtl_studio.schematic.builder import _blocks, _mapping_label
 
-from .yaml_spec import LoadedSpec, _clock_kind, wrapper_path
+from .yaml_spec import LoadedSpec, _clock_kind, find_sub_spec, wrapper_path
+
+
+_IRQ = re.compile(r"(^|_)(irq|intr|interrupt|err|pslverr|fault|evt|event)(_|$)", re.IGNORECASE)
+_BUS_PROTOCOLS = {
+    "bus_ctrl": frozenset("apb ahb wishbone wb cfg reg csr m0 m1 m2".split()),
+    "bus_data": frozenset("axi sram mem fifo dma stream axis ram ddr".split()),
+}
+_BUNDLE_PROTOCOLS = _BUS_PROTOCOLS["bus_ctrl"] | _BUS_PROTOCOLS["bus_data"]
+_SIGNAL_PRIORITY = ("inout", "clock", "reset", "irq", "bus_ctrl", "bus_data", "signal")
+
+
+def classify_signal_kind(project, source, target="", *, net=None, protocols=(), bundled=False):
+    """Classify an endpoint or connection using HDL names and detected bus protocols."""
+    refs = [ref for ref in (source, target) if ref]
+    if (net is not None and net.net_type == NetType.INOUT) or any(
+        getattr(project.get_endpoint(ref), "direction", None) == PortDirection.INOUT for ref in refs
+    ):
+        return "inout"
+    names = [parse_endpoint_ref(ref)[2] for ref in refs]
+    if net is not None:
+        names.append(net.net_name)
+    timing_kinds = {_clock_kind(name) for name in names}
+    if "clk" in timing_kinds:
+        return "clock"
+    if "rst" in timing_kinds:
+        return "reset"
+    if not bundled and any(_IRQ.search(name) for name in names):
+        return "irq"
+    hints = {protocol.lower() for protocol in protocols}
+    hints.update(token for name in names for token in name.lower().split("_"))
+    for kind, bus_protocols in _BUS_PROTOCOLS.items():
+        if not hints.isdisjoint(bus_protocols):
+            return kind
+    return "signal"
+
+
+def instance_package(project, instance):
+    name = getattr(project, "instance_packages", {}).get(instance.instance_name)
+    packages = project.ip_packages
+    return packages.get(name) or next((package for package in packages.values()
+                                      if package.top_module == instance.module_name), None)
 
 
 def _hierarchy(node):
@@ -109,16 +151,11 @@ def _design_hierarchy(canvas, hierarchy):
             "yamlLine": yaml or 1,
         })
 
-    packages = project.ip_packages
-    packages_by_top = {}
-    for package in packages.values():
-        packages_by_top.setdefault(package.top_module, package)
-    associations = getattr(project, "instance_packages", {})
     instances = []
     for inst in project.instances.values():
         key = f"ip:{inst.instance_name}"
         module = project.modules.get(inst.module_name)
-        package = packages.get(associations.get(inst.instance_name)) or packages_by_top.get(inst.module_name)
+        package = instance_package(project, inst)
         instances.append({
             "instance": inst.instance_name, "module": inst.module_name,
             "ipPackage": package.ip_name if package else "", "ports": len(inst.resolved_ports),
@@ -128,7 +165,7 @@ def _design_hierarchy(canvas, hierarchy):
             "children": [_hierarchy(child) for child in hierarchy.children(package, inst.module_name)],
         })
     return {
-        "topModule": project.settings.top_module_name, "wrapperFile": str(wrapper_path(project)),
+        "topModule": project.settings.top_module_name, "wrapperFile": str(canvas.rtl_path),
         "wrapperLine": canvas._line("verilog", "top") or 1, "topPorts": top_ports, "instances": instances,
     }
 
@@ -171,11 +208,17 @@ def _groups(project, blocks):
             detected.setdefault(ref, (name, group["protocol"], (prefix or group["protocol"]).upper()))
     for block in blocks:
         pins_by_group = defaultdict(list)
+        timing_by_side = defaultdict(set)
         for pin in block.pins:
-            if pin.endpoint in detected:
+            timing = _clock_kind(pin.endpoint)
+            if timing == "clk":
+                name, protocol, label = "clock", "clock", "CLK"
+                timing_by_side[pin.side].add(protocol)
+            elif timing == "rst":
+                name, protocol, label = "reset", "reset", "RST"
+                timing_by_side[pin.side].add(protocol)
+            elif pin.endpoint in detected:
                 name, protocol, label = detected[pin.endpoint]
-            elif _clock_kind(pin.endpoint):
-                name, protocol, label = "clk_rst", "clk_rst", "Clock / Reset"
             else:
                 name, protocol, label = pin.endpoint, "", pin.port_name
             pins_by_group[name, protocol, label, pin.side].append(pin)
@@ -184,10 +227,9 @@ def _groups(project, blocks):
             if protocol:
                 counts[name] += 1
         for (name, protocol, label, side), pins in pins_by_group.items():
-            if len(pins) == 1 and protocol == "clk_rst":
-                yield block.block_id, pins[0].endpoint, "", pins[0].port_name, side, pins
-                continue
-            handle = f"{block.block_id}::bus:{name}" if protocol else name
+            # Keep the existing handle ID for clocks in a formerly mixed group.
+            handle_name = "clk_rst" if protocol == "clock" and len(timing_by_side[side]) == 2 else name
+            handle = f"{block.block_id}::bus:{handle_name}" if protocol else name
             if counts[name] > 1 and side == "right":
                 handle += ":out"
             yield block.block_id, handle, protocol, label, side, pins
@@ -197,6 +239,7 @@ class _Canvas:
     def __init__(self, loaded, report):
         self.loaded = loaded
         self.project = loaded.project
+        self.rtl_path = loaded.rtl_path or wrapper_path(self.project)
         self.report = report
         self.positions = {"yaml": loaded.line_map, "verilog": loaded.verilog_line_map}
         self.index = {"yaml": defaultdict(dict), "verilog": defaultdict(dict)}
@@ -233,12 +276,16 @@ class _Canvas:
         yaml = self._line("yaml", f"tie:{ref}", *(f"conn:{conn.conn_id}" for conn in connections), key)
         return yaml, self._line("verilog", f"pin:{ref}", f"port:{ref}", key)
 
-    def nodes(self):
+    def nodes(self, design_hierarchy):
         blocks = _blocks(self.project)
         groups = defaultdict(list)
         self.handles = {}
+        self.protocols = {}
         self.pin_nodes = {}
-        for node, handle, protocol, label, side, pins in _groups(self.project, blocks):
+        group_records = list(_groups(self.project, blocks))
+        for _, _, protocol, _, _, pins in group_records:
+            self.protocols.update((pin.endpoint, protocol) for pin in pins)
+        for node, handle, protocol, label, side, pins in group_records:
             payloads = []
             for pin in pins:
                 ref = pin.endpoint
@@ -251,10 +298,14 @@ class _Canvas:
                 tie = self.project.tie_offs.get(ref, "")
                 stale = any(self._stale(conn) for conn in connections)
                 port = self.project.get_endpoint(ref)
+                bundled = protocol in _BUNDLE_PROTOCOLS
+                pin_kind = classify_signal_kind(self.project, ref, protocols=(protocol,), bundled=bundled)
+                kinds = [pin_kind, *(self._connection_kind(conn, bundled=bundled) for conn in connections)]
                 payloads.append({
                     "endpoint": ref, "portName": pin.port_name, "direction": pin.direction,
                     "width": pin.width, "range": port.effective_range, "connected": bool(connections),
                     "tieOff": tie, "stale": stale, "yamlLine": yaml, "verilogLine": verilog,
+                    "signalKind": min(kinds, key=_SIGNAL_PRIORITY.index),
                     **_flags(self.endpoint_flags[ref]),
                 })
             groups[node].append({
@@ -263,10 +314,13 @@ class _Canvas:
             })
 
         nodes = []
+        instances = {item["instance"]: item for item in design_hierarchy["instances"]}
         for block in blocks:
             node = block.block_id
             instance = self.project.instances.get(node)
             module = self.project.modules.get(instance.module_name) if instance else None
+            child_count = len(instances[node]["children"]) if instance else 0
+            sub_spec = find_sub_spec(module.source_file, module.module_name) if module else None
             pins = [pin for group in groups[node] for pin in group["pins"]]
             if instance:
                 yaml = self._line("yaml", f"ip:{node}")
@@ -288,6 +342,8 @@ class _Canvas:
                 "subtitle": instance.module_name if instance else self.project.settings.top_module_name,
                 "params": instance.parameter_overrides if instance else {}, "yamlLine": yaml, "verilogLine": verilog,
                 "sourceFile": module.source_file if module else "", "sourceLine": module.source_line if module else 0,
+                "hasChildren": bool(child_count or sub_spec), "childCount": child_count,
+                "subSpecPath": str(sub_spec) if sub_spec else "",
                 **flags, "busGroups": groups[node],
             })
         return nodes
@@ -295,6 +351,13 @@ class _Canvas:
     def _stale(self, conn):
         net = self.project.nets.get(conn.net_id)
         return conn.status == ConnectionStatus.STALE or bool(net and net.status == NetStatus.STALE)
+
+    def _connection_kind(self, conn, *, bundled=False):
+        return classify_signal_kind(
+            self.project, conn.source, conn.destination, net=self.project.nets.get(conn.net_id),
+            protocols=(self.protocols.get(conn.source, ""), self.protocols.get(conn.destination, "")),
+            bundled=bundled,
+        )
 
     def _edge(self, connections):
         first = connections[0]
@@ -340,6 +403,8 @@ class _Canvas:
             "widthMapping": next(iter(mappings)) if len(mappings) == 1 else "MIXED",
             "mappingLabel": next(iter(labels)) if len(labels) == 1 else "Mixed width mappings",
             "isInout": bool(net and net.net_type == NetType.INOUT),
+            "signalKind": min((self._connection_kind(conn, bundled=bundled) for conn in connections),
+                              key=_SIGNAL_PRIORITY.index),
             "isStale": any(self._stale(conn) for conn in connections), **_flags(severities),
             "yamlLine": members[0]["yamlLine"], "verilogLine": members[0]["verilogLine"],
         }
@@ -350,9 +415,10 @@ class _Canvas:
             if conn.source not in self.handles or conn.destination not in self.handles:
                 continue
             source, target = self.handles[conn.source], self.handles[conn.destination]
+            kind = self._connection_kind(conn, bundled=True)
             if (bundle_buses and "::bus:" in source and "::bus:" in target and
                     not self._stale(conn) and self.project.nets.get(conn.net_id) and
-                    self.project.nets[conn.net_id].net_type != NetType.INOUT):
+                    kind not in ("inout", "clock", "reset")):
                 key = (source, target)
             else:
                 key = conn.conn_id
@@ -390,20 +456,28 @@ class _Canvas:
 def build_canvas_state(loaded: LoadedSpec, drc_report: DrcReport, *, bundle_buses: bool = True) -> dict:
     canvas = _Canvas(loaded, drc_report)
     project = loaded.project
-    nodes = canvas.nodes()
+    hierarchy = _HierarchyLookup(project)
+    design_hierarchy = _design_hierarchy(canvas, hierarchy)
+    nodes = canvas.nodes(design_hierarchy)
     edges = canvas.edges(bundle_buses)
     findings = canvas.findings()
     language = project.settings.wrapper_language
-    hierarchy = _HierarchyLookup(project)
+    top = project.settings.top_module_name
+    spec_path = str(loaded.yaml_path.resolve()) if loaded.yaml_path else ""
+    rtl_path = str(canvas.rtl_path)
     return {
-        "protocolVersion": 2, "topModule": project.settings.top_module_name,
-        "language": "sv" if language == "systemverilog" else language, "yamlPath": str(loaded.yaml_path),
-        "wrapperPath": str(wrapper_path(project)), "wrapperCode": loaded.wrapper_code,
+        "protocolVersion": 2, "topModule": top,
+        "language": "sv" if language == "systemverilog" else language, "yamlPath": spec_path,
+        "wrapperPath": rtl_path, "wrapperCode": loaded.wrapper_code,
+        "hierarchyContext": {
+            "mode": "editable", "canPromoteEditable": False, "rtlFile": rtl_path, "specPath": spec_path,
+            "breadcrumb": [{"instance": top, "module": top, "sourceFile": rtl_path, "specPath": spec_path}],
+        },
         "stats": {
             "ips": len(project.instances), "modules": len(project.modules), "connections": len(project.connections),
             "topPorts": len(project.top_ports), "drcErrors": drc_report.error_count, "drcWarnings": drc_report.warning_count,
         },
-        "ipTree": _ip_tree(project, hierarchy), "designHierarchy": _design_hierarchy(canvas, hierarchy),
+        "ipTree": _ip_tree(project, hierarchy), "designHierarchy": design_hierarchy,
         "nodes": nodes, "edges": edges, "drcFindings": findings,
         "lineIndex": {document: {line: list(ids) for line, ids in index.items()}
                       for document, index in canvas.index.items()},

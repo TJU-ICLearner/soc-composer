@@ -10,6 +10,7 @@ import logging
 import os
 import sys
 import tempfile
+from dataclasses import dataclass
 from importlib.metadata import version
 from pathlib import Path
 from time import perf_counter
@@ -24,14 +25,14 @@ from rtl_studio.core.smart_wiring import (
 from rtl_studio.generator.verilator import run_verilator_lint, verilator_version
 from rtl_studio.generator.wrapper_gen import GenerationOptions, normalize_output_path
 from rtl_studio.parser.dependency import collect_source_inputs
-from rtl_studio.parser.hierarchy import analyze_project_hierarchy
+from rtl_studio.parser.hierarchy import analyze_hierarchy, analyze_project_hierarchy
 from rtl_studio.parser.reverse_import import reverse_import_top
 
-from .protocol import build_canvas_state
+from .protocol import build_canvas_state, instance_package
 from .yaml_spec import (
-    _StitchProject, connect_bus, dump_stitch_yaml, edit_stitch_yaml, import_stitch_ip, is_legacy_text,
-    load_stitch_yaml, promote_top_port, read_project_text, reconcile_wrapper, rename_top_port, render_wrapper,
-    snapshot_spec, wrapper_path,
+    _StitchProject, connect_bus, dump_stitch_yaml, edit_stitch_yaml, find_sub_spec, import_stitch_ip, is_legacy_text,
+    load_rtl_preview, load_stitch_yaml, promote_top_port, read_project_text, reconcile_wrapper,
+    rename_top_port, render_wrapper, snapshot_spec, wrapper_path,
 )
 
 _LOG = logging.getLogger(__name__)
@@ -45,7 +46,7 @@ class _RpcError(Exception):
         self.data = data
 
 
-def _atomic_write(path, content):
+def _atomic_write(path, content, *, replace=True):
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
     try:
@@ -53,12 +54,15 @@ def _atomic_write(path, content):
             mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", delete=False,
         ) as stream:
             temporary = Path(stream.name)
-            if path.exists():
+            if replace and path.exists():
                 temporary.chmod(path.stat().st_mode & 0o777)
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, path)
+        if replace:
+            os.replace(temporary, path)
+        else:
+            os.link(temporary, path)
     finally:
         if temporary:
             temporary.unlink(missing_ok=True)
@@ -69,11 +73,12 @@ def _loaded(filePath, text=None):
     return load_stitch_yaml(filePath, text_override=text), text
 
 
+def _state(loaded, bundle_buses):
+    return build_canvas_state(loaded, DrcChecker.run(loaded.project), bundle_buses=bundle_buses)
+
+
 def _response(loaded, text, bundle_buses):
-    return {
-        "state": build_canvas_state(loaded, DrcChecker.run(loaded.project), bundle_buses=bundle_buses),
-        "yamlText": text,
-    }
+    return {"state": _state(loaded, bundle_buses), "yamlText": text}
 
 
 def _edit(file_path, text, bundle_buses, operation):
@@ -115,6 +120,123 @@ def _load(filePath, text=None, bundleBuses=True):
 
 def _update(filePath, text, bundleBuses=True):
     return _load(filePath, text, bundleBuses)
+
+
+@dataclass(frozen=True)
+class _RtlInputs:
+    files: list[str]
+    include_paths: list[str]
+    defines: list[str]
+
+    @property
+    def options(self):
+        return {"include_paths": self.include_paths, "defines": self.defines}
+
+    def hierarchy(self, module):
+        return analyze_hierarchy(self.files, top_modules=[module], **self.options)
+
+
+def _validate_instance_path(instance_path):
+    if not isinstance(instance_path, list) or any(not isinstance(step, str) or not step for step in instance_path):
+        raise ValueError("instancePath must be a list of nonempty instance names")
+
+
+def _project_instance_rtl(project, name):
+    instance = project.instances.get(name)
+    if instance is None:
+        raise ValueError(f"Unknown instance {name!r} in {project.settings.top_module_name!r}")
+    package = instance_package(project, instance)
+    if package is not None and package.rtl_files:
+        inputs = _RtlInputs(package.rtl_files, package.include_paths, package.defines)
+        report = inputs.hierarchy(instance.module_name)
+        if report.roots and not report.unresolved_modules:
+            return inputs, report
+    inputs = _RtlInputs(project.ordered_rtl_files(), project.settings.include_paths, project.settings.defines)
+    return inputs, inputs.hierarchy(instance.module_name)
+
+
+def _sub_project_target(loaded, instance_path):
+    project = loaded.project
+    top = project.settings.top_module_name
+    breadcrumb = [{"instance": top, "module": top, "sourceFile": str(wrapper_path(project)),
+                   "specPath": str(loaded.yaml_path)}]
+    for index, name in enumerate(instance_path):
+        if project is not None:
+            inputs, report = _project_instance_rtl(project, name)
+        else:
+            child = next((item for item in root.children if item.instance_name == name), None)
+            if child is None:
+                raise ValueError(f"Unknown instance {name!r} in {root.module_name!r}")
+            report = inputs.hierarchy(child.module_name)
+        root = next(iter(report.roots), None)
+        if root is None or not root.source_file:
+            raise ValueError(f"No RTL definition for {' / '.join(instance_path[:index + 1])}")
+        sub_spec = find_sub_spec(root.source_file, root.module_name)
+        breadcrumb.append({"instance": name, "module": root.module_name, "sourceFile": root.source_file,
+                           "specPath": str(sub_spec) if sub_spec else ""})
+        if sub_spec is not None and index < len(instance_path) - 1:
+            project = load_stitch_yaml(sub_spec).project
+        else:
+            project = None
+    return breadcrumb, inputs, sub_spec
+
+
+def _hierarchy_result(loaded, breadcrumb, mode, bundle_buses):
+    state = _state(loaded, bundle_buses)
+    rtl_file, spec_path = state["wrapperPath"], state["yamlPath"]
+    state["hierarchyContext"] = {
+        "mode": mode, "canPromoteEditable": mode == "readonly_rtl", "rtlFile": rtl_file,
+        "specPath": spec_path, "breadcrumb": breadcrumb,
+    }
+    return {"state": state, "breadcrumb": breadcrumb, "mode": mode, "rtlFile": rtl_file, "subSpecPath": spec_path}
+
+
+def _inspect_hierarchy(filePath, instancePath, text=None, bundleBuses=True):
+    _validate_instance_path(instancePath)
+    root, _ = _loaded(filePath, text)
+    if not instancePath:
+        state = _state(root, bundleBuses)
+        context = state["hierarchyContext"]
+        return {"state": state, "breadcrumb": context["breadcrumb"], "mode": context["mode"],
+                "rtlFile": context["rtlFile"], "subSpecPath": ""}
+    breadcrumb, inputs, sub_spec = _sub_project_target(root, instancePath)
+    if sub_spec is not None:
+        return _hierarchy_result(load_stitch_yaml(sub_spec), breadcrumb, "editable", bundleBuses)
+    target = breadcrumb[-1]
+    project, report = reverse_import_top(inputs.files, target["module"], **inputs.options)
+    loaded = load_rtl_preview(project, target["sourceFile"], inputs.files, warnings=report.warnings, **inputs.options)
+    return _hierarchy_result(loaded, breadcrumb, "readonly_rtl", bundleBuses)
+
+
+def _promote_sub_project(filePath, instancePath, text=None, bundleBuses=True):
+    _validate_instance_path(instancePath)
+    if not instancePath:
+        raise ValueError("instancePath must select a sub-project to promote")
+    root, _ = _loaded(filePath, text)
+    breadcrumb, inputs, sub_spec = _sub_project_target(root, instancePath)
+    if sub_spec is not None:
+        loaded, yaml_text = _loaded(sub_spec)
+    else:
+        target = breadcrumb[-1]
+        source = Path(target["sourceFile"])
+        module = target["module"]
+        sub_spec = source.with_name(f"{module}.soc.yaml")
+        project, _ = reverse_import_top(inputs.files, module, **inputs.options)
+        project.path = sub_spec
+        output = wrapper_path(project)
+        for count in itertools.count(1):
+            if not output.exists() and output != source and str(output) not in inputs.files:
+                break
+            suffix = "generated" if count == 1 else f"generated.{count}"
+            project.output = f"{module}.{suffix}{output.suffix}"
+            output = wrapper_path(project)
+        yaml_text = dump_stitch_yaml(project)
+        load_stitch_yaml(sub_spec, text_override=yaml_text)
+        _atomic_write(sub_spec, yaml_text, replace=False)
+        loaded = load_stitch_yaml(sub_spec)
+        target["specPath"] = str(sub_spec)
+    result = _hierarchy_result(loaded, breadcrumb, "editable", bundleBuses)
+    return {**result, "yamlText": yaml_text}
 
 
 def _add_ip(filePath, sourcePath, text=None, ipName=None, autoInstantiate=False, bundleBuses=True):
@@ -365,6 +487,8 @@ _METHODS = {
     "workspace.scan": _scan,
     "project.load": _load,
     "project.updateText": _update,
+    "project.inspectHierarchy": _inspect_hierarchy,
+    "project.promoteSubProject": _promote_sub_project,
     "project.addIp": _add_ip,
     "project.instantiateIp": _instantiate_ip,
     "project.connect": _connect,
