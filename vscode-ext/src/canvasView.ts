@@ -1,12 +1,14 @@
 import { randomBytes } from "node:crypto";
 import * as vscode from "vscode";
-import type { CanvasMessage, HostMessage } from "./types";
+import type { CanvasMessage, HostMessage, SmartConnectResult } from "./types";
 
 export const CANVAS_VIEW_TYPE = "socComposer.canvas";
 
 export class CanvasView implements vscode.Disposable {
   private panel?: vscode.WebviewPanel;
   private ready = false;
+  private yamlPath?: string;
+  private readonly pendingSmartConnectResults: SmartConnectResult[] = [];
   private title = "SoC Composer";
   private subscriptions: vscode.Disposable[] = [];
 
@@ -34,6 +36,7 @@ export class CanvasView implements vscode.Disposable {
       panel.onDidDispose(() => {
         this.panel = undefined;
         this.ready = false;
+        this.pendingSmartConnectResults.length = 0;
         this.disposeListeners();
       }),
       panel.onDidChangeViewState(({ webviewPanel }) => {
@@ -42,10 +45,12 @@ export class CanvasView implements vscode.Disposable {
         }
       }),
       panel.webview.onDidReceiveMessage((message: HostMessage) => {
-        if (message?.type === "ready") {
-          this.ready = true;
-        }
+        const isReadyMessage = message?.type === "ready";
+        if (isReadyMessage) this.ready = true;
         this.receive(message);
+        if (isReadyMessage) {
+          for (const result of this.pendingSmartConnectResults.splice(0)) this.post(result);
+        }
       }),
     ];
     const html = await this.renderHtml(panel.webview, assets);
@@ -62,8 +67,15 @@ export class CanvasView implements vscode.Disposable {
   }
 
   post(message: CanvasMessage): void {
-    if (this.panel && this.ready) {
+    if (message.type === "state" && message.state.yamlPath !== this.yamlPath) {
+      this.yamlPath = message.state.yamlPath;
+      this.pendingSmartConnectResults.length = 0;
+    }
+    if (!this.panel) return;
+    if (this.ready) {
       void this.panel.webview.postMessage(message);
+    } else if (message.type === "smartConnectResult") {
+      this.pendingSmartConnectResults.push(message);
     }
   }
 

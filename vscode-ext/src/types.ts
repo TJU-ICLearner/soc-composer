@@ -12,6 +12,7 @@ export interface PinPort {
   range: string;
   connected: boolean;
   tieOff: string;
+  isFloating?: boolean;
   stale: boolean;
   hasError: boolean;
   hasWarning: boolean;
@@ -65,6 +66,12 @@ export interface CanvasEdge {
   members?: Pick<CanvasEdge, 'yamlLine' | 'verilogLine' | 'widthMapping' | 'mappingLabel'>[];
   widthMapping: string;
   mappingLabel: string;
+  sourceWidth?: number | null;
+  targetWidth?: number | null;
+  mappingMsb?: number | null;
+  mappingLsb?: number | null;
+  mappingCustom?: string;
+  allowedMappings?: string[];
   isInout: boolean;
   signalKind?: SignalKind;
   isStale: boolean;
@@ -200,6 +207,16 @@ export interface WidthMismatchPrompt {
   screenY: number;
 }
 
+export interface SmartConnectMismatch {
+  source: string;
+  target: string;
+  sourceWidth: number;
+  targetWidth: number;
+  allowedMappings: string[];
+  rule: string;
+  reason: string;
+}
+
 export type ConnectMessage = {
   type: 'connect';
   source: string;
@@ -220,6 +237,8 @@ export type HostMessage =
   | { type: 'promoteSubProject' }
   | ConnectMessage
   | { type: 'disconnect'; connIds?: string[]; endpoint?: string }
+  | { type: 'setTieOff'; endpoint: string; value: string }
+  | { type: 'setFloating'; endpoint: string; floating: boolean }
   | { type: 'smartConnect' }
   | { type: 'promoteToTop'; endpoint: string; portName?: string }
   | { type: 'renameTopPort'; oldName: string; newName: string }
@@ -232,18 +251,31 @@ export type HostMessage =
   | { type: 'toggleLanguage'; language: Language };
 
 export type VerilatorResult = { type: 'verilatorResult'; passed: boolean; walltimeMs?: number; message: string };
+export type SmartConnectResult = {
+  type: 'smartConnectResult';
+  applied: number;
+  skipped: number;
+  widthMismatches: SmartConnectMismatch[];
+};
 
 export type CanvasMessage =
   | { type: 'state'; state: CanvasState; language?: Language; bundleBuses?: boolean; theme: CanvasTheme }
   | { type: 'cursorChanged'; fileKind: FileKind; line: number }
   | { type: 'themeChanged'; theme: CanvasTheme }
   | { type: 'widthMismatch'; prompt: WidthMismatchPrompt }
+  | SmartConnectResult
   | VerilatorResult
   | { type: 'languageChanged'; language: Language };
 
 export interface ProjectResult {
   state: CanvasState;
   yamlText: string;
+}
+
+export interface MutationResponse extends ProjectResult {
+  applied?: number;
+  skipped?: number;
+  widthMismatches?: SmartConnectMismatch[];
 }
 
 export interface InspectHierarchyResponse {
@@ -301,13 +333,21 @@ export interface RpcMethods {
     params: ProjectParams & { connIds?: string[]; endpoint?: string };
     result: ProjectResult;
   };
+  'project.setTieOff': {
+    params: ProjectParams & { endpoint: string; value: string };
+    result: ProjectResult;
+  };
+  'project.setFloating': {
+    params: ProjectParams & { endpoint: string; floating: boolean };
+    result: ProjectResult;
+  };
   'project.applyQuickFix': {
     params: ProjectParams & { action: QuickFix['action']; endpoint: string; ruleId?: string; reason?: string };
     result: ProjectResult;
   };
   'project.smartConnect': {
     params: ProjectParams & { mode?: 'auto' | 'clk-rst' | 'exact' | 'bus'; dryRun?: boolean };
-    result: ProjectResult & { connectedCount: number; planSummary: string };
+    result: MutationResponse & { connectedCount: number; planSummary: string };
   };
   'project.generateWrapper': {
     params: ProjectSource & { outputPath?: string; language?: string; ansiStyle?: boolean; force?: boolean };

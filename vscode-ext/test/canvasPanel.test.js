@@ -1,11 +1,12 @@
 const assert = require("node:assert/strict");
 const { mkdtemp, readFile, realpath, rm, writeFile } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
-const { join } = require("node:path");
+const { dirname, join } = require("node:path");
 const { test } = require("node:test");
 const { setTimeout: wait } = require("node:timers/promises");
-const { requireWithVscode, vscode } = require("./vscodeStub");
+const { diagnosticsByUri, requireWithVscode, vscode } = require("./vscodeStub");
 const { CanvasPanel } = requireWithVscode("../out/canvasPanel");
+const { DrcDiagnosticsManager } = requireWithVscode("../out/diagnostics");
 
 function mockWorkbench() {
   const opened = [];
@@ -26,7 +27,11 @@ function mockWorkbench() {
       uri, version: 1, isDirty: false, eol: 1,
       getText: () => contents,
       get lineCount() { return contents.split("\n").length; },
-      lineAt: (line) => ({ range: new vscode.Range(line, 0, line, contents.split("\n")[line].length) }),
+      lineAt: (lineNumber) => {
+        const text = contents.split("\n")[lineNumber];
+        return { text, lineNumber, firstNonWhitespaceCharacterIndex: text.search(/\S|$/),
+          range: new vscode.Range(lineNumber, 0, lineNumber, text.length) };
+      },
       positionAt: (offset) => new vscode.Position(0, offset),
       change(text) { contents = text; doc.version++; doc.isDirty = true; },
       async save() {
@@ -206,6 +211,148 @@ test("syncs the RTL-first workbench through canvas edits, history, and manual sa
   assert.equal((await panel.projectForWrapper(vscode.Uri.file(altWrapperPath))).fsPath, socYamlPath);
 });
 
+async function mutationWorkbench(t, suffix, original, respond) {
+  const directory = await realpath(await mkdtemp(join(tmpdir(), "soc-composer-mutation-")));
+  const yamlPath = join(directory, `top.${suffix}.yaml`);
+  const wrapperPath = join(directory, "top.sv");
+  await writeFile(yamlPath, original);
+  const workbench = mockWorkbench();
+  const diagnostics = new DrcDiagnosticsManager();
+  const panel = new CanvasPanel(vscode.Uri.file(directory), { setLanguage() {}, setProject() {} },
+    diagnostics, { appendLine: (message) => workbench.log.push(message) }, () => {});
+  t.after(async () => {
+    panel.dispose();
+    diagnostics.dispose();
+    await rm(directory, { recursive: true, force: true });
+  });
+
+  const posts = [];
+  const calls = [];
+  let receive;
+  let dispose;
+  const disposable = () => ({ dispose() {} });
+  vscode.Uri.joinPath = (uri, ...segments) => vscode.Uri.file(join(uri.fsPath, ...segments));
+  vscode.FileType = { File: 1 };
+  vscode.workspace.fs = { stat: async () => ({ type: vscode.FileType.File }) };
+  vscode.window.createWebviewPanel = () => ({
+    dispose: () => dispose(),
+    reveal() {},
+    onDidDispose(listener) { dispose = listener; return disposable(); },
+    onDidChangeViewState: disposable,
+    webview: {
+      asWebviewUri: (uri) => uri,
+      onDidReceiveMessage(listener) { receive = listener; return disposable(); },
+      postMessage: (message) => posts.push(message),
+    },
+  });
+
+  panel.client = () => ({
+    async request(method, params) {
+      calls.push([method, params]);
+      const result = (yamlText, wrapperCode, drcFindings = []) => ({
+        yamlText,
+        state: { protocolVersion: 2, topModule: "top", yamlPath: params.filePath, wrapperPath, wrapperCode,
+          ipTree: [], nodes: [], edges: [], drcFindings, lineIndex: { yaml: {}, verilog: {} } },
+      });
+      return respond(method, params, result);
+    },
+  });
+  await panel.open(vscode.Uri.file(yamlPath));
+  return { ...workbench, panel, posts, calls, yamlPath, wrapperPath, ready: () => receive({ type: "ready" }) };
+}
+
+for (const { type, suffix, payload, revisedYaml, originalPort, revisedPort, ruleId, severity } of [
+  { type: "setTieOff", suffix: "stitch", payload: { endpoint: "u_ip.en", value: "1'b1" },
+    revisedYaml: "  - tie: u_ip.en = 1'b1\n", originalPort: ".en ()", revisedPort: ".en (1'b1)",
+    ruleId: "UNCONNECTED_INPUT", severity: "ERROR" },
+  { type: "setFloating", suffix: "soc", payload: { endpoint: "u_ip.done", floating: true },
+    revisedYaml: "  - pin: u_ip.done -> NC\n", originalPort: ".done ()", revisedPort: ".done () /* NC */",
+    ruleId: "FLOATING_OUTPUT", severity: "WARNING" },
+]) {
+  test(`${type} updates YAML, the open RTL wrapper, diagnostics, and undo history`, async (t) => {
+    const original = "top: top\n";
+    const revised = `${original}connect:\n${revisedYaml}`;
+    const wrapperCode = (port) => `module top;\n  ip u_ip (${port});\nendmodule\n`;
+    const finding = { ruleId, severity, endpoint: payload.endpoint, description: "Unconnected port", verilogLine: 2 };
+    const env = await mutationWorkbench(t, suffix, original, (method, params, result) => {
+      const text = method === `project.${type}` ? revised : params.text;
+      return text === original ? result(text, wrapperCode(originalPort), [finding]) : result(text, wrapperCode(revisedPort));
+    });
+    const { panel, posts, calls, yamlPath, wrapperPath, opened, shown } = env;
+    const diagnosticCodes = () => (diagnosticsByUri.get(wrapperPath) ?? []).map((diagnostic) => diagnostic.code);
+    const state = () => posts.findLast((message) => message.type === "state").state;
+    const wrapper = shown[0].editor.document;
+    env.ready();
+    assert.deepEqual(diagnosticCodes(), [ruleId]);
+
+    await panel.handleMessage({ type, ...payload });
+    assert.deepEqual(calls.at(-1), [`project.${type}`, { ...payload, filePath: yamlPath, text: original, bundleBuses: true }]);
+    assert.equal(await readFile(yamlPath, "utf8"), revised);
+    assert.equal(await readFile(wrapperPath, "utf8"), wrapperCode(revisedPort));
+    assert.equal(wrapper.getText(), wrapperCode(revisedPort));
+    assert.deepEqual(opened, [[wrapperPath, vscode.ViewColumn.One]]);
+    assert.equal(state().wrapperCode, wrapperCode(revisedPort));
+    assert.deepEqual(state().drcFindings, []);
+    assert.deepEqual(diagnosticCodes(), []);
+
+    await panel.moveHistory("undo");
+    assert.equal(await readFile(yamlPath, "utf8"), original);
+    assert.equal(wrapper.getText(), wrapperCode(originalPort));
+    assert.deepEqual(diagnosticCodes(), [ruleId]);
+    await panel.moveHistory("redo");
+    assert.equal(await readFile(yamlPath, "utf8"), revised);
+    assert.equal(wrapper.getText(), wrapperCode(revisedPort));
+    assert.deepEqual(diagnosticCodes(), []);
+  });
+}
+
+test("smartConnect posts width mismatches from the command and from the Webview", async (t) => {
+  const widthMismatches = [{
+    source: "TOP:data", target: "u_ip.data", sourceWidth: 16, targetWidth: 8,
+    allowedMappings: ["TRUNCATE", "PART_SELECT"], rule: "exact", reason: "Port widths differ",
+  }];
+  const feedback = { applied: 1, skipped: 2, widthMismatches };
+  let backendFeedback = feedback;
+  const original = "top: top\n";
+  const { panel, posts, calls, log, yamlPath, ready } = await mutationWorkbench(t, "soc", original, (method, params, result) => {
+    const response = result(params.text, "module top; endmodule\n");
+    return method === "project.smartConnect" ? { ...response, ...backendFeedback } : response;
+  });
+  const expected = { type: "smartConnectResult", ...feedback };
+
+  await panel.mutate("project.smartConnect", {});
+  assert.deepEqual(posts, []);
+  ready();
+  assert.equal(posts[0].type, "state");
+  assert.deepEqual(posts.at(-1), expected);
+
+  await panel.handleMessage({ type: "smartConnect" });
+  assert.deepEqual(posts.at(-1), expected);
+  assert.equal(log.filter((line) => line.includes("width mismatches")).length, 2);
+
+  backendFeedback = { connectedCount: 1, planSummary: "1 ready, 0 skipped" };
+  await panel.handleMessage({ type: "smartConnect" });
+  assert.deepEqual(posts.at(-1), { type: "smartConnectResult", applied: 0, skipped: 0, widthMismatches: [] });
+  assert.equal(log.filter((line) => line.includes("width mismatches")).length, 2);
+  assert.deepEqual(calls.slice(1), Array(3).fill(["project.smartConnect", {
+    filePath: yamlPath, text: original, bundleBuses: true,
+  }]));
+});
+
+test("a project switch before the Webview is ready discards the previous Smart Connect result", async (t) => {
+  const text = "top: top\n";
+  const { panel, posts, yamlPath, ready } = await mutationWorkbench(t, "soc", text, (method, params, result) => ({
+    ...result(params.text, "module top; endmodule\n"), applied: 1,
+  }));
+  await panel.mutate("project.smartConnect", {});
+  const nextProject = join(dirname(yamlPath), "other.soc.yaml");
+  await writeFile(nextProject, text);
+  await panel.open(vscode.Uri.file(nextProject));
+  ready();
+  assert.deepEqual(posts.map((message) => message.type), ["state", "cursorChanged"]);
+  assert.equal(posts[0].state.yamlPath, nextProject);
+});
+
 async function hierarchyWorkbench(t) {
   const directory = await realpath(await mkdtemp(join(tmpdir(), "soc-composer-hierarchy-")));
   t.after(() => rm(directory, { recursive: true, force: true }));
@@ -310,6 +457,8 @@ test("drills into read-only RTL and syncs the cursor in both directions", async 
   const callCount = calls.length;
   const originalRtl = await readFile(dmaRtl, "utf8");
   await panel.handleMessage({ type: "connect", source: "TOP:clk", target: "u_fifo.clk" });
+  await panel.handleMessage({ type: "setTieOff", endpoint: "u_fifo.clk", value: "1'b0" });
+  await panel.handleMessage({ type: "setFloating", endpoint: "u_fifo.ready", floating: true });
   await panel.handleMessage({ type: "applyQuickFix", action: "tie_off_0", endpoint: "u_fifo.clk" });
   await panel.mutate("project.smartConnect", {});
   await panel.moveHistory("undo");
@@ -363,7 +512,9 @@ test("promotes read-only RTL and edits the new spec and wrapper with separate un
   assert.deepEqual(opened.at(-1), [subRtl, vscode.ViewColumn.One]);
   assert.ok(log.includes("Created editable sub-canvas: dma_top.soc.yaml"));
 
-  const connection = { source: "TOP:clk", target: "u_fifo.clk" };
+  const connection = {
+    source: "TOP:data", target: "u_fifo.data", widthMapping: "PART_SELECT", msb: 15, lsb: 8, replaceExisting: true,
+  };
   await panel.handleMessage({ type: "connect", ...connection });
   assert.deepEqual(calls.at(-1), ["project.connect", {
     ...connection, filePath: subSpecPath, text: subText, bundleBuses: true,
