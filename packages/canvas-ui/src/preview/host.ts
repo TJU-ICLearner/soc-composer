@@ -1,5 +1,7 @@
-import type { BreadcrumbEntry, CanvasEdge, CanvasMessage, CanvasNode, ConnectMessage, HostMessage, Language, Theme } from '../types';
-import { acceptanceEdges, acceptanceNodes, acceptanceState, emptyRail, endpoints, fixtureEdge, previewSubCanvas } from './fixture';
+import type { BreadcrumbEntry, CanvasEdge, CanvasMessage, CanvasNode, ConnectMessage, HostMessage, Language,
+  SmartConnectMismatch, Theme } from '../types';
+import { acceptanceEdges, acceptanceNodes, acceptanceSmartConnectEdges, acceptanceState, emptyRail, endpoints,
+  fixtureEdge, previewSubCanvas } from './fixture';
 
 export type RevealMessage = Extract<HostMessage, { type: 'revealSource' }>;
 
@@ -18,9 +20,10 @@ interface PreviewProject {
 }
 
 export function createPreviewHost(send: (message: CanvasMessage) => void): PreviewHost {
+  const connections = acceptanceEdges();
   const root: PreviewProject = {
     entry: { instance: 'acceptance_top', module: 'acceptance_top', specPath: 'acceptance_example.yaml' },
-    nodes: acceptanceNodes(), connections: acceptanceEdges(), baseline: acceptanceEdges(),
+    nodes: acceptanceNodes(), connections, baseline: acceptanceSmartConnectEdges(connections),
   };
   const projects = new Map<string, PreviewProject>([['', root]]);
   let trail = [root];
@@ -84,20 +87,46 @@ export function createPreviewHost(send: (message: CanvasMessage) => void): Previ
     const outgoing = source.node.kind === 'top_inputs' || source.pin.direction !== 'INPUT';
     const incoming = target.node.kind === 'top_outputs' || target.pin.direction !== 'OUTPUT';
     if (!outgoing || !incoming) return;
-    const sourceWidth = source.pin.width ?? 1;
-    const targetWidth = target.pin.width ?? 1;
-    if (!message.widthMapping && sourceWidth !== targetWidth) {
-      const allowedMappings = sourceWidth < targetWidth ? ['EXTEND_ZERO', 'EXTEND_CUSTOM', 'EXTEND_SIGN']
-        : ['TRUNCATE', 'PART_SELECT', ...(targetWidth === 1 ? ['BIT_SELECT'] : [])];
+    const existing = connections.find((edge) => edge.targetEndpoint === message.target);
+    const id = existing?.sourceEndpoint === message.source ? existing.id : `conn_${sequence}`;
+    const edge = fixtureEdge(id, message.source, message.target, message.widthMapping, message, pins);
+    const { sourceWidth, targetWidth, allowedMappings } = edge;
+    if (!message.widthMapping && sourceWidth != null && targetWidth != null && allowedMappings?.length) {
       send({ type: 'widthMismatch', prompt: {
         source: message.source, target: message.target, sourceWidth, targetWidth, allowedMappings, screenX: 0, screenY: 0,
       } });
       return;
     }
-    if (!message.replaceExisting && connections.some((edge) => edge.targetEndpoint === message.target)) return;
-    project.connections = connections.filter((edge) => edge.targetEndpoint !== message.target);
-    project.connections.push(fixtureEdge(`conn_${sequence++}`, message.source, message.target, message.widthMapping, message, pins));
+    if (!message.replaceExisting && (existing || target.pin.tieOff)) return;
+    if (message.widthMapping && message.widthMapping !== 'FULL' && !allowedMappings?.includes(message.widthMapping)) return;
+    if (id !== existing?.id) sequence++;
+    target.pin.tieOff = '';
+    source.pin.isFloating = false;
+    project.connections = existing ? connections.map((prior) => prior === existing ? edge : prior) : [...connections, edge];
     publish();
+  }
+
+  function smartConnect() {
+    const { nodes, connections, baseline } = project;
+    const pins = endpoints(nodes);
+    const driven = new Set(connections.map((edge) => edge.targetEndpoint));
+    const widthMismatches: SmartConnectMismatch[] = [];
+    let applied = 0;
+    for (const edge of baseline) {
+      const { sourceEndpoint: source, targetEndpoint: target, sourceWidth, targetWidth, allowedMappings } = edge;
+      if (driven.has(target) || pins.get(source)?.pin.isFloating || pins.get(target)?.pin.tieOff) continue;
+      if (sourceWidth !== targetWidth) {
+        if (sourceWidth != null && targetWidth != null && allowedMappings?.length) widthMismatches.push({
+          source, target, sourceWidth, targetWidth, allowedMappings, rule: 'WIDTH_MISMATCH', reason: 'The endpoints have different widths.',
+        });
+        continue;
+      }
+      connections.push({ ...edge });
+      driven.add(target);
+      applied++;
+    }
+    publish();
+    send({ type: 'smartConnectResult', applied, skipped: widthMismatches.length, widthMismatches });
   }
 
   function promote(endpoint: string, preferredName?: string) {
@@ -113,6 +142,7 @@ export function createPreviewHost(send: (message: CanvasMessage) => void): Previ
     while (pins.has(`TOP:${name}`)) name = `${portName}_${suffix++}`;
     const topEndpoint = `TOP:${name}`;
     source.pin.tieOff = '';
+    source.pin.isFloating = false;
     let rail = nodes.find((node) => node.kind === kind);
     if (!rail) {
       rail = emptyRail(kind);
@@ -143,7 +173,9 @@ export function createPreviewHost(send: (message: CanvasMessage) => void): Previ
       if (!touches(edge, oldEndpoint)) return edge;
       const source = edge.sourceEndpoint === oldEndpoint ? newEndpoint : edge.sourceEndpoint;
       const target = edge.targetEndpoint === oldEndpoint ? newEndpoint : edge.targetEndpoint;
-      return { ...fixtureEdge(edge.id, source, target, edge.widthMapping, {}, updated), mappingLabel: edge.mappingLabel };
+      return fixtureEdge(edge.id, source, target, edge.widthMapping, {
+        msb: edge.mappingMsb, lsb: edge.mappingLsb, customPad: edge.mappingCustom,
+      }, updated);
     };
     project.connections = project.connections.map(remap);
     project.baseline = project.baseline.map(remap);
@@ -195,16 +227,18 @@ export function createPreviewHost(send: (message: CanvasMessage) => void): Previ
         case 'promoteToTop': if (editable) promote(message.endpoint, message.portName); break;
         case 'renameTopPort': if (editable) rename(message.oldName, message.newName); break;
         case 'removeTopPort': if (editable) remove(message.portName); break;
-        case 'smartConnect':
+        case 'setTieOff':
+        case 'setFloating': {
           if (!editable) break;
-          for (const edge of project.baseline) {
-            const { connections } = project;
-            if (edge.widthMapping === 'FULL' && !connections.some((item) => item.targetEndpoint === edge.targetEndpoint)) {
-              connections.push({ ...edge });
-            }
-          }
+          const item = endpoints(project.nodes).get(message.endpoint);
+          if (item?.node.kind !== 'ip' || project.connections.some((edge) => touches(edge, message.endpoint))) break;
+          if (message.type === 'setTieOff' && item.pin.direction === 'INPUT') item.pin.tieOff = message.value;
+          else if (message.type === 'setFloating' && item.pin.direction === 'OUTPUT') item.pin.isFloating = message.floating;
+          else break;
           publish();
           break;
+        }
+        case 'smartConnect': if (editable) smartConnect(); break;
         case 'connect': if (editable) connect(message); break;
         case 'disconnect':
           if (!editable) break;

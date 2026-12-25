@@ -8,7 +8,7 @@ import { isMissing, isProjectUri, workspaceRoot, writeTextAtomically } from "./p
 import { RpcClient, RpcError } from "./rpcClient";
 import type {
   CanvasState, CanvasTheme, FileKind, HierarchyContext, HierarchyNode, HostMessage, InspectHierarchyResponse, Language,
-  ProjectResult, RpcMethods, ThemeSetting, VerilatorResult, WidthMismatchResult, WorkspaceScanResult,
+  MutationResponse, ProjectResult, RpcMethods, ThemeSetting, VerilatorResult, WidthMismatchResult, WorkspaceScanResult,
 } from "./types";
 
 interface ProjectSnapshot {
@@ -30,6 +30,7 @@ interface ActiveProject {
 type MutationMethod =
   | "project.addIp" | "project.instantiateIp" | "project.connect"
   | "project.disconnect" | "project.smartConnect" | "project.applyQuickFix"
+  | "project.setTieOff" | "project.setFloating"
   | "project.promoteToTop" | "project.renameTopPort" | "project.removeTopPort";
 type CursorMessage = { type: "cursorChanged"; fileKind: FileKind; line: number };
 
@@ -362,7 +363,7 @@ export class CanvasPanel implements vscode.Disposable {
       const project = await this.syncProject(this.requireActiveProject(expectedPath));
       const previous = this.snapshot(project);
       this.checkEditable(project, this.requireState(project));
-      const result: ProjectResult | WidthMismatchResult = await project.rpc.request(method, {
+      const result: MutationResponse | WidthMismatchResult = await project.rpc.request(method, {
         ...params, filePath: project.uri.fsPath, text: previous.yamlText, bundleBuses: this.bundleBuses,
       } as RpcMethods[M]["params"]);
       if (!("state" in result)) {
@@ -373,6 +374,15 @@ export class CanvasPanel implements vscode.Disposable {
       if (await this.applyMutation(project, previous, result)) {
         project.undo.push(previous);
         project.redo.length = 0;
+      }
+      if (method === "project.smartConnect") {
+        const widthMismatches = result.widthMismatches ?? [];
+        this.view.post({
+          type: "smartConnectResult", applied: result.applied ?? 0, skipped: result.skipped ?? 0, widthMismatches,
+        });
+        if (widthMismatches.length > 0) {
+          this.output.appendLine(`Smart Connect skipped ${widthMismatches.length} connection(s) due to width mismatches.`);
+        }
       }
     });
   }
@@ -1016,6 +1026,14 @@ export class CanvasPanel implements vscode.Disposable {
         await this.mutate("project.disconnect", params, specPath);
         break;
       }
+      case "setTieOff":
+        if (this.activeViewMode === "readonly_rtl") return;
+        await this.mutate("project.setTieOff", { endpoint: message.endpoint, value: message.value }, specPath);
+        break;
+      case "setFloating":
+        if (this.activeViewMode === "readonly_rtl") return;
+        await this.mutate("project.setFloating", { endpoint: message.endpoint, floating: message.floating }, specPath);
+        break;
       case "smartConnect":
         await this.mutate("project.smartConnect", {}, specPath);
         break;

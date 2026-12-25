@@ -58,4 +58,46 @@ describe('host bridge', () => {
     bridge.post({ type: 'openYaml' });
     expect(receive).toHaveBeenLastCalledWith({ type: 'cursorChanged', fileKind: 'yaml', line: 1 });
   });
+
+  it('persists tie-off, floating and width mapping changes in the standalone preview', () => {
+    const bridge = new HostBridge(new EventTarget() as unknown as Window);
+    const receive = vi.fn<(message: CanvasMessage) => void>();
+    bridge.subscribe(receive);
+    const lastState = () => receive.mock.calls.map(([message]) => message).reverse()
+      .find((message) => message.type === 'state')?.state;
+    const pin = (endpoint: string) => lastState()?.nodes.flatMap((node) => node.busGroups.flatMap((group) => group.pins))
+      .find((candidate) => candidate.endpoint === endpoint);
+
+    bridge.post({ type: 'ready' });
+    bridge.post({ type: 'setTieOff', endpoint: 'u_gpio.irq_enable', value: "1'b0" });
+    expect(pin('u_gpio.irq_enable')?.tieOff).toBe("1'b0");
+    expect(lastState()?.wrapperCode).toContain(".irq_enable(1'b0)");
+    expect(bridge.preview?.readYaml()).toContain("u_gpio.irq_enable = 1'b0");
+    bridge.post({ type: 'setTieOff', endpoint: 'u_gpio.irq_enable', value: '' });
+    expect(pin('u_gpio.irq_enable')?.tieOff).toBe('');
+    expect(lastState()?.wrapperCode).toContain('.irq_enable()');
+    bridge.post({ type: 'setFloating', endpoint: 'u_fifo.full', floating: true });
+    expect(pin('u_fifo.full')?.isFloating).toBe(true);
+    expect(lastState()?.wrapperCode).toContain('.full()');
+    bridge.post({ type: 'setFloating', endpoint: 'u_fifo.full', floating: false });
+    expect(pin('u_fifo.full')?.isFloating).toBe(false);
+    expect(lastState()?.wrapperCode).toContain('.full(u_fifo__full)');
+
+    bridge.post({ type: 'smartConnect' });
+    expect(receive).toHaveBeenLastCalledWith({ type: 'smartConnectResult', applied: 0, skipped: 1,
+      widthMismatches: [expect.objectContaining({ source: 'u_fifo.dout', target: 'TOP:fifo_dout', sourceWidth: 32, targetWidth: 8,
+        allowedMappings: ['TRUNCATE', 'PART_SELECT'] })] });
+    bridge.post({ type: 'connect', source: 'u_fifo.dout', target: 'TOP:fifo_dout', widthMapping: 'TRUNCATE' });
+    const mapped = lastState()!.edges.find((edge) => edge.targetEndpoint === 'TOP:fifo_dout')!;
+    expect(mapped.mappingLabel).toBe('TRUNCATE');
+    expect(lastState()?.wrapperCode).toContain('assign fifo_dout = u_fifo__dout[7:0];');
+    bridge.post({ type: 'connect', source: 'u_fifo.dout', target: 'TOP:fifo_dout', widthMapping: 'PART_SELECT',
+      msb: 15, lsb: 8, replaceExisting: true });
+    expect(lastState()?.edges.filter((edge) => edge.targetEndpoint === 'TOP:fifo_dout')).toEqual([
+      expect.objectContaining({ id: mapped.id, mappingMsb: 15, mappingLsb: 8, mappingLabel: 'PART_SELECT[15:8]' }),
+    ]);
+    expect(lastState()?.wrapperCode).toContain('assign fifo_dout = u_fifo__dout[15:8];');
+    bridge.post({ type: 'smartConnect' });
+    expect(receive).toHaveBeenLastCalledWith({ type: 'smartConnectResult', applied: 0, skipped: 0, widthMismatches: [] });
+  });
 });

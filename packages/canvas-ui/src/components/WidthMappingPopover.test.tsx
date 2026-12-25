@@ -29,3 +29,21 @@ it('previews the expression and submits the exact width-mapping fields', () => {
   fireEvent.click(screen.getByRole('button', { name: 'Apply & Sync Code' }));
   expect(onApply).toHaveBeenCalledWith({ widthMapping: 'EXTEND_CUSTOM', customPad: "2'b10" });
 });
+
+it.each([
+  { sourceWidth: 8, targetWidth: 2, allowedMappings: ['TRUNCATE', 'PART_SELECT'],
+    initialMapping: 'PART_SELECT', initialMsb: 5, initialLsb: 4, expression: 'src[5:4]', fields: { msb: 5, lsb: 4 } },
+  { sourceWidth: 8, targetWidth: 1, allowedMappings: ['TRUNCATE', 'BIT_SELECT'],
+    initialMapping: 'BIT_SELECT', initialLsb: 0, expression: 'src[0]', fields: { lsb: 0 } },
+  { sourceWidth: 2, targetWidth: 4, allowedMappings: ['EXTEND_ZERO', 'EXTEND_CUSTOM'],
+    initialMapping: 'EXTEND_CUSTOM', initialPad: "2'bxz", expression: "{2'bxz, src}", fields: { customPad: "2'bxz" } },
+])('loads the existing $initialMapping values and marks the submission as a replacement', ({ expression, fields, ...prompt }) => {
+  vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
+  const onApply = vi.fn();
+  render(<WidthMappingPopover prompt={{ ...prompt, source: 'a', target: 'b', screenX: 0, screenY: 0, replaceExisting: true }}
+    language="en" onApply={onApply} onClose={vi.fn()} />);
+  expect(screen.getByRole('button', { name: prompt.initialMapping }).getAttribute('aria-pressed')).toBe('true');
+  expect(screen.getByRole('status').textContent).toBe(expression);
+  fireEvent.click(screen.getByRole('button', { name: 'Apply & Sync Code' }));
+  expect(onApply).toHaveBeenCalledWith({ widthMapping: prompt.initialMapping, ...fields, replaceExisting: true });
+});

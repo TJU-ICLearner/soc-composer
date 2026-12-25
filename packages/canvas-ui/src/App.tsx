@@ -7,6 +7,8 @@ import { BoundaryPortNode, type BoundaryFlowNode } from './components/BoundaryPo
 import { BusEdge, SignalMarkers, type BusFlowEdge } from './components/BusEdge';
 import { IpNode, type IpFlowNode } from './components/IpNode';
 import { SignalLegend } from './components/SignalLegend';
+import { SmartConnectBanner } from './components/SmartConnectBanner';
+import { TieOffPopover, type TieOffPrompt } from './components/TieOffPopover';
 import { TopToolbar } from './components/TopToolbar';
 import { WidthMappingPopover } from './components/WidthMappingPopover';
 import { allGroups, classifyEdges, connectionEndpoints, expandBundles, presentationState, syncIds } from './graph';
@@ -14,7 +16,7 @@ import { strings } from './i18n';
 import { layoutCanvas, type CanvasLayout } from './layout/elkLayout';
 import { nodeGeometry, visibleEdges, type Point } from './layout/geometry';
 import { CodePreview } from './preview/CodePreview';
-import type { CanvasEdge, CanvasMessage, CanvasNodeData, CanvasState, ConnectMessage, FileKind, Language,
+import type { CanvasEdge, CanvasMessage, CanvasNodeData, CanvasState, ConnectMessage, FileKind, Language, PinPort,
   SignalKind, SourceLines, Theme, VerilatorResult, WidthMismatchPrompt } from './types';
 
 const nodeTypes = { ipNode: IpNode, boundaryPort: BoundaryPortNode };
@@ -26,6 +28,7 @@ const textEntry = 'input, textarea, select, [contenteditable]:not([contenteditab
 type Cursor = { fileKind: FileKind; line: number };
 type FlowNode = IpFlowNode | BoundaryFlowNode;
 type PromotionDrag = { start: Point; source: Element; direction: 'INPUT' | 'OUTPUT'; endpoint: string };
+type SmartConnectResult = Extract<CanvasMessage, { type: 'smartConnectResult' }>;
 
 function eventPoint(event: MouseEvent | TouchEvent): Point | undefined {
   const contact = 'changedTouches' in event ? event.changedTouches[0] : event;
@@ -34,6 +37,12 @@ function eventPoint(event: MouseEvent | TouchEvent): Point | undefined {
 
 function projectKey(state: CanvasState) {
   return JSON.stringify([state.yamlPath, state.hierarchyContext?.breadcrumb.map(({ instance, module }) => [instance, module])]);
+}
+
+function canvasAnchor(container: HTMLElement | null, point?: Point) {
+  const bounds = container?.getBoundingClientRect();
+  return point ? { screenX: point.x - (bounds?.left ?? 0), screenY: point.y - (bounds?.top ?? 0) } :
+    { screenX: (bounds?.width ?? 0) / 2, screenY: (bounds?.height ?? 0) / 2 };
 }
 
 export function App({ bridge }: { bridge: HostBridge }) {
@@ -48,6 +57,8 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
   const [open, setOpen] = useState<Set<string>>(new Set());
   const [cursor, setCursor] = useState<Cursor>();
   const [prompt, setPrompt] = useState<WidthMismatchPrompt>();
+  const [tiePrompt, setTiePrompt] = useState<TieOffPrompt>();
+  const [smartConnectResult, setSmartConnectResult] = useState<SmartConnectResult>();
   const [running, setRunning] = useState(false);
   const [result, setResult] = useState<VerilatorResult>();
   const [layout, setLayout] = useState(emptyLayout);
@@ -73,6 +84,12 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
   const readOnly = hierarchy?.mode === 'readonly_rtl';
   const parentDepth = (hierarchy?.breadcrumb.length ?? 0) - 2;
 
+  const openMapping = useCallback((details: Omit<WidthMismatchPrompt, 'screenX' | 'screenY'>, point?: Point) => {
+    setMenu(undefined);
+    setTiePrompt(undefined);
+    setPrompt({ ...details, ...canvasAnchor(root.current, point) });
+  }, []);
+
   useEffect(() => {
     const receive = (message: CanvasMessage) => {
       switch (message.type) {
@@ -85,7 +102,6 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
             project.current = nextProject;
             setOpen(message.bundleBuses === false ? allGroups(snapshot.nodes) : new Set());
             setCursor(undefined);
-            setPrompt(undefined);
             setResult(undefined);
             setRunning(false);
             setSelected(undefined);
@@ -98,6 +114,8 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
           if (changedProject || readOnlySnapshot.current) {
             setMenu(undefined);
             setPrompt(undefined);
+            setTiePrompt(undefined);
+            setSmartConnectResult(undefined);
             drops.current.clear();
             promotionDrag.current = undefined;
           }
@@ -111,16 +129,16 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
         case 'languageChanged': setLanguage(message.language); break;
         case 'themeChanged': setTheme(message.theme); break;
         case 'verilatorResult': setRunning(false); setResult(message); break;
+        case 'smartConnectResult':
+          if (!readOnlySnapshot.current) setSmartConnectResult(message);
+          break;
         case 'widthMismatch': {
           if (readOnlySnapshot.current) break;
-          const key = JSON.stringify([message.prompt.source, message.prompt.target]);
+          const { screenX, screenY, ...details } = message.prompt;
+          const key = JSON.stringify([details.source, details.target]);
           const drop = drops.current.get(key);
           drops.current.delete(key);
-          const bounds = root.current?.getBoundingClientRect();
-          const x = message.prompt.screenX || message.prompt.screenY ? message.prompt.screenX : drop?.x;
-          const y = message.prompt.screenX || message.prompt.screenY ? message.prompt.screenY : drop?.y;
-          setPrompt({ ...message.prompt, screenX: x === undefined ? (bounds?.width ?? 0) / 2 : x - (bounds?.left ?? 0),
-            screenY: y === undefined ? (bounds?.height ?? 0) / 2 : y - (bounds?.top ?? 0) });
+          openMapping(details, screenX || screenY ? { x: screenX, y: screenY } : drop);
           break;
         }
       }
@@ -128,7 +146,7 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
     const unsubscribe = bridge.subscribe(receive);
     bridge.post({ type: 'ready' });
     return unsubscribe;
-  }, [bridge]);
+  }, [bridge, openMapping]);
 
   useEffect(() => { document.documentElement.lang = language === 'zh' ? 'zh-Hans' : 'en'; }, [language]);
 
@@ -234,7 +252,7 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
   useEffect(() => {
     if (parentDepth < 0) return;
     function onBack(event: globalThis.KeyboardEvent) {
-      if (event.defaultPrevented || event.repeat || prompt || menu ||
+      if (event.defaultPrevented || event.repeat || prompt || tiePrompt || menu ||
         (event.key !== 'Escape' && !(event.altKey && event.key === 'ArrowLeft'))) return;
       const document = root.current?.ownerDocument;
       if (document?.activeElement?.closest(textEntry) || (event.target instanceof Element && event.target.closest(textEntry))) return;
@@ -243,7 +261,7 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
     }
     window.addEventListener('keydown', onBack);
     return () => window.removeEventListener('keydown', onBack);
-  }, [menu, navigateBreadcrumb, parentDepth, prompt]);
+  }, [menu, navigateBreadcrumb, parentDepth, prompt, tiePrompt]);
 
   const reveal = useCallback((source: SourceLines) => {
     if (source.verilogLine) {
@@ -254,6 +272,22 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
   }, [bridge]);
 
   const promote = (endpoint: string) => bridge.post({ type: 'promoteToTop', endpoint });
+
+  function editTieOff(pin: PinPort, x: number, y: number) {
+    if (readOnly) return;
+    const { endpoint, portName, width, tieOff } = pin;
+    setMenu(undefined);
+    setPrompt(undefined);
+    setTiePrompt({ endpoint, portName, width, tieOff, ...canvasAnchor(root.current, { x, y }) });
+  }
+
+  function editMapping(wire: CanvasEdge, x: number, y: number) {
+    const { sourceEndpoint, targetEndpoint, sourceWidth, targetWidth, allowedMappings } = wire;
+    if (readOnly || sourceWidth == null || targetWidth == null || !allowedMappings?.length) return;
+    openMapping({ source: sourceEndpoint, target: targetEndpoint, sourceWidth, targetWidth, allowedMappings,
+      initialMapping: wire.widthMapping, initialMsb: wire.mappingMsb, initialLsb: wire.mappingLsb,
+      initialPad: wire.mappingCustom, replaceExisting: true }, x || y ? { x, y } : undefined);
+  }
 
   const activeIds = useMemo(() => syncIds(state, cursor), [state, cursor]);
   const nodes = (state?.nodes ?? []).flatMap<FlowNode>((card) => {
@@ -274,7 +308,8 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
     };
     if (card.kind === 'ip') return [{
       ...node, type: 'ipNode', dragHandle: '.ip-header', data: {
-        ...data, onPromote: promote,
+        ...data, onPromote: promote, onEditTieOff: editTieOff,
+        onSetFloating: (endpoint, floating) => bridge.post({ type: 'setFloating', endpoint, floating }),
         onDrillDown: (instance, module) => bridge.post({ type: 'drillDown', instance, module }),
         onRevealRtl: (path, line) => bridge.post({ type: 'revealSource', file: 'rtl', path, line }),
       },
@@ -296,7 +331,7 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
       id: edge.id, source: edge.sourceNode, sourceHandle: edge.sourceHandle, target: edge.targetNode, targetHandle: edge.targetHandle,
       type: 'bus', selected: selected === edge.id, ariaLabel: `${edge.sourceEndpoint} → ${edge.targetEndpoint}`,
       data: {
-        wire: edge, activeSignalFilter, markerPrefix,
+        wire: edge, activeSignalFilter, markerPrefix, language, readOnly, onEditMapping: editMapping,
         protocol: edge.protocol,
         active: activeIds.has(edge.id) || edge[linkedLine] === cursor?.line ||
           Boolean(edge.originId && activeIds.has(edge.originId) && !matchingOrigins.has(edge.originId)),
@@ -353,9 +388,12 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
     bridge.post({ type: 'connect', ...endpoints });
   }
 
-  function applyMapping(fields: Pick<ConnectMessage, 'widthMapping' | 'msb' | 'lsb' | 'customPad'>) {
+  function applyMapping(fields: Pick<ConnectMessage, 'widthMapping' | 'msb' | 'lsb' | 'customPad' | 'replaceExisting'>) {
     if (!prompt || readOnly) return;
     setPrompt(undefined);
+    setSmartConnectResult((previous) => previous && { ...previous, widthMismatches: previous.widthMismatches.filter(
+      ({ source, target }) => source !== prompt.source || target !== prompt.target,
+    ) });
     bridge.post({ type: 'connect', source: prompt.source, target: prompt.target, ...fields });
   }
 
@@ -369,10 +407,10 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
 
   function onKeyDown(event: KeyboardEvent) {
     if (event.key === 'Escape') {
-      if (menu || prompt) event.preventDefault();
-      setMenu(undefined); setPrompt(undefined); setSelected(undefined);
+      if (menu || prompt || tiePrompt) event.preventDefault();
+      setMenu(undefined); setPrompt(undefined); setTiePrompt(undefined); setSelected(undefined);
     }
-    if (readOnly || (event.key !== 'Delete' && event.key !== 'Backspace') || prompt ||
+    if (readOnly || (event.key !== 'Delete' && event.key !== 'Backspace') || prompt || tiePrompt ||
       (event.target instanceof Element && event.target.closest(textEntry))) return;
     const edge = displayedEdges.find((wire) => wire.id === selected);
     if (edge) { event.preventDefault(); disconnect(edge); }
@@ -435,8 +473,13 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
         {(!state || !state.nodes.length) && <p className="canvas-empty">{state ? copy.empty : copy.waiting}</p>}
         {!readOnly && menu && <button type="button" autoFocus className="edge-menu" style={{ left: menu.x, top: menu.y }}
           onClick={() => disconnect(menu.edge)}>{copy.disconnect}</button>}
-        {!readOnly && prompt && <WidthMappingPopover key={`${prompt.source}/${prompt.target}`} prompt={prompt} language={language}
+        {!readOnly && smartConnectResult && <SmartConnectBanner {...smartConnectResult} language={language}
+          onClose={() => setSmartConnectResult(undefined)} onMapWidth={(mismatch, x, y) => openMapping(mismatch, { x, y })} />}
+        {!readOnly && prompt && <WidthMappingPopover key={JSON.stringify([prompt.source, prompt.target, prompt.replaceExisting])}
+          prompt={prompt} language={language}
           onClose={() => setPrompt(undefined)} onApply={applyMapping} />}
+        {!readOnly && tiePrompt && <TieOffPopover key={tiePrompt.endpoint} prompt={tiePrompt} language={language}
+          onClose={() => setTiePrompt(undefined)} onApply={(message) => { setTiePrompt(undefined); bridge.post(message); }} />}
       </main>
       {bridge.preview && state && <CodePreview host={bridge.preview} state={state} language={language}
         cursor={cursor} onCursor={(fileKind, line) => setCursor({ fileKind, line })} />}

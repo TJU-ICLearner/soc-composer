@@ -1,12 +1,19 @@
 /// <reference types="vite/client" />
 
 import { Position, type EdgeProps } from '@xyflow/react';
-import { cleanup, render } from '@testing-library/react';
-import { afterEach, expect, it } from 'vitest';
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import type { ReactNode } from 'react';
+import { afterEach, expect, it, vi } from 'vitest';
 import { signalKinds } from '../graph';
 import { acceptanceEdges } from '../preview/fixture';
 import stylesheet from '../styles.css?raw';
 import { BusEdge, SignalMarkers, type BusFlowEdge } from './BusEdge';
+
+vi.mock('@xyflow/react', async (importOriginal) => {
+  const xyflow = await importOriginal<typeof import('@xyflow/react')>();
+  const { createPortal } = await import('react-dom');
+  return { ...xyflow, EdgeLabelRenderer: ({ children }: { children: ReactNode }) => createPortal(children, document.body) };
+});
 
 afterEach(cleanup);
 
@@ -42,4 +49,32 @@ it('renders seven distinct solid signal classes, scoped SVG markers and solid st
   expect(container.querySelector('.signal-signal.warning')).toBeTruthy();
   expect(stylesheet).toMatch(/\.bus-edge,[^}]+stroke-dasharray:\s*none;/);
   expect([...stylesheet.matchAll(/stroke-dasharray:\s*([^;]+);/g)].map((match) => match[1])).toEqual(['none', 'none']);
+});
+
+it('edits mismatched mapping badges with the click coordinates and preserves static labels for other wires', () => {
+  const wire = acceptanceEdges().find((edge) => edge.widthMapping === 'PART_SELECT')!;
+  const onEditMapping = vi.fn();
+  const data: BusFlowEdge['data'] = { wire, protocol: '', active: false, markerPrefix: 'test', language: 'zh', onEditMapping };
+  const props: EdgeProps<BusFlowEdge> = {
+    id: wire.id, source: wire.sourceNode, target: wire.targetNode, sourceX: 0, sourceY: 0,
+    targetX: 100, targetY: 0, sourcePosition: Position.Right, targetPosition: Position.Left, data,
+  };
+  const { container, rerender } = render(<svg><BusEdge {...props} /></svg>);
+  const badge = screen.getByRole('button', { name: wire.mappingLabel });
+  expect(badge.getAttribute('title')).toBe('点击修改位宽映射');
+  expect(badge.className).toContain('mapping-editable nodrag nopan');
+  fireEvent.click(badge, { clientX: 42, clientY: 18 });
+  expect(onEditMapping).toHaveBeenCalledWith(wire, 42, 18);
+  expect(container.querySelector('.bus-edge')?.getAttribute('stroke-dasharray')).toBeNull();
+
+  for (const variant of [
+    { ...data, readOnly: true },
+    { ...data, wire: { ...wire, allowedMappings: undefined } },
+    { ...data, wire: { ...wire, targetWidth: wire.sourceWidth } },
+    { ...data, wire: { ...wire, isBus: true } },
+  ]) {
+    rerender(<svg><BusEdge {...props} data={variant} /></svg>);
+    expect(screen.queryByRole('button', { name: wire.mappingLabel })).toBeNull();
+    expect(screen.getByText(wire.mappingLabel).tagName).toBe('SPAN');
+  }
 });

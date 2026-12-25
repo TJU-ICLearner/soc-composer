@@ -1,10 +1,11 @@
 import type { BusGroup, CanvasEdge, CanvasNode, CanvasState, HierarchyContext, PinPort, SignalKind } from '../types';
 
-type PinSpec = [name: string, direction: PinPort['direction'], width?: number, tieOff?: string, signalKind?: SignalKind];
+type PinSpec = [name: string, direction: PinPort['direction'], width?: number, tieOff?: string, signalKind?: SignalKind, isFloating?: boolean];
 type GroupSpec = [label: string, protocol: string, side: BusGroup['side'], pins: PinSpec[]];
 
 const input = (name: string, width = 1, tieOff = ''): PinSpec => [name, 'INPUT', width, tieOff];
-const output = (name: string, width = 1, signalKind?: SignalKind): PinSpec => [name, 'OUTPUT', width, undefined, signalKind];
+const output = (name: string, width = 1, signalKind?: SignalKind, isFloating?: boolean): PinSpec =>
+  [name, 'OUTPUT', width, undefined, signalKind, isFloating];
 const clock = (clk = 'clk', rst = 'rst_n'): GroupSpec => ['CLK/RST', 'CLOCK', 'left', [input(clk), input(rst)]];
 const leafPort = (pin: PinSpec, side: BusGroup['side']): GroupSpec => [pin[0], '', side, [pin]];
 
@@ -16,9 +17,9 @@ function node(id: string, subtitle: string, groups: GroupSpec[], kind: CanvasNod
     busGroups: groups.map(([label, protocol, side, pins], index) => ({
       id: protocol ? `${id}:bus:${index}` : kind === 'ip' ? `${id}.${pins[0][0]}` : `TOP:${pins[0][0]}`,
       label, protocol, side, count: pins.length,
-      pins: pins.map(([portName, direction, width = 1, tieOff = '', signalKind]) => ({
+      pins: pins.map(([portName, direction, width = 1, tieOff = '', signalKind, isFloating]) => ({
         endpoint: kind === 'ip' ? `${id}.${portName}` : `TOP:${portName}`, portName, direction, width, signalKind,
-        range: width > 1 ? `[${width - 1}:0]` : '', tieOff, connected: false, stale: false,
+        range: width > 1 ? `[${width - 1}:0]` : '', tieOff, isFloating, connected: false, stale: false,
         hasError: false, hasWarning: false, yamlLine: null, verilogLine: null,
       })),
     })),
@@ -28,7 +29,7 @@ function node(id: string, subtitle: string, groups: GroupSpec[], kind: CanvasNod
 export function acceptanceNodes(): CanvasNode[] {
   const fifo = (width: number, tie = ''): GroupSpec => ['FIFO_IF', 'FIFO', 'left', [
     input('wr_en', 1, tie), input('rd_en', 1, tie), input('din', width, tie && `${width}'b0`),
-    output('dout', width), output('empty'), output('full'),
+    output('dout', width), output('empty', 1, undefined, Boolean(tie)), output('full'),
   ]];
   return [
     node('top_inputs', '14 ports', [
@@ -53,11 +54,12 @@ export function acceptanceNodes(): CanvasNode[] {
     ]], leafPort(input('irq_enable'), 'left'), leafPort(output('gpio_irq', 1, 'irq'), 'right')]),
       hasChildren: true, childCount: 2 },
     node('top_inouts', '1 port', [['gpio', '', 'right', [['gpio', 'INOUT', 8]]]], 'top_inouts'),
-    node('top_outputs', '10 ports', [
+    node('top_outputs', '11 ports', [
       ['APB', 'APB', 'left', [output('prdata', 32), output('pslverr')]],
       ['SRAM', 'SRAM', 'left', [output('sram_rdata', 32), output('sram_ready')]],
       ['FIFO', 'FIFO', 'left', [output('fifo64_dout', 64), output('fifo64_empty'), output('fifo64_full')]],
       ['debug_status', '', 'left', [output('debug_status', 2)]],
+      leafPort(output('fifo_dout', 8), 'left'),
       ['gpio_in', '', 'left', [output('gpio_in', 8)]],
       leafPort(output('gpio_irq', 1, 'irq'), 'left'),
     ], 'top_outputs'),
@@ -70,19 +72,29 @@ export function endpoints(nodes: CanvasNode[]) {
   )));
 }
 
+export function allowedWidthMappings(sourceWidth: number | null, targetWidth: number | null) {
+  if (!sourceWidth || !targetWidth || sourceWidth === targetWidth) return [];
+  if (sourceWidth < targetWidth) return ['EXTEND_ZERO', 'EXTEND_SIGN', 'EXTEND_CUSTOM'];
+  return ['TRUNCATE', 'PART_SELECT', ...(targetWidth === 1 ? ['BIT_SELECT'] : [])];
+}
+
 export function fixtureEdge(index: string, source: string, target: string, mapping = '', options: {
   customPad?: string; msb?: number | null; lsb?: number | null;
 } = {}, pinEntries = endpoints(acceptanceNodes())): CanvasEdge {
   const from = pinEntries.get(source)!;
   const to = pinEntries.get(target)!;
+  const sourceWidth = from.pin.width;
+  const targetWidth = to.pin.width;
+  const isInout = from.pin.direction === 'INOUT' || to.pin.direction === 'INOUT';
   const mappingDetail = options.customPad ?? (options.msb != null ? `${options.msb}:${options.lsb}` : options.lsb);
   const mappingLabel = mapping && mapping !== 'FULL' ? `${mapping}${mappingDetail != null ? `[${mappingDetail}]` : ''}` : '';
   return {
     id: index, netId: `net:${source}`, netName: from.pin.portName, sourceNode: from.node.id, sourceHandle: source,
     targetNode: to.node.id, targetHandle: target, sourceEndpoint: source, targetEndpoint: target, isBus: false,
     busCount: 1, label: from.pin.portName, signals: [`${source} -> ${target}`], connIds: [index], widthMapping: mapping || 'FULL',
-    mappingLabel, signalKind: from.pin.signalKind ?? to.pin.signalKind,
-    isInout: from.pin.direction === 'INOUT' || to.pin.direction === 'INOUT', isStale: false, hasError: false, hasWarning: false,
+    mappingLabel, sourceWidth, targetWidth, mappingMsb: options.msb, mappingLsb: options.lsb, mappingCustom: options.customPad,
+    allowedMappings: isInout ? [] : allowedWidthMappings(sourceWidth, targetWidth),
+    signalKind: from.pin.signalKind ?? to.pin.signalKind, isInout, isStale: false, hasError: false, hasWarning: false,
     yamlLine: null, verilogLine: null,
   };
 }
@@ -105,6 +117,10 @@ export function acceptanceEdges(): CanvasEdge[] {
     fixtureEdge('conn_35', 'TOP:gpio_oe', 'u_gpio.oe', 'EXTEND_CUSTOM', { customPad: "2'b10" }),
     fixtureEdge('conn_36', 'u_fifo.dout', 'TOP:debug_status', 'PART_SELECT', { msb: 3, lsb: 2 }),
     fixtureEdge('conn_37', 'u_gpio.gpio_irq', 'TOP:gpio_irq')];
+}
+
+export function acceptanceSmartConnectEdges(connections: CanvasEdge[]) {
+  return [...connections, fixtureEdge('conn_38', 'u_fifo.dout', 'TOP:fifo_dout')];
 }
 
 export function previewSubCanvas(module: string) {
@@ -201,7 +217,9 @@ export function acceptanceState(connections: CanvasEdge[], folded: boolean, sour
   }
   const net = (endpoint: string) => endpoint.startsWith('TOP:') ? endpoint.slice(4) : endpoint.replace('.', '__');
   for (const { node, pin } of pins.values()) {
-    if (node.kind === 'ip' && pin.direction === 'OUTPUT') wrapper.push(`  wire ${pin.range ? `${pin.range} ` : ''}${net(pin.endpoint)};`);
+    if (node.kind === 'ip' && pin.direction === 'OUTPUT' && !pin.isFloating) {
+      wrapper.push(`  wire ${pin.range ? `${pin.range} ` : ''}${net(pin.endpoint)};`);
+    }
   }
   wrapper.push('');
   for (const ip of ipNodes) {
@@ -212,7 +230,7 @@ export function acceptanceState(connections: CanvasEdge[], folded: boolean, sour
     const ipPins = ip.busGroups.flatMap((group) => group.pins);
     for (const [index, pin] of ipPins.entries()) {
       const driver = edges.find((edge) => edge.targetEndpoint === pin.endpoint);
-      const signal = driver ? net(driver.sourceEndpoint) : pin.direction === 'OUTPUT' ? net(pin.endpoint) : '';
+      const signal = driver ? net(driver.sourceEndpoint) : pin.direction === 'OUTPUT' && !pin.isFloating ? net(pin.endpoint) : '';
       wrapper.push(`    .${pin.portName}(${driver ? mappedSignal(driver, signal, pins) : signal || pin.tieOff})${index === ipPins.length - 1 ? '' : ','}`);
       pin.verilogLine = wrapper.length;
       assignLine('verilog', wrapper.length, ip.id, pin.endpoint);
@@ -220,6 +238,13 @@ export function acceptanceState(connections: CanvasEdge[], folded: boolean, sour
     wrapper.push('  );', '');
   }
   yaml.push('', 'connections:');
+  for (const { node, pin } of pins.values()) {
+    if (pin.isFloating) yaml.push(`  # ${pin.endpoint} is intentionally floating`);
+    if (!pin.tieOff) continue;
+    yaml.push(`  - tie: "${pin.endpoint} = ${pin.tieOff}"`);
+    pin.yamlLine = yaml.length;
+    assignLine('yaml', yaml.length, node.id, pin.endpoint);
+  }
   for (const edge of edges) {
     const source = pins.get(edge.sourceEndpoint)!;
     const target = pins.get(edge.targetEndpoint)!;

@@ -1,9 +1,9 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { App } from './App';
 import { HostBridge } from './bridge';
 import { acceptanceEdges, acceptanceNodes, acceptanceState } from './preview/fixture';
-import type { CanvasMessage, HierarchyContext } from './types';
+import type { CanvasMessage, HierarchyContext, SmartConnectMismatch } from './types';
 
 afterEach(() => {
   cleanup();
@@ -169,4 +169,95 @@ it('keeps navigation and inspection interactive while blocking edits in read-onl
   fireEvent.keyDown(input, { key: 'Escape' });
   expect(postMessage).not.toHaveBeenCalled();
   expect(screen.queryByRole('dialog')).toBeNull();
+});
+
+it('opens a tie-off editor from the pin and emits tie-off and NC edits without revealing source', async () => {
+  const { push, postMessage } = connectedCanvas();
+  const pins = acceptanceNodes().filter((node) => node.id === 'u_gpio' || node.id === 'u_fifo');
+  const { state } = acceptanceState([], false, pins);
+  push({ type: 'state', state, bundleBuses: false });
+  const row = (pin: HTMLElement) => within(pin.closest<HTMLElement>('.pin-row')!);
+  const input = await screen.findByRole('button', { name: /^IN irq_enable/ });
+  fireEvent.click(row(input).getByRole('button', { name: '⊥ Tie' }), { clientX: 120, clientY: 80 });
+  const dialog = screen.getByRole('dialog', { name: 'Tie-Off Value · irq_enable' });
+  fireEvent.click(within(dialog).getByRole('button', { name: "Zero 1'b0" }));
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Apply Tie-Off' }));
+  expect(postMessage).toHaveBeenLastCalledWith({ type: 'setTieOff', endpoint: 'u_gpio.irq_enable', value: "1'b0" });
+  expect(screen.queryByRole('dialog')).toBeNull();
+
+  const tied = row(await screen.findByRole('button', { name: /^IN wr_en/ }));
+  fireEvent.click(tied.getByRole('button', { name: "⊥ 1'b0" }));
+  const editor = screen.getByRole('dialog', { name: 'Tie-Off Value · wr_en' });
+  expect(within(editor).getByRole<HTMLInputElement>('textbox').value).toBe("1'b0");
+  fireEvent.click(within(editor).getByRole('button', { name: 'Clear' }));
+  expect(postMessage).toHaveBeenLastCalledWith({ type: 'setTieOff', endpoint: 'u_fifo.wr_en', value: '' });
+
+  const free = row(await screen.findByRole('button', { name: /^OUT full/ }));
+  fireEvent.click(free.getByRole('button', { name: '⊘ NC' }));
+  expect(postMessage).toHaveBeenLastCalledWith({ type: 'setFloating', endpoint: 'u_fifo.full', floating: true });
+  const floating = row(await screen.findByRole('button', { name: /^OUT empty/ }));
+  fireEvent.click(floating.getByRole('button', { name: '⊘ NC' }));
+  expect(postMessage).toHaveBeenLastCalledWith({ type: 'setFloating', endpoint: 'u_fifo.empty', floating: false });
+  expect(postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'revealSource' }));
+});
+
+it('opens the existing edge mapping with saved values and only replaces that connection on submit', async () => {
+  const { push, postMessage, container } = connectedCanvas();
+  const edges = acceptanceEdges().filter((wire) => Boolean(wire.mappingLabel));
+  const { state } = acceptanceState(edges, false);
+  push({ type: 'state', state, bundleBuses: false });
+  const badge = await screen.findByRole('button', { name: 'PART_SELECT[3:2]' });
+  expect(badge.getAttribute('title')).toBe('Click to edit width mapping');
+  fireEvent.click(badge, { clientX: 220, clientY: 160 });
+  const dialog = screen.getByRole('dialog', { name: 'Width Mapping (32b → 2b)' });
+  const msb = within(dialog).getByRole<HTMLInputElement>('spinbutton', { name: 'MSB' });
+  const lsb = within(dialog).getByRole<HTMLInputElement>('spinbutton', { name: 'LSB' });
+  expect(msb.value).toBe('3');
+  expect(lsb.value).toBe('2');
+  fireEvent.change(msb, { target: { value: '5' } });
+  fireEvent.change(lsb, { target: { value: '4' } });
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Apply & Sync Code' }));
+  expect(postMessage).toHaveBeenLastCalledWith({ type: 'connect', source: 'u_fifo.dout', target: 'TOP:debug_status',
+    widthMapping: 'PART_SELECT', msb: 5, lsb: 4, replaceExisting: true });
+  expect(postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'revealSource' }));
+  expect(container.querySelector('.bus-edge[stroke-dasharray]')).toBeNull();
+  const extension = await screen.findByRole('button', { name: "EXTEND_CUSTOM[2'b10]" });
+  fireEvent.click(extension);
+  expect(screen.getByRole<HTMLInputElement>('textbox', { name: 'Pad Bits' }).value).toBe("2'b10");
+});
+
+it('maps Smart Connect mismatches individually and clears the banner after the last pair', () => {
+  const { push, postMessage } = connectedCanvas();
+  const { state } = acceptanceState([], false, []);
+  push({ type: 'state', state });
+  fireEvent.click(screen.getByRole('button', { name: 'Smart Connect' }));
+  expect(postMessage).toHaveBeenLastCalledWith({ type: 'smartConnect' });
+  const widthMismatches: SmartConnectMismatch[] = [
+    { source: 'a.out', target: 'b.in', sourceWidth: 8, targetWidth: 4, allowedMappings: ['TRUNCATE'],
+      rule: 'WIDTH_MISMATCH', reason: 'Different widths.' },
+    { source: 'c.out', target: 'd.in', sourceWidth: 4, targetWidth: 8, allowedMappings: ['EXTEND_SIGN'],
+      rule: 'WIDTH_MISMATCH', reason: 'Different widths.' },
+  ];
+  const message = { type: 'smartConnectResult', applied: 3, skipped: 5, widthMismatches } as const;
+  push(message);
+  const banner = screen.getByRole('region', { name: 'Smart Connect: 3 connected, 2 skipped due to width mismatch' });
+  fireEvent.click(within(banner).getAllByRole('button', { name: 'Map Width' })[0]);
+  let dialog = screen.getByRole('dialog', { name: 'Width Mapping (8b → 4b)' });
+  fireEvent.keyDown(dialog, { key: 'Escape' });
+  expect(within(banner).getAllByRole('button', { name: 'Map Width' })).toHaveLength(2);
+
+  fireEvent.click(within(banner).getAllByRole('button', { name: 'Map Width' })[0]);
+  dialog = screen.getByRole('dialog', { name: 'Width Mapping (8b → 4b)' });
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Apply & Sync Code' }));
+  expect(postMessage).toHaveBeenLastCalledWith({ type: 'connect', source: 'a.out', target: 'b.in', widthMapping: 'TRUNCATE' });
+  expect(screen.getByRole('region', { name: 'Smart Connect: 3 connected, 1 skipped due to width mismatch' })).toBe(banner);
+
+  fireEvent.click(within(banner).getByRole('button', { name: 'Map Width' }));
+  dialog = screen.getByRole('dialog', { name: 'Width Mapping (4b → 8b)' });
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Apply & Sync Code' }));
+  expect(postMessage).toHaveBeenLastCalledWith({ type: 'connect', source: 'c.out', target: 'd.in', widthMapping: 'EXTEND_SIGN' });
+  expect(screen.queryByRole('region', { name: /^Smart Connect:/ })).toBeNull();
+  push(message);
+  fireEvent.click(within(screen.getByRole('region', { name: /^Smart Connect:/ })).getByRole('button', { name: 'Close' }));
+  expect(screen.queryByRole('region', { name: /^Smart Connect:/ })).toBeNull();
 });
