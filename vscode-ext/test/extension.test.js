@@ -1,0 +1,145 @@
+const assert = require("node:assert/strict");
+const { dirname, join } = require("node:path");
+const { test } = require("node:test");
+const { requireWithVscode, vscode } = require("./vscodeStub");
+const { CanvasPanel } = requireWithVscode("../out/canvasPanel");
+const { activate } = requireWithVscode("../out/extension");
+const { PROJECT_GLOB } = requireWithVscode("../out/projectPaths");
+
+const workspace = { uri: vscode.Uri.file(join(__dirname, "../..")) };
+const file = (...segments) => vscode.Uri.file(join(workspace.uri.fsPath, ...segments));
+const acceptance = file("examples", "acceptance_example", "soc_top.stitch.yaml");
+const subsystem = file("examples", "subsys_demo", "peri_subsys_top.stitch.yaml");
+
+function activateCommands(t, { projects = [acceptance], loaded, showOpenDialog, showQuickPick } = {}) {
+  const handlers = new Map();
+  const opened = [];
+  const mutations = [];
+  const errors = [];
+  const searches = [];
+  const disposable = () => ({ dispose() {} });
+  const context = { extensionUri: file("vscode-ext"), subscriptions: [] };
+  Object.assign(vscode, {
+    commands: {
+      registerCommand(id, handler) {
+        handlers.set(id, handler);
+        return disposable();
+      },
+    },
+    RelativePattern: class {
+      constructor(base, pattern) {
+        Object.assign(this, { base, pattern });
+      }
+    },
+    window: {
+      createOutputChannel: () => ({ ...disposable(), appendLine() {} }),
+      showErrorMessage: (message) => errors.push(message),
+      createTreeView: disposable,
+      createTextEditorDecorationType: disposable,
+      onDidChangeActiveTextEditor: disposable,
+      onDidChangeTextEditorSelection: disposable,
+      onDidChangeActiveColorTheme: disposable,
+      showOpenDialog,
+      showQuickPick,
+    },
+  });
+  vscode.languages.registerCodeActionsProvider = disposable;
+  Object.assign(vscode.workspace, {
+    workspaceFolders: [workspace],
+    getWorkspaceFolder(uri) {
+      assert.ok(uri.fsPath);
+      return workspace;
+    },
+    getConfiguration: () => ({ get: (_key, fallback) => fallback }),
+    async findFiles(pattern, exclude) {
+      searches.push([pattern, exclude]);
+      return (pattern.pattern ?? pattern) === PROJECT_GLOB ? projects : [];
+    },
+    createFileSystemWatcher: () => ({ ...disposable(), onDidCreate: disposable, onDidDelete: disposable }),
+    onDidChangeWorkspaceFolders: disposable,
+    onDidChangeTextDocument: disposable,
+    onDidSaveTextDocument: disposable,
+    onDidOpenTextDocument: disposable,
+    onDidCloseTextDocument: disposable,
+    onDidChangeConfiguration: disposable,
+  });
+  t.mock.getter(CanvasPanel.prototype, "projectPath", () => (opened.at(-1) ?? loaded)?.fsPath);
+  t.mock.method(CanvasPanel.prototype, "open", async (uri) => { opened.push(uri); });
+  t.mock.method(CanvasPanel.prototype, "mutate", async (method, params) => { mutations.push([method, params]); });
+  t.mock.method(CanvasPanel.prototype, "projectForWrapper", async () => undefined);
+  activate(context);
+  t.after(() => {
+    for (const subscription of context.subscriptions) subscription.dispose();
+    assert.deepEqual(errors, []);
+  });
+  return { handlers, opened, mutations, searches };
+}
+
+test("IP import treats sidebar context as a dialog request and passes the selected path to addIp", async (t) => {
+  const source = file("examples", "subsys_demo", "ip", "timer_ip", "filelist.f");
+  const dialogs = [];
+  const { handlers, opened, mutations } = activateCommands(t, {
+    async showOpenDialog(options) {
+      dialogs.push(options);
+      return [source];
+    },
+  });
+  const importIp = handlers.get("socComposer.importIpFilelist");
+  await importIp({ view: "socComposer.ipHierarchy" });
+  await importIp({ fsPath: "", scheme: "file" });
+  assert.deepEqual(dialogs.map((options) => ({ ...options, defaultUri: options.defaultUri.fsPath })), [
+    {
+      title: "Import IP Filelist or RTL", canSelectMany: false,
+      filters: { "IP Filelist or RTL": ["f", "v", "sv"] }, defaultUri: workspace.uri.fsPath,
+    },
+    {
+      title: "Import IP Filelist or RTL", canSelectMany: false,
+      filters: { "IP Filelist or RTL": ["f", "v", "sv"] }, defaultUri: dirname(acceptance.fsPath),
+    },
+  ]);
+  assert.deepEqual(opened.map((uri) => uri.fsPath), [acceptance.fsPath, acceptance.fsPath]);
+  assert.deepEqual(mutations, [
+    ["project.addIp", { sourcePath: source.fsPath }],
+    ["project.addIp", { sourcePath: source.fsPath }],
+  ]);
+});
+
+test("IP import accepts an explicit RTL URI and skips a dialog result without a source path", async (t) => {
+  const source = file("examples", "subsys_demo", "ip", "timer_ip", "timer_top.sv");
+  const dialog = t.mock.fn(async () => [{ scheme: "file", fsPath: "" }]);
+  const { handlers, mutations } = activateCommands(t, { loaded: subsystem, showOpenDialog: dialog });
+  const importIp = handlers.get("socComposer.importIpFilelist");
+  await importIp(source);
+  assert.equal(dialog.mock.callCount(), 0);
+  await importIp();
+  assert.equal(dialog.mock.callCount(), 1);
+  assert.deepEqual(mutations, [["project.addIp", { sourcePath: source.fsPath }]]);
+});
+
+test("Switch Project lists workspace projects in path order and opens the selected project", async (t) => {
+  const picker = t.mock.fn(async (items) => items[1]);
+  const { handlers, opened, searches } = activateCommands(t, {
+    projects: [subsystem, file("examples", "notes.yaml"), acceptance],
+    loaded: acceptance,
+    showQuickPick: picker,
+  });
+  await handlers.get("socComposer.switchProject")({ view: "socComposer.ipHierarchy" });
+  assert.equal(picker.mock.callCount(), 1);
+  const [items] = picker.mock.calls[0].arguments;
+  assert.deepEqual(items.map(({ label, description }) => [label, description]), [
+    ["$(check) soc_top.stitch.yaml", join("examples", "acceptance_example")],
+    ["$(circuit-board) peri_subsys_top.stitch.yaml", join("examples", "subsys_demo")],
+    ["$(folder) Browse for Project File...", undefined],
+    ["$(new-file) Create New Project...", undefined],
+  ]);
+  assert.deepEqual(searches.at(-1), [PROJECT_GLOB, "**/{.git,.venv,node_modules,out}/**"]);
+  assert.deepEqual(opened, [subsystem]);
+});
+
+test("Open Canvas handles toolbar context and prefers a nearby project for explicitly opened RTL", async (t) => {
+  const { handlers, opened } = activateCommands(t, { loaded: acceptance, projects: [acceptance, subsystem] });
+  const openCanvas = handlers.get("socComposer.openCanvas");
+  await openCanvas({ view: "socComposer.ipHierarchy" });
+  await openCanvas(file("examples", "subsys_demo", "ip", "timer_ip", "timer_top.sv"));
+  assert.deepEqual(opened.map((uri) => uri.fsPath), [acceptance.fsPath, subsystem.fsPath]);
+});

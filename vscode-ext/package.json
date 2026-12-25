@@ -2,7 +2,7 @@
   "name": "soc-composer",
   "displayName": "SoC Composer",
   "description": "Visual IP/SoC Integration & RTL Co-Debugging Workbench for VS Code",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "publisher": "tju-iclearner",
   "license": "MIT",
   "engines": {
@@ -40,12 +40,13 @@
     "viewsWelcome": [
       {
         "view": "socComposer.ipHierarchy",
-        "contents": "[Import IP (filelist.f)...](command:socComposer.importIpFilelist)\n[Open IP Canvas](command:socComposer.openCanvas)"
+        "contents": "[Import IP Filelist or RTL...](command:socComposer.importIpFilelist)\n[Open IP Canvas](command:socComposer.openCanvas)"
       }
     ],
     "commands": [
       { "command": "socComposer.openCanvas", "title": "Preview Canvas", "category": "SoC Composer", "icon": "$(zap)" },
-      { "command": "socComposer.importIpFilelist", "title": "Import IP (filelist.f)...", "category": "SoC Composer", "icon": "$(file-add)" },
+      { "command": "socComposer.importIpFilelist", "title": "Import IP Filelist or RTL...", "category": "SoC Composer", "icon": "$(file-add)" },
+      { "command": "socComposer.switchProject", "title": "Switch Project", "category": "SoC Composer", "icon": "$(folder-opened)" },
       { "command": "socComposer.refreshTree", "title": "Refresh IP & Hierarchy", "category": "SoC Composer", "icon": "$(refresh)" },
       { "command": "socComposer.addIpToCanvas", "title": "Add IP Top to Canvas", "category": "SoC Composer", "icon": "$(add)" },
       { "command": "socComposer.drillIntoInstance", "title": "Drill Into IP Canvas", "category": "SoC Composer", "icon": "$(go-to-file)" },
@@ -84,8 +85,9 @@
         }
       ],
       "view/title": [
-        { "command": "socComposer.importIpFilelist", "when": "view == socComposer.ipHierarchy", "group": "navigation@1" },
-        { "command": "socComposer.refreshTree", "when": "view == socComposer.ipHierarchy", "group": "navigation@2" }
+        { "command": "socComposer.switchProject", "when": "view == socComposer.ipHierarchy", "group": "navigation@1" },
+        { "command": "socComposer.importIpFilelist", "when": "view == socComposer.ipHierarchy", "group": "navigation@2" },
+        { "command": "socComposer.refreshTree", "when": "view == socComposer.ipHierarchy", "group": "navigation@3" }
       ],
       "view/item/context": [
         { "command": "socComposer.addIpToCanvas", "when": "view == socComposer.ipHierarchy && viewItem == ipPackage", "group": "inline" },

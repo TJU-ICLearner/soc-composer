@@ -43,4 +43,4 @@ node -e 'if (Object.keys(require("./package.json").dependencies ?? {}).length) {
   throw new Error("Bundle the extension runtime dependencies before packaging with --no-dependencies.");
 }'
 mkdir -p "$(dirname "$vsix")"
-npx --yes @vscode/vsce package --out "$vsix" --no-dependencies
+npx --yes @vscode/vsce package --out "$vsix" --no-dependencies </dev/null
