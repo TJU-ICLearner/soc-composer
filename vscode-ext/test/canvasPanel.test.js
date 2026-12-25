@@ -3,29 +3,21 @@ const { mkdtemp, readFile, realpath, rm, writeFile } = require("node:fs/promises
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 const { test } = require("node:test");
+const { setTimeout: wait } = require("node:timers/promises");
 const { requireWithVscode, vscode } = require("./vscodeStub");
 const { CanvasPanel } = requireWithVscode("../out/canvasPanel");
 
-test("syncs the RTL-first workbench through canvas edits, history, and manual saves", async (t) => {
-  const directory = await realpath(await mkdtemp(join(tmpdir(), "soc-composer-panel-")));
-  t.after(() => rm(directory, { recursive: true, force: true }));
-  const yamlPath = join(directory, "project.stitch.yaml");
-  const wrapperPath = join(directory, "top.sv");
-  const original = "output: top.sv\nport: clk\n";
-  const renamed = original.replace("clk", "clock_in");
-  const manuallyRenamed = original.replace("clk", "sys_clk");
-  await writeFile(yamlPath, original);
-
-  const posts = [];
-  const titles = [];
+function mockWorkbench() {
   const opened = [];
-  const calls = [];
+  const shown = [];
   const log = [];
   const settings = {};
   let saved;
   let themeChanged;
-  let applyEdit = true;
+  let selectionChanged;
+  const workbench = { opened, shown, log, settings, acceptEdits: true };
   const disposable = () => ({ dispose() {} });
+  vscode.workspace.textDocuments = [];
   const open = async (uri) => {
     const existing = vscode.workspace.textDocuments.find((doc) => doc.uri.fsPath === uri.fsPath);
     if (existing) return existing;
@@ -33,6 +25,8 @@ test("syncs the RTL-first workbench through canvas edits, history, and manual sa
     const doc = {
       uri, version: 1, isDirty: false, eol: 1,
       getText: () => contents,
+      get lineCount() { return contents.split("\n").length; },
+      lineAt: (line) => ({ range: new vscode.Range(line, 0, line, contents.split("\n")[line].length) }),
       positionAt: (offset) => new vscode.Position(0, offset),
       change(text) { contents = text; doc.version++; doc.isDirty = true; },
       async save() {
@@ -50,6 +44,10 @@ test("syncs the RTL-first workbench through canvas edits, history, and manual sa
     ConfigurationTarget: { Global: 1 },
     EndOfLine: { LF: 1, CRLF: 2 },
     ViewColumn: { One: 1, Two: 2 },
+    Selection: class {
+      constructor(anchor, active) { Object.assign(this, { anchor, active }); }
+    },
+    TextEditorRevealType: { InCenter: 1 },
     WorkspaceEdit: class {
       replace(uri, range, text) { this.replacement = { uri, range, text }; }
     },
@@ -57,12 +55,17 @@ test("syncs the RTL-first workbench through canvas edits, history, and manual sa
       activeColorTheme: { kind: 4 },
       createTextEditorDecorationType: disposable,
       onDidChangeActiveTextEditor: disposable,
-      onDidChangeTextEditorSelection: disposable,
+      onDidChangeTextEditorSelection(listener) { selectionChanged = listener; return disposable(); },
       onDidChangeActiveColorTheme(listener) { themeChanged = listener; return disposable(); },
       setStatusBarMessage(message) { log.push(message); return disposable(); },
-      async showTextDocument(uri, options) {
-        opened.push([uri.fsPath, options.viewColumn]);
-        return { document: await open(uri), selection: { active: new vscode.Position(0, 0) } };
+      showInformationMessage(message) { log.push(message); },
+      async showTextDocument(resource, options) {
+        const document = resource.uri ? resource : await open(resource);
+        const editor = { document, selection: options.selection ?? { active: new vscode.Position(0, 0) },
+          revealRange() {}, setDecorations() {} };
+        opened.push([document.uri.fsPath, options.viewColumn]);
+        shown.push({ editor, options });
+        return editor;
       },
     },
   });
@@ -80,14 +83,32 @@ test("syncs the RTL-first workbench through canvas edits, history, and manual sa
     onDidCloseTextDocument: disposable,
     onDidChangeConfiguration: disposable,
     async applyEdit({ replacement }) {
-      if (!applyEdit) return false;
+      if (!workbench.acceptEdits) return false;
       const doc = await open(replacement.uri);
       assert.equal(replacement.range.end.character, doc.getText().length);
       doc.change(replacement.text);
       return true;
     },
   });
+  return Object.assign(workbench, { open, fireSave: (doc) => saved(doc), fireTheme: () => themeChanged(),
+    fireSelection: (textEditor) => selectionChanged({ textEditor }) });
+}
 
+test("syncs the RTL-first workbench through canvas edits, history, and manual saves", async (t) => {
+  const directory = await realpath(await mkdtemp(join(tmpdir(), "soc-composer-panel-")));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const yamlPath = join(directory, "project.stitch.yaml");
+  const wrapperPath = join(directory, "top.sv");
+  const original = "output: top.sv\nport: clk\n";
+  const renamed = original.replace("clk", "clock_in");
+  const manuallyRenamed = original.replace("clk", "sys_clk");
+  await writeFile(yamlPath, original);
+
+  const posts = [];
+  const titles = [];
+  const calls = [];
+  const workbench = mockWorkbench();
+  const { opened, log, settings, open, fireSave, fireTheme } = workbench;
   const wrapperCode = (text) => `module top(input ${/port: (\w+)/.exec(text)[1]});\nendmodule\n`;
   const result = (yamlText) => ({
     yamlText,
@@ -123,10 +144,10 @@ test("syncs the RTL-first workbench through canvas edits, history, and manual sa
   assert.deepEqual(posts.at(-1), { type: "cursorChanged", fileKind: "verilog", line: 1 });
 
   const change = { type: "renameTopPort", oldName: "clk", newName: "clock_in" };
-  applyEdit = false;
+  workbench.acceptEdits = false;
   await assert.rejects(panel.handleMessage(change), /could not update the generated RTL wrapper/);
   assert.equal(await readFile(yamlPath, "utf8"), original);
-  applyEdit = true;
+  workbench.acceptEdits = true;
   await panel.handleMessage(change);
   assert.equal(await readFile(yamlPath, "utf8"), renamed);
   assert.equal(await readFile(wrapperPath, "utf8"), wrapperCode(renamed));
@@ -141,7 +162,7 @@ test("syncs the RTL-first workbench through canvas edits, history, and manual sa
   assert.deepEqual(opened, [[wrapperPath, vscode.ViewColumn.One]]);
 
   const wrapper = await open(vscode.Uri.file(wrapperPath));
-  saved(wrapper);
+  fireSave(wrapper);
   await panel.pendingOperation;
   assert.equal(calls.some(([method]) => method === "project.syncFromWrapper"), false);
   await panel.handleMessage({ type: "promoteToTop", endpoint: "u_dma.en" });
@@ -166,13 +187,13 @@ test("syncs the RTL-first workbench through canvas edits, history, and manual sa
   assert.equal(calls.filter(([method]) => method === "project.syncFromWrapper").length, 2);
 
   vscode.window.activeColorTheme.kind = vscode.ColorThemeKind.Dark;
-  themeChanged();
+  fireTheme();
   assert.deepEqual(posts.at(-1), { type: "themeChanged", theme: "dark" });
   await panel.handleMessage({ type: "toggleTheme", theme: "light" });
   assert.equal(settings.theme, "light");
   assert.deepEqual(posts.at(-1), { type: "themeChanged", theme: "light" });
   const postCount = posts.length;
-  themeChanged();
+  fireTheme();
   assert.equal(posts.length, postCount);
   await panel.handleMessage({ type: "openYaml" });
   assert.deepEqual(opened.at(-1), [yamlPath, vscode.ViewColumn.One]);
@@ -183,4 +204,188 @@ test("syncs the RTL-first workbench through canvas edits, history, and manual sa
   await writeFile(socYamlPath, "top: alt_top\noutput: alt_top.sv\n");
   await writeFile(altWrapperPath, "module alt_top; endmodule\n");
   assert.equal((await panel.projectForWrapper(vscode.Uri.file(altWrapperPath))).fsPath, socYamlPath);
+});
+
+async function hierarchyWorkbench(t) {
+  const directory = await realpath(await mkdtemp(join(tmpdir(), "soc-composer-hierarchy-")));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const rootPath = join(directory, "peri_subsys_top.soc.yaml");
+  const rootText = "top: peri_subsys_top\n";
+  const subSpecPath = join(directory, "dma_top.soc.yaml");
+  const subText = "top: dma_top\n";
+  const moduleCode = (name) => `module ${name};\n  wire ready;\nendmodule\n`;
+  const [rootRtl, dmaRtl, fifoRtl, subRtl] = ["peri_subsys_top", "dma_top", "dma_fifo", "dma_editable"]
+    .map((name) => join(directory, `${name}.sv`));
+  await Promise.all([
+    writeFile(rootPath, rootText), writeFile(dmaRtl, moduleCode("dma_top")), writeFile(fifoRtl, moduleCode("dma_fifo")),
+  ]);
+
+  const workbench = mockWorkbench();
+  const calls = [];
+  const titles = [];
+  const posts = [];
+  const treePaths = [];
+  const panel = new CanvasPanel(vscode.Uri.file(directory), {
+    setLanguage() {}, setProject(_entries, path) { treePaths.push(path); },
+  }, { clear() {}, update() {} }, { appendLine: (message) => workbench.log.push(message) }, () => {});
+  t.after(() => panel.dispose());
+  const viewOpen = [];
+  panel.view.open = async () => { viewOpen.push(true); };
+  panel.view.post = (message) => posts.push(message);
+  panel.view.setTitle = (title) => titles.push(title);
+
+  const canvasState = (topModule, yamlPath, wrapperPath, wrapperCode = moduleCode(topModule)) => ({
+    protocolVersion: 2, topModule, yamlPath, wrapperPath, wrapperCode,
+    ipTree: [], nodes: [], edges: [], drcFindings: [], lineIndex: { yaml: {}, verilog: {} },
+  });
+  const [rootCrumb, dmaCrumb, fifoCrumb] = [
+    { instance: "peri_subsys_top", module: "peri_subsys_top", sourceFile: rootRtl, specPath: rootPath },
+    { instance: "u_dma", module: "dma_top", sourceFile: dmaRtl },
+    { instance: "u_fifo", module: "dma_fifo", sourceFile: fifoRtl },
+  ];
+  const rootState = canvasState("peri_subsys_top", rootPath, rootRtl);
+  const resultForSub = (text) => ({ yamlText: text, state: canvasState("dma_top", subSpecPath, subRtl,
+    text === subText ? moduleCode("dma_top") : `${moduleCode("dma_top")}// connected\n`) });
+  let promoted = false;
+  panel.client = () => ({
+    async request(method, params) {
+      calls.push([method, params]);
+      if (method === "project.inspectHierarchy" || method === "project.promoteSubProject") {
+        const [first, second] = params.instancePath;
+        assert.equal(first, "u_dma");
+        assert.ok(second === undefined || second === "u_fifo");
+        if (method === "project.promoteSubProject") {
+          promoted = true;
+          await writeFile(subSpecPath, subText);
+        }
+        if (promoted && !second) {
+          const breadcrumb = [rootCrumb, { ...dmaCrumb, specPath: subSpecPath }];
+          const hierarchyContext = { mode: "editable", canPromoteEditable: false, rtlFile: subRtl, specPath: subSpecPath, breadcrumb };
+          const { state, yamlText } = resultForSub(await readFile(subSpecPath, "utf8"));
+          return { state: { ...state, hierarchyContext }, mode: "editable", breadcrumb, rtlFile: subRtl, subSpecPath, yamlText };
+        }
+        const crumb = second ? fifoCrumb : dmaCrumb;
+        const breadcrumb = second ? [rootCrumb, dmaCrumb, fifoCrumb] : [rootCrumb, dmaCrumb];
+        const rtlFile = crumb.sourceFile;
+        const hierarchyContext = { mode: "readonly_rtl", canPromoteEditable: true, rtlFile, breadcrumb };
+        return { state: { ...canvasState(crumb.module, "", ""), hierarchyContext }, mode: "readonly_rtl", breadcrumb, rtlFile };
+      }
+      if (method === "project.connect") return resultForSub(`${params.text}# connected\n`);
+      if (params.filePath === subSpecPath) return resultForSub(params.text);
+      return { state: rootState, yamlText: params.text };
+    },
+  });
+  await panel.open(vscode.Uri.file(rootPath));
+  return { ...workbench, panel, rootPath, rootText, rootRtl, dmaRtl, fifoRtl, subSpecPath, subText, subRtl, calls,
+    titles, posts, treePaths, viewOpen, lastState: () => posts.findLast((message) => message.type === "state").state };
+}
+
+test("drills into read-only RTL and syncs the cursor in both directions", async (t) => {
+  const env = await hierarchyWorkbench(t);
+  const { panel, rootPath, rootText, dmaRtl, calls, titles, shown, posts, lastState, log } = env;
+  const rootDocument = await env.open(vscode.Uri.file(rootPath));
+  rootDocument.change(`${rootText}# unsaved root YAML\n`);
+  await panel.handleMessage({ type: "drillDown", instance: "u_dma", module: "dma_top" });
+  assert.deepEqual(calls.at(-1), ["project.inspectHierarchy", {
+    filePath: rootPath, text: rootDocument.getText(), instancePath: ["u_dma"], bundleBuses: true,
+  }]);
+  assert.equal(titles.at(-1), "SoC Composer — peri_subsys_top › u_dma");
+  assert.equal(lastState().topModule, "dma_top");
+  assert.equal(lastState().hierarchyContext.mode, "readonly_rtl");
+  const { editor, options } = shown.at(-1);
+  assert.equal(editor.document.uri.fsPath, dmaRtl);
+  assert.equal(options.viewColumn, vscode.ViewColumn.One);
+  assert.equal(options.preserveFocus, true);
+  assert.deepEqual(posts.at(-1), { type: "cursorChanged", fileKind: "verilog", line: 1 });
+
+  editor.selection.active = new vscode.Position(1, 0);
+  env.fireSelection(editor);
+  env.fireSelection(shown[0].editor);
+  await wait(65);
+  assert.deepEqual(posts.at(-1), { type: "cursorChanged", fileKind: "verilog", line: 2 });
+  await panel.handleMessage({ type: "revealSource", file: "verilog", line: 3 });
+  assert.equal(shown.at(-1).editor.document.uri.fsPath, dmaRtl);
+  assert.equal(shown.at(-1).options.selection.active.line, 2);
+
+  const callCount = calls.length;
+  const originalRtl = await readFile(dmaRtl, "utf8");
+  await panel.handleMessage({ type: "connect", source: "TOP:clk", target: "u_fifo.clk" });
+  await panel.handleMessage({ type: "applyQuickFix", action: "tie_off_0", endpoint: "u_fifo.clk" });
+  await panel.mutate("project.smartConnect", {});
+  await panel.moveHistory("undo");
+  await panel.generateWrapper();
+  env.fireSave(editor.document);
+  await panel.pendingOperation;
+  assert.equal(calls.length, callCount);
+  assert.equal(log.filter((message) => /RTL canvas is read-only/.test(message)).length, 5);
+  assert.equal(await readFile(dmaRtl, "utf8"), originalRtl);
+  assert.equal(await readFile(rootPath, "utf8"), rootText);
+});
+
+test("navigates three levels through breadcrumbs and direct TreeView paths", async (t) => {
+  const { panel, calls, titles, opened, treePaths, viewOpen, lastState, rootRtl, rootPath, dmaRtl, fifoRtl } = await hierarchyWorkbench(t);
+  await panel.handleMessage({ type: "drillDown", instance: "u_dma", module: "dma_top" });
+  await panel.handleMessage({ type: "drillDown", instance: "u_fifo", module: "dma_fifo" });
+  assert.deepEqual(calls.at(-1)[1].instancePath, ["u_dma", "u_fifo"]);
+  assert.equal(titles.at(-1), "SoC Composer — peri_subsys_top › u_dma › u_fifo");
+  assert.equal(lastState().hierarchyContext.breadcrumb.length, 3);
+  assert.deepEqual(opened.at(-1), [fifoRtl, vscode.ViewColumn.One]);
+  await panel.handleMessage({ type: "navigateBreadcrumb", depth: 1 });
+  assert.deepEqual(calls.at(-1)[1].instancePath, ["u_dma"]);
+  assert.deepEqual(opened.at(-1), [dmaRtl, vscode.ViewColumn.One]);
+  await panel.handleMessage({ type: "navigateBreadcrumb", depth: 0 });
+  assert.equal(titles.at(-1), "SoC Composer — peri_subsys_top");
+  assert.equal(lastState().yamlPath, rootPath);
+  assert.deepEqual(opened.at(-1), [rootRtl, vscode.ViewColumn.One]);
+
+  await panel.drillToPath(["u_dma", "u_fifo"]);
+  assert.deepEqual(calls.at(-1)[1].instancePath, ["u_dma", "u_fifo"]);
+  assert.deepEqual(opened.at(-1), [fifoRtl, vscode.ViewColumn.One]);
+  assert.equal(viewOpen.length, 2);
+  await panel.popHierarchy();
+  assert.deepEqual(opened.at(-1), [dmaRtl, vscode.ViewColumn.One]);
+  await panel.popHierarchy();
+  assert.deepEqual(opened.at(-1), [rootRtl, vscode.ViewColumn.One]);
+  assert.deepEqual(treePaths, [undefined, rootPath]);
+});
+
+test("promotes read-only RTL and edits the new spec and wrapper with separate undo history", async (t) => {
+  const { panel, calls, lastState, rootPath, rootText, rootRtl, dmaRtl, subRtl, subSpecPath, subText, opened, log } = await hierarchyWorkbench(t);
+  const rootCode = await readFile(rootRtl, "utf8");
+  const originalRtl = await readFile(dmaRtl, "utf8");
+  await panel.drillToPath(["u_dma"]);
+  await panel.handleMessage({ type: "promoteSubProject" });
+  assert.deepEqual(calls.at(-1), ["project.promoteSubProject", {
+    filePath: rootPath, text: rootText, instancePath: ["u_dma"], bundleBuses: true,
+  }]);
+  assert.equal(lastState().hierarchyContext.mode, "editable");
+  assert.equal(lastState().hierarchyContext.canPromoteEditable, false);
+  assert.deepEqual(opened.at(-1), [subRtl, vscode.ViewColumn.One]);
+  assert.ok(log.includes("Created editable sub-canvas: dma_top.soc.yaml"));
+
+  const connection = { source: "TOP:clk", target: "u_fifo.clk" };
+  await panel.handleMessage({ type: "connect", ...connection });
+  assert.deepEqual(calls.at(-1), ["project.connect", {
+    ...connection, filePath: subSpecPath, text: subText, bundleBuses: true,
+  }]);
+  assert.equal(lastState().hierarchyContext.breadcrumb[1].instance, "u_dma");
+  assert.equal(await readFile(subSpecPath, "utf8"), `${subText}# connected\n`);
+  assert.match(await readFile(subRtl, "utf8"), /\/\/ connected/);
+  await panel.mutate("project.smartConnect", {});
+  assert.equal(calls.at(-1)[1].filePath, subSpecPath);
+  await panel.handleMessage({ type: "promoteToTop", endpoint: "u_fifo.ready" });
+  assert.equal(calls.at(-1)[1].filePath, subSpecPath);
+
+  await panel.popHierarchy();
+  await panel.moveHistory("undo");
+  assert.equal(await readFile(subSpecPath, "utf8"), `${subText}# connected\n`);
+  await panel.drillToPath(["u_dma"]);
+  await panel.moveHistory("undo");
+  assert.equal(await readFile(subSpecPath, "utf8"), subText);
+  assert.doesNotMatch(await readFile(subRtl, "utf8"), /\/\/ connected/);
+  await panel.handleMessage({ type: "openYaml" });
+  assert.deepEqual(opened.at(-1), [subSpecPath, vscode.ViewColumn.One]);
+  assert.equal(await readFile(rootPath, "utf8"), rootText);
+  assert.equal(await readFile(rootRtl, "utf8"), rootCode);
+  assert.equal(await readFile(dmaRtl, "utf8"), originalRtl);
 });

@@ -48,6 +48,8 @@
       { "command": "socComposer.importIpFilelist", "title": "Import IP (filelist.f)...", "category": "SoC Composer", "icon": "$(file-add)" },
       { "command": "socComposer.refreshTree", "title": "Refresh IP & Hierarchy", "category": "SoC Composer", "icon": "$(refresh)" },
       { "command": "socComposer.addIpToCanvas", "title": "Add IP Top to Canvas", "category": "SoC Composer", "icon": "$(add)" },
+      { "command": "socComposer.drillIntoInstance", "title": "Drill Into IP Canvas", "category": "SoC Composer", "icon": "$(go-to-file)" },
+      { "command": "socComposer.popHierarchy", "title": "Return to Parent Level", "category": "SoC Composer", "icon": "$(arrow-left)" },
       { "command": "socComposer.reverseImportTop", "title": "Reverse-Import Existing Top Wrapper...", "category": "SoC Composer" },
       { "command": "socComposer.smartConnect", "title": "Smart Auto-Connect", "category": "SoC Composer" },
       { "command": "socComposer.generateWrapper", "title": "Generate Wrapper (.v/.sv)", "category": "SoC Composer" },
@@ -86,11 +88,13 @@
         { "command": "socComposer.refreshTree", "when": "view == socComposer.ipHierarchy", "group": "navigation@2" }
       ],
       "view/item/context": [
-        { "command": "socComposer.addIpToCanvas", "when": "view == socComposer.ipHierarchy && viewItem == ipPackage", "group": "inline" }
+        { "command": "socComposer.addIpToCanvas", "when": "view == socComposer.ipHierarchy && viewItem == ipPackage", "group": "inline" },
+        { "command": "socComposer.drillIntoInstance", "when": "view == socComposer.ipHierarchy && viewItem == hierarchyContainer", "group": "inline" }
       ],
       "commandPalette": [
         { "command": "socComposer.applyQuickFix", "when": "false" },
-        { "command": "socComposer.addIpToCanvas", "when": "false" }
+        { "command": "socComposer.addIpToCanvas", "when": "false" },
+        { "command": "socComposer.drillIntoInstance", "when": "false" }
       ]
     },
     "configuration": {
