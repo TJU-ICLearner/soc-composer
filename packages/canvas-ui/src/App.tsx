@@ -83,6 +83,7 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
   const hierarchy = state?.hierarchyContext;
   const readOnly = hierarchy?.mode === 'readonly_rtl';
   const parentDepth = (hierarchy?.breadcrumb.length ?? 0) - 2;
+  const hasSmartConnectBanner = !readOnly && Boolean(smartConnectResult?.widthMismatches.length);
 
   const openMapping = useCallback((details: Omit<WidthMismatchPrompt, 'screenX' | 'screenY'>, point?: Point) => {
     setMenu(undefined);
@@ -212,6 +213,7 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
     const frame = container.getBoundingClientRect();
     const toolbar = overlays.current?.querySelector('.toolbar-area')?.getBoundingClientRect();
     const legend = overlays.current?.querySelector('.signal-legend')?.getBoundingClientRect();
+    const banner = container.querySelector('.smart-connect-banner')?.getBoundingClientRect();
     const margin = 18;
     const toolbarBottom = (toolbar?.bottom ?? frame.top) - frame.top + margin;
     const belowLegend = (legend?.bottom ?? frame.top) - frame.top + margin;
@@ -219,7 +221,7 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
     if (legend) regions.push({ top: toolbarBottom, right: legend.left - frame.left - margin });
     const candidates = regions.flatMap((area) => {
       const width = area.right - margin;
-      const height = container.clientHeight - area.top - margin;
+      const height = (banner ? banner.top - frame.top : container.clientHeight) - area.top - margin;
       if (width <= 0 || height <= 0) return [];
       const viewport = getViewportForBounds({ x, y, width: right - x, height: bottom - y }, width, height, minZoom, 1, 0);
       return [{ ...viewport, x: viewport.x + margin, y: viewport.y + area.top }];
@@ -245,8 +247,10 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
     });
     observer.observe(root.current);
     overlays.current.querySelectorAll('.toolbar-area, .signal-legend').forEach((element) => observer.observe(element));
+    const banner = root.current.querySelector('.smart-connect-banner');
+    if (banner) observer.observe(banner);
     return () => observer.disconnect();
-  }, [hasLegend, fitBounds]);
+  }, [hasLegend, hasSmartConnectBanner, fitBounds]);
 
   const navigateBreadcrumb = useCallback((depth: number) => bridge.post({ type: 'navigateBreadcrumb', depth }), [bridge]);
   useEffect(() => {

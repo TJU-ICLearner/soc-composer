@@ -11,7 +11,7 @@ Prerequisites: Node.js/npm, Python 3.12, `uv`, `Verilator`, and VS Code (`code` 
 ```sh
 uv sync
 ./scripts/build_vsix.sh
-code --install-extension vscode-ext/out/soc-composer-1.2.0.vsix
+code --install-extension vscode-ext/out/soc-composer-1.3.0.vsix
 ```
 
 ### Try the Multi-IP Subsystem Demo (`examples/subsys_demo/`)
@@ -24,6 +24,8 @@ code --install-extension vscode-ext/out/soc-composer-1.2.0.vsix
    - **Right (Interactive IP Canvas)**: Dual **Light EDA Blueprint** & **Dark Obsidian** themes (follows VS Code theme automatically, or toggle live with **`☀ / ☾`**), colored Top Boundary Rails (**`▶ TOP INPUTS`** emerald, **`◀ TOP OUTPUTS`** amber, **`◆ TOP INOUTS`** violet), in-place bus folding/unfolding, one-click **`↗ Top`** promotion & drag-to-edge, width mapping popover, `EN / 中文` toggle, and one-click **Verilator** lint.
 
 All signal wires are solid. The collapsible **Signal Legend** maps cyan to clocks, rose to resets, emerald to control buses (APB), violet to data buses (SRAM/MEM), amber to interrupts (one arrow), magenta to bidirectional signals (two arrows), and slate to general signals. Click a legend row to highlight that signal class and dim the others.
+
+In v1.3, use **⊥ Tie** to set a constant on an input or **⊘ NC** to mark an output intentionally unconnected. Click a wire’s width-mapping badge to edit its mapping. When Smart Connect finds unequal widths, choose **Map Width** in the result banner to resolve the mismatch.
 
 Click **↳ Enter** on an IP card with children to inspect its internal connections and open its RTL. Use the breadcrumb to jump to an ancestor, or press **Esc** or click **← Back** to go up one level. **Make Editable** creates a subproject spec for the inspected IP while preserving its source RTL.
 

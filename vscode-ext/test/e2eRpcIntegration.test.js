@@ -195,6 +195,86 @@ test("the real Python backend loads subsys_demo hierarchy, lints with Verilator 
   assert.equal(synced.state.stats.drcWarnings, 0);
 });
 
+test("the real Python backend edits subsystem tie-offs, intentional floats, and width mappings", { timeout: 60_000 }, async (t) => {
+  const workspace = await mkdtemp(join(tmpdir(), "soc-composer-wiring-"));
+  const subsys = join(workspace, "subsys_demo");
+  const filePath = join(subsys, "peri_subsys_top.stitch.yaml");
+  const rpc = new RpcClient({ cwd: workspace, pythonPath: python, log: (line) => t.diagnostic(line) });
+  t.after(async () => {
+    rpc.dispose();
+    await rm(workspace, { recursive: true, force: true });
+  });
+  await cp(join(repo, "examples", "subsys_demo"), subsys, { recursive: true });
+
+  const pin = (state, endpoint) => state.nodes.flatMap((node) => node.busGroups)
+    .flatMap((group) => group.pins).find((port) => port.endpoint === endpoint);
+  const tiedInput = "u_sram.test_en";
+  const floatingOutput = "u_uart.rx_overrun";
+  const { state, yamlText } = await rpc.request("project.load", { filePath });
+  assert.equal(pin(state, tiedInput).direction, "INPUT");
+  assert.equal(pin(state, tiedInput).tieOff, "1'b0");
+  assert.match(state.wrapperCode, /\.test_en\s+\(1'b0\)/);
+  assert.equal(pin(state, floatingOutput).direction, "OUTPUT");
+  assert.equal(pin(state, floatingOutput).isFloating, true);
+  assert.match(state.wrapperCode, /\.rx_overrun\s+\(\) \/\* NC \*\//);
+  const mapped = state.edges.find((edge) => edge.widthMapping !== "FULL" && edge.sourceWidth !== edge.targetWidth);
+  assert.ok(mapped?.allowedMappings.length);
+  assert.equal(mapped.widthMapping, "EXTEND_ZERO");
+  assert.deepEqual([mapped.sourceWidth, mapped.targetWidth], [8, 16]);
+  assert.ok(mapped.allowedMappings.includes("EXTEND_SIGN"));
+
+  const changed = await rpc.request("project.setTieOff", { filePath, text: yamlText, endpoint: tiedInput, value: "1'b1" });
+  assert.equal(pin(changed.state, tiedInput).tieOff, "1'b1");
+  assert.match(changed.state.wrapperCode, /\.test_en\s+\(1'b1\)/);
+  const cleared = await rpc.request("project.setTieOff", { filePath, text: changed.yamlText, endpoint: tiedInput, value: "" });
+  assert.equal(pin(cleared.state, tiedInput).tieOff, "");
+  assert.doesNotMatch(cleared.yamlText, /tie: u_sram\.test_en/);
+  assert.match(cleared.state.wrapperCode, /\.test_en\s+\(\)/);
+  assert.ok(cleared.state.drcFindings.some((finding) => finding.endpoint === tiedInput && finding.ruleId === "UNCONNECTED_INPUT"));
+
+  const mismatched = cleared.yamlText.replace("top_ports:\n", "top_ports:\n  - {name: test_en, dir: INPUT, width: 8}\n");
+  const smart = await rpc.request("project.smartConnect", { filePath, text: mismatched });
+  assert.equal(smart.applied, 0);
+  assert.ok(smart.skipped >= 1);
+  assert.deepEqual(smart.widthMismatches, [{
+    source: "TOP:test_en", target: tiedInput, sourceWidth: 8, targetWidth: 1,
+    allowedMappings: ["TRUNCATE", "PART_SELECT", "BIT_SELECT"],
+    rule: "Exact name match", reason: "Full mapping requires equal widths (8 and 1)",
+  }]);
+  assert.equal(smart.yamlText, mismatched);
+
+  const floatWarning = (state) => state.drcFindings.some((finding) => finding.endpoint === floatingOutput &&
+    finding.ruleId === "FLOATING_OUTPUT" && finding.severity === "WARNING" && !finding.waived);
+  const unmarked = await rpc.request("project.setFloating", { filePath, text: yamlText, endpoint: floatingOutput, floating: false });
+  assert.equal(pin(unmarked.state, floatingOutput).isFloating, false);
+  assert.ok(floatWarning(unmarked.state));
+  assert.doesNotMatch(unmarked.state.wrapperCode, /\.rx_overrun\s+\(\) \/\* NC \*\//);
+  const marked = await rpc.request("project.setFloating", { filePath, text: unmarked.yamlText, endpoint: floatingOutput, floating: true });
+  assert.equal(pin(marked.state, floatingOutput).isFloating, true);
+  assert.equal(floatWarning(marked.state), false);
+  assert.equal(marked.state.stats.drcWarnings, 0);
+  assert.match(marked.state.wrapperCode, /\.rx_overrun\s+\(\) \/\* NC \*\//);
+
+  const remapped = await rpc.request("project.connect", {
+    filePath, text: marked.yamlText, source: mapped.sourceEndpoint, target: mapped.targetEndpoint,
+    widthMapping: "EXTEND_SIGN", replaceExisting: true,
+  });
+  assert.equal(remapped.needsWidthMapping, false);
+  const edges = remapped.state.edges.filter((edge) => edge.targetEndpoint === mapped.targetEndpoint);
+  assert.equal(edges.length, 1);
+  assert.equal(edges[0].widthMapping, "EXTEND_SIGN");
+  assert.equal(edges[0].sourceEndpoint, mapped.sourceEndpoint);
+  assert.deepEqual(edges[0].connIds, mapped.connIds);
+  assert.equal(remapped.state.stats.connections, state.stats.connections);
+  assert.equal(remapped.state.stats.drcErrors, 0);
+  assert.match(remapped.state.wrapperCode, /\.paddr\s+\(\{\{8\{m0_paddr\[7\]\}\}, m0_paddr\}\)/);
+  const lint = await rpc.request("project.runVerilator", { filePath, text: remapped.yamlText });
+  assert.equal(lint.available, true);
+  assert.match(lint.version, /^Verilator 5\.050\b/);
+  assert.equal(lint.exitCode, 0, lint.stderr);
+  assert.equal(await readFile(filePath, "utf8"), yamlText);
+});
+
 test("the real Python backend classifies subsystem signals and inspects and promotes nested IP", { timeout: 60_000 }, async (t) => {
   const workspace = await mkdtemp(join(tmpdir(), "soc-composer-hierarchy-"));
   const subsys = join(workspace, "subsys_demo");

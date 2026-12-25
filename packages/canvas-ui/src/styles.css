@@ -253,7 +253,7 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--cyan); outl
   flex: 0 0 auto; max-width: 42%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-left: 4px;
   border: 1px solid color-mix(in srgb, var(--badge-ink) 38%, var(--border)); border-radius: 9px;
   background: color-mix(in srgb, var(--badge-ink) 10%, var(--surface)); color: var(--badge-ink);
-  padding: 2px 5px; font: 600 10px/1.2 var(--mono);
+  padding: 2px 5px; font: 600 11px/1.2 var(--mono);
 }
 .pin-tie { --badge-ink: var(--green); }
 .pin-float { --badge-ink: var(--amber); }
@@ -373,6 +373,7 @@ button.pin-tie:hover, button.pin-float:hover { border-color: currentColor; }
   position: absolute; padding: 3px 6px; border: 1px solid color-mix(in srgb, currentColor 50%, var(--surface));
   border-radius: 12px; color: var(--signal-color); background: var(--surface); font: 600 10px var(--mono); white-space: nowrap;
 }
+.edge-badge[data-mapping='true'] { font-size: 12px; }
 .edge-badge[data-mapping='true'], .edge-badge[data-health='warning'] { color: var(--amber); }
 .edge-badge[data-health='error'] { color: var(--red); }
 .mapping-editable { pointer-events: auto; }

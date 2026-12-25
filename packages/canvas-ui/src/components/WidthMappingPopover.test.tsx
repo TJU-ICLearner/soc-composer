@@ -2,7 +2,7 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { previewMapping, validModes, WidthMappingPopover } from './WidthMappingPopover';
 
-afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 it('filters modes by direction and target width, and validates custom literals and slices', () => {
   const prompt = { source: 's', target: 't', sourceWidth: 4, targetWidth: 2, screenX: 0, screenY: 0,
@@ -28,6 +28,24 @@ it('previews the expression and submits the exact width-mapping fields', () => {
   expect(screen.getByRole('status').textContent).toBe("{2'b10, src}");
   fireEvent.click(screen.getByRole('button', { name: 'Apply & Sync Code' }));
   expect(onApply).toHaveBeenCalledWith({ widthMapping: 'EXTEND_CUSTOM', customPad: "2'b10" });
+});
+
+it('keeps the Smart Connect banner clear when the mapping button is near the canvas corner', () => {
+  vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
+  vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(640);
+  vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(400);
+  vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(280);
+  vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(160);
+  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+    return this.classList.contains('smart-connect-banner') ? new DOMRect(35, 295, 570, 89) : new DOMRect(0, 0, 640, 400);
+  });
+  render(<>
+    <section className="smart-connect-banner" />
+    <WidthMappingPopover prompt={{ source: 'a', target: 'b', sourceWidth: 8, targetWidth: 1,
+      allowedMappings: ['TRUNCATE'], screenX: 563, screenY: 350 }} language="en" onClose={vi.fn()} onApply={vi.fn()} />
+  </>);
+  const dialog = screen.getByRole('dialog');
+  expect(parseFloat(dialog.style.top) + 160).toBeLessThan(295);
 });
 
 it.each([
