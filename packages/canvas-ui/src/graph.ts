@@ -1,8 +1,40 @@
 import type { Connection } from '@xyflow/react';
 import { groupKey, isIndividualGroup, layoutGroups, sockets, type OpenGroups } from './layout/geometry';
-import type { BusGroup, CanvasEdge, CanvasNode, CanvasState, FileKind, HostCanvasState, PinPort } from './types';
+import type { BusGroup, CanvasEdge, CanvasNode, CanvasState, FileKind, HostCanvasState, PinPort, SignalKind } from './types';
 
 export type DisplayEdge = CanvasEdge & { originId?: string };
+
+export const signalKinds = ['clock', 'reset', 'bus_ctrl', 'bus_data', 'irq', 'inout', 'signal'] as const satisfies readonly SignalKind[];
+
+type SignalWire = Pick<CanvasEdge, 'signalKind' | 'isInout' | 'isBus' | 'netName' | 'sourceEndpoint' | 'targetEndpoint'>;
+
+export function inferSignalKind(wire: SignalWire, protocol: string): SignalKind {
+  if (wire.signalKind) return wire.signalKind;
+  if (wire.isInout) return 'inout';
+  const iface = protocol.toLowerCase().split(/[_:]/)[0];
+  const dataBus = /^(sram|mem(?:ory)?|dram|ddr\d*|fifo|data|axistream|axis)$/.test(iface);
+  const controlBus = /^(apb\d*|ahb\d*|axi\d*|wishbone|i2c|spi|uart|ctrl|control)$/.test(iface);
+  if (wire.isBus) return controlBus ? 'bus_ctrl' : 'bus_data';
+  const names = [wire.netName, wire.sourceEndpoint, wire.targetEndpoint]
+    .map((name) => name.split(/[.:]/).pop()).join('_').toLowerCase();
+  if (/(^|_)([a-z]?(?:reset|rst)[nb]?)(\d*_|\d*$)/.test(names) || iface === 'reset' || iface === 'rst') return 'reset';
+  if (/(^|_)([a-z]?clk|clock)(\d*_|\d*$)/.test(names) || /^(clk|clock)$/.test(iface)) return 'clock';
+  if (/(^|_)(irq|interrupt|sideband)(\d*_|\d*$)/.test(names) || /^(irq|interrupt|sideband)$/.test(iface)) return 'irq';
+  return controlBus ? 'bus_ctrl' : dataBus ? 'bus_data' : 'signal';
+}
+
+export function classifyEdges<Edge extends CanvasEdge & { protocol: string }>(nodes: CanvasNode[], edges: Edge[]) {
+  const pins = new Map(nodes.flatMap((node) => node.busGroups.flatMap((group) =>
+    group.pins.map((pin) => [pin.endpoint, pin] as const),
+  )));
+  return edges.map((edge) => {
+    const from = pins.get(edge.sourceEndpoint);
+    const to = pins.get(edge.targetEndpoint);
+    const signalKind = edge.signalKind ?? (!edge.isBus ? from?.signalKind ?? to?.signalKind : undefined);
+    const isInout = edge.isInout || from?.direction === 'INOUT' || to?.direction === 'INOUT';
+    return { ...edge, signalKind: inferSignalKind({ ...edge, signalKind, isInout }, edge.protocol) };
+  });
+}
 
 const nodeKinds = {
   top_input: 'top_inputs', top_inout: 'top_inouts', top_output: 'top_outputs',
@@ -76,30 +108,40 @@ export function connectionEndpoints(nodes: CanvasNode[], connection: Pick<Connec
 }
 
 export function expandBundles(state: CanvasState, edges: CanvasEdge[], open: OpenGroups): DisplayEdge[] {
-  if (!open.size) return edges;
   const assignments = new Map<string, number>();
   state.wrapperCode.split('\n').forEach((line, index) => {
     const assignment = /^\s*assign\s+(\S+)\s*=/.exec(line);
     if (assignment) assignments.set(`TOP:${assignment[1]}`, index + 1);
   });
   const pins = new Map(state.nodes.flatMap((node) => node.busGroups.flatMap((group) =>
-    group.pins.map((pin) => [pin.endpoint, { pin, key: groupKey(node, group) }] as const),
+    group.pins.map((pin) => [pin.endpoint, { pin, key: groupKey(node, group), protocol: group.protocol }] as const),
   )));
   return edges.flatMap((edge) => {
     if (!edge.isBus || edge.signals.length !== edge.connIds.length) return [edge];
-    const members = edge.signals.map((signal) => {
-      const [source, target] = signal.split(' -> ');
-      return { signal, source: pins.get(source), target: pins.get(target) };
+    const members = edge.signals.flatMap((signal, index) => {
+      const [from, to] = signal.split(' -> ');
+      const source = pins.get(from);
+      const target = pins.get(to);
+      if (!source || !target) return [];
+      const signalKind = inferSignalKind({
+        signalKind: source.pin.signalKind ?? target.pin.signalKind ?? edge.signalKind,
+        isInout: source.pin.direction === 'INOUT' || target.pin.direction === 'INOUT',
+        isBus: false, netName: source.pin.portName, sourceEndpoint: from, targetEndpoint: to,
+      }, source.protocol || target.protocol);
+      return [{ signal, index, source, target, signalKind }];
     });
-    if (!members.every(({ source, target }) => source && target) || !members.some(({ source, target }) =>
-      open.has(source!.key) || open.has(target!.key))) return [edge];
-    return members.map(({ signal, source, target }, index) => {
-      const from = source!.pin;
-      const to = target!.pin;
+    if (members.length !== edge.signals.length) return [edge];
+    const kinds = new Set(members.map(({ signalKind }) => signalKind));
+    const mixedClockReset = kinds.has('clock') && kinds.has('reset');
+    if (!mixedClockReset && !members.some(({ source, target }) => open.has(source.key) || open.has(target.key))) return [edge];
+    return members.map(({ signal, index, source, target, signalKind }) => {
+      const from = source.pin;
+      const to = target.pin;
       const lines = edge.members?.[index];
       return {
         ...edge, id: `${edge.id}/${edge.connIds[index]}`, originId: edge.id, label: from.portName,
         isBus: false, busCount: 1, signals: [signal], connIds: [edge.connIds[index]],
+        signalKind,
         widthMapping: lines?.widthMapping ?? edge.widthMapping,
         mappingLabel: lines?.mappingLabel ?? edge.mappingLabel,
         sourceHandle: from.endpoint, targetHandle: to.endpoint, sourceEndpoint: from.endpoint, targetEndpoint: to.endpoint,

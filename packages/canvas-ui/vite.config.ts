@@ -14,5 +14,5 @@ export default defineConfig({
       },
     },
   },
-  test: { environment: 'jsdom' },
+  test: { environment: 'jsdom', css: { include: [/styles\.css\?raw$/] } },
 });

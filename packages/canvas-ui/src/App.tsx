@@ -1,23 +1,27 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { Background, ConnectionMode, getViewportForBounds, ReactFlow, ReactFlowProvider, useReactFlow,
   type Connection, type OnConnectEnd, type OnConnectStart, type OnNodesChange } from '@xyflow/react';
 import type { HostBridge } from './bridge';
+import { BreadcrumbBar } from './components/BreadcrumbBar';
 import { BoundaryPortNode, type BoundaryFlowNode } from './components/BoundaryPortNode';
-import { BusEdge, type BusFlowEdge } from './components/BusEdge';
+import { BusEdge, SignalMarkers, type BusFlowEdge } from './components/BusEdge';
 import { IpNode, type IpFlowNode } from './components/IpNode';
+import { SignalLegend } from './components/SignalLegend';
 import { TopToolbar } from './components/TopToolbar';
 import { WidthMappingPopover } from './components/WidthMappingPopover';
-import { allGroups, connectionEndpoints, expandBundles, presentationState, syncIds } from './graph';
+import { allGroups, classifyEdges, connectionEndpoints, expandBundles, presentationState, syncIds } from './graph';
 import { strings } from './i18n';
 import { layoutCanvas, type CanvasLayout } from './layout/elkLayout';
 import { nodeGeometry, visibleEdges, type Point } from './layout/geometry';
 import { CodePreview } from './preview/CodePreview';
 import type { CanvasEdge, CanvasMessage, CanvasNodeData, CanvasState, ConnectMessage, FileKind, Language,
-  SourceLines, Theme, VerilatorResult, WidthMismatchPrompt } from './types';
+  SignalKind, SourceLines, Theme, VerilatorResult, WidthMismatchPrompt } from './types';
 
 const nodeTypes = { ipNode: IpNode, boundaryPort: BoundaryPortNode };
 const edgeTypes = { bus: BusEdge };
 const emptyLayout: CanvasLayout = { positions: {}, routes: {} };
+const minZoom = 0.05;
+const textEntry = 'input, textarea, select, [contenteditable]:not([contenteditable="false"])';
 
 type Cursor = { fileKind: FileKind; line: number };
 type FlowNode = IpFlowNode | BoundaryFlowNode;
@@ -26,6 +30,10 @@ type PromotionDrag = { start: Point; source: Element; direction: 'INPUT' | 'OUTP
 function eventPoint(event: MouseEvent | TouchEvent): Point | undefined {
   const contact = 'changedTouches' in event ? event.changedTouches[0] : event;
   return contact && { x: contact.clientX, y: contact.clientY };
+}
+
+function projectKey(state: CanvasState) {
+  return JSON.stringify([state.yamlPath, state.hierarchyContext?.breadcrumb.map(({ instance, module }) => [instance, module])]);
 }
 
 export function App({ bridge }: { bridge: HostBridge }) {
@@ -47,32 +55,51 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
   const [layoutRequest, setLayoutRequest] = useState(0);
   const [selected, setSelected] = useState<string>();
   const [menu, setMenu] = useState<{ edge: CanvasEdge; x: number; y: number }>();
+  const [activeSignalFilter, setActiveSignalFilter] = useState<SignalKind | null>(null);
   const root = useRef<HTMLElement>(null);
+  const overlays = useRef<HTMLDivElement>(null);
   const project = useRef('');
+  const readOnlySnapshot = useRef(false);
   const requestedFit = useRef(true);
+  const autoFrame = useRef(true);
   const requestedAnchor = useRef<{ id: string; point: Point } | undefined>(undefined);
   const pointer = useRef<Point | undefined>(undefined);
   const promotionDrag = useRef<PromotionDrag | undefined>(undefined);
   const drops = useRef(new Map<string, Point>());
   const flow = useReactFlow<FlowNode, BusFlowEdge>();
   const copy = strings(language);
+  const markerPrefix = useId();
+  const hierarchy = state?.hierarchyContext;
+  const readOnly = hierarchy?.mode === 'readonly_rtl';
+  const parentDepth = (hierarchy?.breadcrumb.length ?? 0) - 2;
 
   useEffect(() => {
     const receive = (message: CanvasMessage) => {
       switch (message.type) {
         case 'state': {
           const snapshot = presentationState(message.state);
-          if (project.current !== snapshot.yamlPath) {
-            project.current = snapshot.yamlPath;
+          const nextProject = projectKey(snapshot);
+          const changedProject = project.current !== nextProject;
+          readOnlySnapshot.current = snapshot.hierarchyContext?.mode === 'readonly_rtl';
+          if (changedProject) {
+            project.current = nextProject;
             setOpen(message.bundleBuses === false ? allGroups(snapshot.nodes) : new Set());
             setCursor(undefined);
             setPrompt(undefined);
             setResult(undefined);
             setRunning(false);
             setSelected(undefined);
+            setLayout(emptyLayout);
+            setMoved({});
+            setActiveSignalFilter(null);
+            requestedAnchor.current = undefined;
+            requestedFit.current = true;
+          }
+          if (changedProject || readOnlySnapshot.current) {
+            setMenu(undefined);
+            setPrompt(undefined);
             drops.current.clear();
             promotionDrag.current = undefined;
-            requestedFit.current = true;
           }
           setState(snapshot);
           if (message.language) setLanguage(message.language);
@@ -85,6 +112,7 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
         case 'themeChanged': setTheme(message.theme); break;
         case 'verilatorResult': setRunning(false); setResult(message); break;
         case 'widthMismatch': {
+          if (readOnlySnapshot.current) break;
           const key = JSON.stringify([message.prompt.source, message.prompt.target]);
           const drop = drops.current.get(key);
           drops.current.delete(key);
@@ -106,15 +134,25 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
 
   const displayedEdges = useMemo(() => {
     if (!state) return [];
-    return visibleEdges(state.nodes, expandBundles(state, state.edges, open), open);
+    return classifyEdges(state.nodes, visibleEdges(state.nodes, expandBundles(state, state.edges, open), open));
   }, [state, open]);
+  const signalCounts = useMemo(() => {
+    const counts = new Map<SignalKind, number>();
+    for (const { signalKind } of displayedEdges) counts.set(signalKind, (counts.get(signalKind) ?? 0) + 1);
+    return counts;
+  }, [displayedEdges]);
+  const hasLegend = signalCounts.size > 0;
+  useEffect(() => {
+    if (activeSignalFilter && !signalCounts.has(activeSignalFilter)) setActiveSignalFilter(null);
+  }, [activeSignalFilter, signalCounts]);
+
   const layoutInput = useMemo(() => JSON.stringify([
-    state?.yamlPath,
+    state && projectKey(state),
     state?.nodes.map((node) => [node.id, node.kind, nodeGeometry(node, open)]),
     displayedEdges.map((edge) => [edge.id, edge.sourceNode, edge.sourceHandle, edge.targetNode, edge.targetHandle]),
   ]), [state, displayedEdges, open]);
-  const layoutSources = useRef({ state, displayedEdges, open });
-  layoutSources.current = { state, displayedEdges, open };
+  const layoutSources = useRef({ state, displayedEdges, open, layout, moved });
+  layoutSources.current = { state, displayedEdges, open, layout, moved };
 
   useEffect(() => {
     const input = layoutSources.current;
@@ -138,27 +176,74 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
     return () => { current = false; };
   }, [layoutInput, layoutRequest]);
 
-  useEffect(() => {
+  const fitBounds = useCallback(() => {
     const container = root.current;
-    if (!requestedFit.current || !container || !Object.keys(layout.positions).length) return;
+    if (!container?.clientWidth || !container.clientHeight) return false;
+    const { state, open, layout, moved, displayedEdges } = layoutSources.current;
+    const rectangles = (state?.nodes ?? []).flatMap((node) => {
+      const point = moved[node.id] ?? layout.positions[node.id];
+      return point ? [{ ...point, ...nodeGeometry(node, open) }] : [];
+    });
+    if (!rectangles.length) return false;
+    const routePoints = displayedEdges.flatMap((edge) => moved[edge.sourceNode] || moved[edge.targetNode] ? [] : layout.routes[edge.id] ?? []);
+    const x = Math.min(...rectangles.map((box) => box.x), ...routePoints.map((pt) => pt.x - 28));
+    const y = Math.min(...rectangles.map((box) => box.y), ...routePoints.map((pt) => pt.y - 16));
+    const right = Math.max(...rectangles.map((box) => box.x + box.width), ...routePoints.map((pt) => pt.x + 28));
+    const bottom = Math.max(...rectangles.map((box) => box.y + box.height), ...routePoints.map((pt) => pt.y + 16));
+
+    const frame = container.getBoundingClientRect();
+    const toolbar = overlays.current?.querySelector('.toolbar-area')?.getBoundingClientRect();
+    const legend = overlays.current?.querySelector('.signal-legend')?.getBoundingClientRect();
+    const margin = 18;
+    const toolbarBottom = (toolbar?.bottom ?? frame.top) - frame.top + margin;
+    const belowLegend = (legend?.bottom ?? frame.top) - frame.top + margin;
+    const regions = [{ top: Math.max(toolbarBottom, belowLegend), right: container.clientWidth - margin }];
+    if (legend) regions.push({ top: toolbarBottom, right: legend.left - frame.left - margin });
+    const candidates = regions.flatMap((area) => {
+      const width = area.right - margin;
+      const height = container.clientHeight - area.top - margin;
+      if (width <= 0 || height <= 0) return [];
+      const viewport = getViewportForBounds({ x, y, width: right - x, height: bottom - y }, width, height, minZoom, 1, 0);
+      return [{ ...viewport, x: viewport.x + margin, y: viewport.y + area.top }];
+    });
+    const viewport = candidates.sort((a, b) => b.zoom - a.zoom)[0];
+    if (!viewport) return false;
+    void flow.setViewport(viewport);
+    return true;
+  }, [flow]);
+
+  useEffect(() => {
+    if (!requestedFit.current || !Object.keys(layout.positions).length) return;
     const frame = requestAnimationFrame(() => {
-      const rectangles = (layoutSources.current.state?.nodes ?? []).flatMap((node) => {
-        const point = layout.positions[node.id];
-        return point ? [{ ...point, ...nodeGeometry(node, layoutSources.current.open) }] : [];
-      });
-      if (!rectangles.length || !container.clientWidth || !container.clientHeight) return;
-      const routePoints = Object.values(layout.routes).flat();
-      const x = Math.min(...rectangles.map((box) => box.x), ...routePoints.map((pt) => pt.x - 16));
-      const y = Math.min(...rectangles.map((box) => box.y), ...routePoints.map((pt) => pt.y - 16));
-      const right = Math.max(...rectangles.map((box) => box.x + box.width), ...routePoints.map((pt) => pt.x + 16));
-      const bottom = Math.max(...rectangles.map((box) => box.y + box.height), ...routePoints.map((pt) => pt.y + 16));
-      const viewport = getViewportForBounds({ x, y, width: right - x, height: bottom - y }, container.clientWidth, container.clientHeight,
-        0.18, 1, { top: '108px', bottom: '28px', left: '28px', right: '32px' });
-      requestedFit.current = false;
-      void flow.setViewport(viewport);
+      if (fitBounds()) { requestedFit.current = false; autoFrame.current = true; }
     });
     return () => cancelAnimationFrame(frame);
-  }, [layout, flow]);
+  }, [layout, fitBounds]);
+
+  useEffect(() => {
+    if (!root.current || !overlays.current) return;
+    const observer = new ResizeObserver(() => {
+      if (autoFrame.current && fitBounds()) requestedFit.current = false;
+    });
+    observer.observe(root.current);
+    overlays.current.querySelectorAll('.toolbar-area, .signal-legend').forEach((element) => observer.observe(element));
+    return () => observer.disconnect();
+  }, [hasLegend, fitBounds]);
+
+  const navigateBreadcrumb = useCallback((depth: number) => bridge.post({ type: 'navigateBreadcrumb', depth }), [bridge]);
+  useEffect(() => {
+    if (parentDepth < 0) return;
+    function onBack(event: globalThis.KeyboardEvent) {
+      if (event.defaultPrevented || event.repeat || prompt || menu ||
+        (event.key !== 'Escape' && !(event.altKey && event.key === 'ArrowLeft'))) return;
+      const document = root.current?.ownerDocument;
+      if (document?.activeElement?.closest(textEntry) || (event.target instanceof Element && event.target.closest(textEntry))) return;
+      event.preventDefault();
+      navigateBreadcrumb(parentDepth);
+    }
+    window.addEventListener('keydown', onBack);
+    return () => window.removeEventListener('keydown', onBack);
+  }, [menu, navigateBreadcrumb, parentDepth, prompt]);
 
   const reveal = useCallback((source: SourceLines) => {
     if (source.verilogLine) {
@@ -176,7 +261,7 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
     if (!position) return [];
     const node = { id: card.id, position, selectable: false };
     const data: CanvasNodeData = {
-      card, open, synced: activeIds, language, onReveal: reveal,
+      card, open, synced: activeIds, language, readOnly, onReveal: reveal,
       onToggle: (key, id) => {
         requestedAnchor.current = { id, point: position };
         setOpen((previous) => {
@@ -190,6 +275,7 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
     if (card.kind === 'ip') return [{
       ...node, type: 'ipNode', dragHandle: '.ip-header', data: {
         ...data, onPromote: promote,
+        onDrillDown: (instance, module) => bridge.post({ type: 'drillDown', instance, module }),
         onRevealRtl: (path, line) => bridge.post({ type: 'revealSource', file: 'rtl', path, line }),
       },
     }];
@@ -210,7 +296,7 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
       id: edge.id, source: edge.sourceNode, sourceHandle: edge.sourceHandle, target: edge.targetNode, targetHandle: edge.targetHandle,
       type: 'bus', selected: selected === edge.id, ariaLabel: `${edge.sourceEndpoint} → ${edge.targetEndpoint}`,
       data: {
-        wire: edge,
+        wire: edge, activeSignalFilter, markerPrefix,
         protocol: edge.protocol,
         active: activeIds.has(edge.id) || edge[linkedLine] === cursor?.line ||
           Boolean(edge.originId && activeIds.has(edge.originId) && !matchingOrigins.has(edge.originId)),
@@ -221,7 +307,10 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
   const onNodesChange: OnNodesChange<FlowNode> = (changes) => {
     const positions = changes.flatMap((change) => change.type === 'position' && change.position
       ? [[change.id, change.position] as const] : []);
-    if (positions.length) setMoved((previous) => ({ ...previous, ...Object.fromEntries(positions) }));
+    if (positions.length) {
+      autoFrame.current = false;
+      setMoved((previous) => ({ ...previous, ...Object.fromEntries(positions) }));
+    }
   };
 
   const onConnectStart: OnConnectStart = (event, { nodeId, handleId }) => {
@@ -253,7 +342,7 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
   };
 
   function connect(connection: Connection) {
-    if (!state) return;
+    if (!state || readOnly) return;
     const endpoints = connectionEndpoints(state.nodes, connection);
     if (!endpoints) return;
     const key = JSON.stringify([endpoints.source, endpoints.target]);
@@ -265,12 +354,13 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
   }
 
   function applyMapping(fields: Pick<ConnectMessage, 'widthMapping' | 'msb' | 'lsb' | 'customPad'>) {
-    if (!prompt) return;
+    if (!prompt || readOnly) return;
     setPrompt(undefined);
     bridge.post({ type: 'connect', source: prompt.source, target: prompt.target, ...fields });
   }
 
   function disconnect(edge: CanvasEdge) {
+    if (readOnly) return;
     setMenu(undefined);
     setSelected(undefined);
     if (edge.connIds.length) bridge.post({ type: 'disconnect', connIds: edge.connIds });
@@ -278,9 +368,12 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
   }
 
   function onKeyDown(event: KeyboardEvent) {
-    if (event.key === 'Escape') { setMenu(undefined); setPrompt(undefined); setSelected(undefined); }
-    if ((event.key !== 'Delete' && event.key !== 'Backspace') || prompt ||
-      (event.target instanceof HTMLElement && event.target.closest('input, textarea, [contenteditable]'))) return;
+    if (event.key === 'Escape') {
+      if (menu || prompt) event.preventDefault();
+      setMenu(undefined); setPrompt(undefined); setSelected(undefined);
+    }
+    if (readOnly || (event.key !== 'Delete' && event.key !== 'Backspace') || prompt ||
+      (event.target instanceof Element && event.target.closest(textEntry))) return;
     const edge = displayedEdges.find((wire) => wire.id === selected);
     if (edge) { event.preventDefault(); disconnect(edge); }
   }
@@ -290,10 +383,12 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
       <main className="canvas-area" aria-label={copy.canvas} ref={root} onKeyDown={onKeyDown}
         onPointerUpCapture={(event) => { pointer.current = { x: event.clientX, y: event.clientY }; }}>
         <ReactFlow nodes={nodes} edges={edges} nodeTypes={nodeTypes} edgeTypes={edgeTypes} colorMode={theme}
-          onNodesChange={onNodesChange} onConnect={connect} onConnectStart={onConnectStart} onConnectEnd={onConnectEnd}
-          nodesFocusable={false} deleteKeyCode={null}
-          connectionMode={ConnectionMode.Loose} minZoom={0.18} maxZoom={2.25}
-          isValidConnection={(connection) => Boolean(state && connectionEndpoints(state.nodes, connection))}
+          onNodesChange={onNodesChange} onConnect={readOnly ? undefined : connect}
+          onConnectStart={readOnly ? undefined : onConnectStart} onConnectEnd={readOnly ? undefined : onConnectEnd}
+          onMoveStart={(event) => { if (event) autoFrame.current = false; }}
+          nodesConnectable={!readOnly} nodesFocusable={false} deleteKeyCode={null}
+          connectionMode={ConnectionMode.Loose} minZoom={minZoom} maxZoom={2.25}
+          isValidConnection={(connection) => Boolean(!readOnly && state && connectionEndpoints(state.nodes, connection))}
           onPaneClick={() => { setMenu(undefined); setSelected(undefined); }}
           onEdgeClick={(_, edge) => {
             setSelected(edge.id);
@@ -302,37 +397,45 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
           }}
           onEdgeContextMenu={(event, edge) => {
             event.preventDefault();
-            if (!edge.data || !root.current) return;
+            if (readOnly || !edge.data || !root.current) return;
             const bounds = root.current.getBoundingClientRect();
             setSelected(edge.id);
             setMenu({ edge: edge.data.wire, x: Math.max(8, Math.min(event.clientX - bounds.left, bounds.width - 130)),
               y: Math.max(8, Math.min(event.clientY - bounds.top, bounds.height - 44)) });
           }}>
           <Background gap={22} size={1.25} color="var(--grid)" bgColor="var(--canvas-bg)" />
+          <SignalMarkers prefix={markerPrefix} />
         </ReactFlow>
-        <TopToolbar language={language} theme={theme} folded={folded} cursor={cursor} running={running} result={result}
-          onSmartConnect={() => bridge.post({ type: 'smartConnect' })}
-          onFold={() => {
-            if (!state) return;
-            setFolded(!folded);
-            setOpen(folded ? allGroups(state.nodes) : new Set());
-            requestedFit.current = true;
-            setLayoutRequest((value) => value + 1);
-            bridge.post({ type: 'toggleBundle', bundleBuses: !folded });
-          }}
-          onLayout={() => {
-            requestedAnchor.current = undefined;
-            requestedFit.current = true;
-            setLayoutRequest((value) => value + 1);
-          }}
-          onVerilator={() => { setRunning(true); setResult(undefined); bridge.post({ type: 'runVerilator' }); }}
-          onTheme={(next) => { setTheme(next); bridge.post({ type: 'toggleTheme', theme: next }); }}
-          onOpenYaml={() => bridge.post({ type: 'openYaml' })}
-          onLanguage={(next) => { setLanguage(next); bridge.post({ type: 'toggleLanguage', language: next }); }} />
+        <div className="canvas-overlays" ref={overlays} data-has-legend={hasLegend}>
+          <TopToolbar language={language} theme={theme} folded={folded} cursor={cursor} running={running} result={result}
+            onSmartConnect={readOnly ? undefined : () => bridge.post({ type: 'smartConnect' })}
+            onFold={() => {
+              if (!state) return;
+              setFolded(!folded);
+              setOpen(folded ? allGroups(state.nodes) : new Set());
+              requestedFit.current = true;
+              setLayoutRequest((value) => value + 1);
+              bridge.post({ type: 'toggleBundle', bundleBuses: !folded });
+            }}
+            onLayout={() => {
+              requestedAnchor.current = undefined;
+              requestedFit.current = true;
+              setLayoutRequest((value) => value + 1);
+            }}
+            onVerilator={() => { setRunning(true); setResult(undefined); bridge.post({ type: 'runVerilator' }); }}
+            onTheme={(next) => { setTheme(next); bridge.post({ type: 'toggleTheme', theme: next }); }}
+            onOpenYaml={() => bridge.post({ type: 'openYaml' })}
+            onLanguage={(next) => { setLanguage(next); bridge.post({ type: 'toggleLanguage', language: next }); }}>
+            {hierarchy && <BreadcrumbBar context={hierarchy} language={language} onNavigate={navigateBreadcrumb}
+              onPromote={() => bridge.post({ type: 'promoteSubProject' })} />}
+          </TopToolbar>
+          {hasLegend && <SignalLegend counts={signalCounts} language={language} activeFilter={activeSignalFilter}
+            onFilter={setActiveSignalFilter} markerPrefix={markerPrefix} />}
+        </div>
         {(!state || !state.nodes.length) && <p className="canvas-empty">{state ? copy.empty : copy.waiting}</p>}
-        {menu && <button type="button" autoFocus className="edge-menu" style={{ left: menu.x, top: menu.y }}
+        {!readOnly && menu && <button type="button" autoFocus className="edge-menu" style={{ left: menu.x, top: menu.y }}
           onClick={() => disconnect(menu.edge)}>{copy.disconnect}</button>}
-        {prompt && <WidthMappingPopover key={`${prompt.source}/${prompt.target}`} prompt={prompt} language={language}
+        {!readOnly && prompt && <WidthMappingPopover key={`${prompt.source}/${prompt.target}`} prompt={prompt} language={language}
           onClose={() => setPrompt(undefined)} onApply={applyMapping} />}
       </main>
       {bridge.preview && state && <CodePreview host={bridge.preview} state={state} language={language}

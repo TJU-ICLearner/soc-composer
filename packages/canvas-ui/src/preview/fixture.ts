@@ -1,11 +1,12 @@
-import type { BusGroup, CanvasEdge, CanvasNode, CanvasState, PinPort } from '../types';
+import type { BusGroup, CanvasEdge, CanvasNode, CanvasState, HierarchyContext, PinPort, SignalKind } from '../types';
 
-type PinSpec = [name: string, direction: PinPort['direction'], width?: number, tieOff?: string];
+type PinSpec = [name: string, direction: PinPort['direction'], width?: number, tieOff?: string, signalKind?: SignalKind];
 type GroupSpec = [label: string, protocol: string, side: BusGroup['side'], pins: PinSpec[]];
 
 const input = (name: string, width = 1, tieOff = ''): PinSpec => [name, 'INPUT', width, tieOff];
-const output = (name: string, width = 1): PinSpec => [name, 'OUTPUT', width];
+const output = (name: string, width = 1, signalKind?: SignalKind): PinSpec => [name, 'OUTPUT', width, undefined, signalKind];
 const clock = (clk = 'clk', rst = 'rst_n'): GroupSpec => ['CLK/RST', 'CLOCK', 'left', [input(clk), input(rst)]];
+const leafPort = (pin: PinSpec, side: BusGroup['side']): GroupSpec => [pin[0], '', side, [pin]];
 
 function node(id: string, subtitle: string, groups: GroupSpec[], kind: CanvasNode['kind'] = 'ip', params = {}): CanvasNode {
   return {
@@ -15,8 +16,8 @@ function node(id: string, subtitle: string, groups: GroupSpec[], kind: CanvasNod
     busGroups: groups.map(([label, protocol, side, pins], index) => ({
       id: protocol ? `${id}:bus:${index}` : kind === 'ip' ? `${id}.${pins[0][0]}` : `TOP:${pins[0][0]}`,
       label, protocol, side, count: pins.length,
-      pins: pins.map(([portName, direction, width = 1, tieOff = '']) => ({
-        endpoint: kind === 'ip' ? `${id}.${portName}` : `TOP:${portName}`, portName, direction, width,
+      pins: pins.map(([portName, direction, width = 1, tieOff = '', signalKind]) => ({
+        endpoint: kind === 'ip' ? `${id}.${portName}` : `TOP:${portName}`, portName, direction, width, signalKind,
         range: width > 1 ? `[${width - 1}:0]` : '', tieOff, connected: false, stale: false,
         hasError: false, hasWarning: false, yamlLine: null, verilogLine: null,
       })),
@@ -47,16 +48,18 @@ export function acceptanceNodes(): CanvasNode[] {
     ]]]),
     node('u_fifo', 'fifo', [clock(), fifo(32, "1'b0")]),
     node('u_fifo64', 'fifo', [clock(), fifo(64)], 'ip', { DATA_WIDTH: '64', ADDR_WIDTH: '6' }),
-    node('u_gpio', 'gpio_ctrl', [clock(), ['GPIO_IF', 'GPIO', 'left', [
+    { ...node('u_gpio', 'gpio_ctrl', [clock(), ['GPIO_IF', 'GPIO', 'left', [
       input('oe', 8), input('out_data', 8), output('in_data', 8), ['gpio', 'INOUT', 8],
-    ]], ['irq_enable', '', 'left', [input('irq_enable')]]]),
+    ]], leafPort(input('irq_enable'), 'left'), leafPort(output('gpio_irq', 1, 'irq'), 'right')]),
+      hasChildren: true, childCount: 2 },
     node('top_inouts', '1 port', [['gpio', '', 'right', [['gpio', 'INOUT', 8]]]], 'top_inouts'),
-    node('top_outputs', '9 ports', [
+    node('top_outputs', '10 ports', [
       ['APB', 'APB', 'left', [output('prdata', 32), output('pslverr')]],
       ['SRAM', 'SRAM', 'left', [output('sram_rdata', 32), output('sram_ready')]],
       ['FIFO', 'FIFO', 'left', [output('fifo64_dout', 64), output('fifo64_empty'), output('fifo64_full')]],
       ['debug_status', '', 'left', [output('debug_status', 2)]],
       ['gpio_in', '', 'left', [output('gpio_in', 8)]],
+      leafPort(output('gpio_irq', 1, 'irq'), 'left'),
     ], 'top_outputs'),
   ];
 }
@@ -78,7 +81,8 @@ export function fixtureEdge(index: string, source: string, target: string, mappi
     id: index, netId: `net:${source}`, netName: from.pin.portName, sourceNode: from.node.id, sourceHandle: source,
     targetNode: to.node.id, targetHandle: target, sourceEndpoint: source, targetEndpoint: target, isBus: false,
     busCount: 1, label: from.pin.portName, signals: [`${source} -> ${target}`], connIds: [index], widthMapping: mapping || 'FULL',
-    mappingLabel, isInout: from.pin.direction === 'INOUT', isStale: false, hasError: false, hasWarning: false,
+    mappingLabel, signalKind: from.pin.signalKind ?? to.pin.signalKind,
+    isInout: from.pin.direction === 'INOUT' || to.pin.direction === 'INOUT', isStale: false, hasError: false, hasWarning: false,
     yamlLine: null, verilogLine: null,
   };
 }
@@ -99,7 +103,32 @@ export function acceptanceEdges(): CanvasEdge[] {
   ];
   return [...pairs.map(([source, target], i) => fixtureEdge(`conn_${i + 1}`, source, target)),
     fixtureEdge('conn_35', 'TOP:gpio_oe', 'u_gpio.oe', 'EXTEND_CUSTOM', { customPad: "2'b10" }),
-    fixtureEdge('conn_36', 'u_fifo.dout', 'TOP:debug_status', 'PART_SELECT', { msb: 3, lsb: 2 })];
+    fixtureEdge('conn_36', 'u_fifo.dout', 'TOP:debug_status', 'PART_SELECT', { msb: 3, lsb: 2 }),
+    fixtureEdge('conn_37', 'u_gpio.gpio_irq', 'TOP:gpio_irq')];
+}
+
+export function previewSubCanvas(module: string) {
+  const irq = output('gpio_irq', 1, 'irq');
+  const inputs = node('top_inputs', '', [
+    ['CLK/RST', 'CLOCK', 'right', [input('clk'), input('rst_n')]], leafPort(input('irq_enable'), 'right'),
+  ], 'top_inputs');
+  const outputs = node('top_outputs', '', [leafPort(irq, 'left')], 'top_outputs');
+  const irqGroups = [clock(), leafPort(input('irq_enable'), 'left'), leafPort(irq, 'right')];
+  const child = module === 'gpio_ctrl'
+    ? { ...node('u_irq', 'gpio_irq', irqGroups), hasChildren: true, childCount: 1 }
+    : node('u_event_latch', 'event_latch', irqGroups);
+  const nodes = [inputs, child, outputs];
+  if (module === 'gpio_ctrl') nodes.push(node('u_gpio_pad', 'gpio_pad', [leafPort(input('clk'), 'left')]));
+  const pairs = [['TOP:clk', `${child.id}.clk`], ['TOP:rst_n', `${child.id}.rst_n`],
+    ['TOP:irq_enable', `${child.id}.irq_enable`], [`${child.id}.gpio_irq`, 'TOP:gpio_irq']];
+  if (module === 'gpio_ctrl') pairs.push(['TOP:clk', 'u_gpio_pad.clk']);
+  const pins = endpoints(nodes);
+  const edges = pairs.map(([from, to], index) => fixtureEdge(`conn_${index + 1}`, from, to, '', {}, pins));
+  return { nodes, edges };
+}
+
+export function emptyRail(kind: Exclude<CanvasNode['kind'], 'ip'>) {
+  return node(kind, '0 ports', [], kind);
 }
 
 function bundle(edges: CanvasEdge[], pins: ReturnType<typeof endpoints>) {
@@ -131,14 +160,16 @@ function bundle(edges: CanvasEdge[], pins: ReturnType<typeof endpoints>) {
   });
 }
 
-export function acceptanceState(connections: CanvasEdge[], folded: boolean, sourceNodes = acceptanceNodes()) {
+export function acceptanceState(connections: CanvasEdge[], folded: boolean, sourceNodes = acceptanceNodes(), hierarchyContext?: HierarchyContext) {
   const nodes = structuredClone(sourceNodes);
   const pins = endpoints(nodes);
   const edges = connections.map((edge) => ({ ...edge }));
   const lineIndex: CanvasState['lineIndex'] = { yaml: {}, verilog: {} };
-  const yaml = ['top_module: acceptance_top', 'rtl_files:', ...new Set(nodes.filter((node) => node.sourceFile)
+  const topModule = hierarchyContext?.breadcrumb.at(-1)?.module ?? 'acceptance_top';
+  const yamlPath = hierarchyContext?.specPath ?? (topModule === 'acceptance_top' ? 'acceptance_example.yaml' : `${topModule}.yaml`);
+  const yaml = [`top_module: ${topModule}`, 'rtl_files:', ...new Set(nodes.filter((node) => node.sourceFile)
     .map((node) => `  - ${node.sourceFile}`)), '', 'instances:'];
-  const wrapper = ['// SoC Composer · acceptance_example', 'module acceptance_top ('];
+  const wrapper = [`// SoC Composer · ${topModule}`, `module ${topModule} (`];
   const top = [...pins.values()].filter(({ node }) => node.kind !== 'ip');
   const assignLine = (file: keyof typeof lineIndex, line: number, ...ids: string[]) => {
     lineIndex[file][line] = [...new Set([...(lineIndex[file][line] ?? []), ...ids])];
@@ -215,9 +246,11 @@ export function acceptanceState(connections: CanvasEdge[], folded: boolean, sour
     }
   }
   const state: CanvasState = {
-    protocolVersion: 2, topModule: 'acceptance_top', language: 'verilog', yamlPath: 'acceptance_example.yaml',
-    wrapperPath: 'acceptance_top.v', wrapperCode: wrapper.join('\n'),
-    stats: { ips: ipNodes.length, modules: 6, connections: edges.length, topPorts: top.length, drcErrors: 0, drcWarnings: 0 },
+    protocolVersion: 2, topModule, language: 'verilog', yamlPath,
+    wrapperPath: hierarchyContext?.mode === 'readonly_rtl' ? hierarchyContext.rtlFile ?? `${topModule}.v` : `${topModule}.v`,
+    wrapperCode: wrapper.join('\n'), hierarchyContext,
+    stats: { ips: ipNodes.length, modules: new Set(ipNodes.map((node) => node.subtitle)).size,
+      connections: edges.length, topPorts: top.length, drcErrors: 0, drcWarnings: 0 },
     ipTree: [], nodes, edges: visibleEdges, drcFindings: [], lineIndex,
   };
   return { state, yaml: yaml.join('\n') };

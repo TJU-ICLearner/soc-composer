@@ -1,4 +1,4 @@
-import type { FileKind, Language } from './types';
+import type { FileKind, Language, SignalKind } from './types';
 
 const en = {
   smartConnect: 'Smart Connect', foldBuses: 'Fold Buses', autoLayout: 'Auto Layout',
@@ -18,6 +18,14 @@ const en = {
   renamePort: (name: string) => `Rename Top Port ${name}`, removePort: (name: string) => `Remove Top Port ${name}`,
   expand: (label: string) => `Expand ${label}`,
   collapse: (label: string) => `Collapse ${label}`,
+  signalLegend: 'Signal Legend', allSignals: 'All',
+  signalLabels: {
+    clock: 'Clock', reset: 'Reset', bus_ctrl: 'Control Bus', bus_data: 'Data / MEM Bus',
+    irq: 'IRQ / Sideband', inout: 'Inout (Bi-dir)', signal: 'General Signal',
+  } satisfies Record<SignalKind, string>,
+  enterIp: '↳ Enter', drillInto: (module: string, count: number) => `Drill into ${module} (${count} submodules)`,
+  hierarchy: 'Canvas hierarchy', back: '← Back', readOnly: 'Inspect · Read-only',
+  makeEditable: 'Make Editable', editableSubCanvas: 'Editable Sub-Canvas',
 };
 
 const zh: typeof en = {
@@ -37,6 +45,14 @@ const zh: typeof en = {
   renamePort: (name) => `重命名顶层端口 ${name}`, removePort: (name) => `删除顶层端口 ${name}`,
   expand: (label) => `展开 ${label}`,
   collapse: (label) => `折叠 ${label}`,
+  signalLegend: '信号图例', allSignals: '全部',
+  signalLabels: {
+    clock: 'Clock 时钟', reset: 'Reset 复位', bus_ctrl: 'Control 控制总线', bus_data: 'Data / MEM 数据总线',
+    irq: 'IRQ 中断/边带', inout: 'Inout 双向', signal: 'Signal 普通信号',
+  },
+  enterIp: '↳ 进入', drillInto: (module, count) => `进入 ${module} 内部视图（${count} 个子模块）`,
+  hierarchy: '画布层级', back: '← 返回上层', readOnly: '只读透视',
+  makeEditable: '转为可编辑', editableSubCanvas: '可编辑子画布',
 };
 
 export function strings(language: Language) {

@@ -44,3 +44,33 @@ it('unfolds pins in place with individual handles and reveals the selected sourc
   fireEvent.click(screen.getByRole('button', { name: 'Collapse APB_S' }));
   expect(container.querySelector(`[data-handleid="${pin.endpoint}"]`)).toBeNull();
 });
+
+it('shows Enter only for hierarchical IPs and drills down from the button or the header', () => {
+  const card = acceptanceNodes().find((node) => node.id === 'u_gpio')!;
+  const post = vi.fn();
+  const reveal = vi.fn();
+  const props: NodeProps<IpFlowNode> = {
+    id: card.id, type: 'ipNode', selected: false, dragging: false,
+    zIndex: 0, selectable: false, deletable: false, draggable: true, isConnectable: false,
+    positionAbsoluteX: 0, positionAbsoluteY: 0,
+    data: { card, open: new Set(), synced: new Set(), language: 'en', readOnly: true,
+      onReveal: reveal, onPromote: vi.fn(), onToggle: vi.fn(), onRevealRtl: vi.fn(),
+      onDrillDown: (instance, module) => post({ type: 'drillDown', instance, module }) },
+  };
+  const { rerender } = render(<ReactFlowProvider><IpNode {...props} /></ReactFlowProvider>);
+  const enter = screen.getByRole('button', { name: '↳ Enter' });
+  expect(enter.getAttribute('title')).toBe('Drill into gpio_ctrl (2 submodules)');
+  fireEvent.click(enter);
+  const heading = screen.getByRole('button', { name: 'u_gpio gpio_ctrl' });
+  fireEvent.click(heading, { detail: 1 });
+  fireEvent.click(heading, { detail: 2 });
+  fireEvent.doubleClick(heading);
+  expect(post.mock.calls.flat()).toEqual(Array(2).fill({ type: 'drillDown', instance: 'u_gpio', module: 'gpio_ctrl' }));
+  expect(reveal).not.toHaveBeenCalled();
+  expect(screen.getByRole('button', { name: 'Open RTL definition' })).toBeTruthy();
+
+  rerender(<ReactFlowProvider><IpNode {...props} data={{ ...props.data, card: { ...card, hasChildren: false } }} /></ReactFlowProvider>);
+  expect(screen.queryByRole('button', { name: '↳ Enter' })).toBeNull();
+  fireEvent.doubleClick(screen.getByRole('button', { name: 'u_gpio gpio_ctrl' }));
+  expect(post).toHaveBeenCalledTimes(2);
+});

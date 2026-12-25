@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
-import { connectionEndpoints, presentationState } from './graph';
-import { nodeGeometry } from './layout/geometry';
+import { classifyEdges, connectionEndpoints, expandBundles, inferSignalKind, presentationState } from './graph';
+import { nodeGeometry, visibleEdges } from './layout/geometry';
 import { acceptanceEdges, acceptanceState } from './preview/fixture';
 import type { CanvasState } from './types';
 
@@ -24,4 +24,18 @@ it('presents a split backend bus in one row while preserving both host handles',
   expect(connectionEndpoints(shown.nodes, {
     source: ip.id, sourceHandle: right, target: output.id, targetHandle: output.busGroups[0].id,
   })).toEqual({ source: right, target: output.busGroups[0].id, isBus: true });
+});
+
+it('preserves explicit types and classifies legacy fixtures, including a folded clock/reset group', () => {
+  const { state } = acceptanceState(acceptanceEdges(), false);
+  const [clock, reset] = state.edges;
+  expect(inferSignalKind({ ...clock, signalKind: 'signal' }, 'CLOCK')).toBe('signal');
+  expect(inferSignalKind(reset, 'clk_rst')).toBe('reset');
+  const legacyBundle = { ...clock, isBus: true, busCount: 2,
+    signals: [...clock.signals, ...reset.signals], connIds: [...clock.connIds, ...reset.connIds] };
+  const open = new Set<string>();
+  const expanded = expandBundles(state, [legacyBundle], open);
+  expect(expanded.map((edge) => edge.signalKind)).toEqual(['clock', 'reset']);
+  const edges = classifyEdges(state.nodes, visibleEdges(state.nodes, state.edges, open));
+  expect(new Set(edges.map((edge) => edge.signalKind))).toEqual(new Set(['clock', 'reset', 'bus_ctrl', 'bus_data', 'irq', 'inout', 'signal']));
 });

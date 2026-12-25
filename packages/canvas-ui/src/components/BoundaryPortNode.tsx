@@ -24,7 +24,7 @@ function BoundaryPin({ pin, group, data }: { pin: PinPort; group: BusGroup; data
   return (
     <div className="boundary-row boundary-pin" data-synced={data.synced.has(pin.endpoint)}
       data-health={pin.hasError ? 'error' : pin.hasWarning || pin.stale ? 'warning' : undefined}>
-      {draft === undefined ? (
+      {data.readOnly || draft === undefined ? (
         <button type="button" className="boundary-chip nodrag" onClick={() => data.onReveal(pin)} title={pin.endpoint}
           aria-label={range ? `${pin.portName} ${range}` : pin.portName}>
           <span aria-hidden="true">{markers[data.card.kind]}</span>
@@ -44,11 +44,11 @@ function BoundaryPin({ pin, group, data }: { pin: PinPort; group: BusGroup; data
             }} />
         </form>
       )}
-      {draft === undefined && <div className="boundary-actions">
+      {!data.readOnly && draft === undefined && <div className="boundary-actions">
         <button type="button" className="nodrag" title={rename} aria-label={rename} onClick={() => setDraft(pin.portName)}>✎</button>
         <button type="button" className="nodrag" title={remove} aria-label={remove} onClick={() => data.onRemove(pin.portName)}>×</button>
       </div>}
-      <NodeSocket id={pin.endpoint} side={pinSide(data.card, group, pin)} label={pin.endpoint} />
+      <NodeSocket id={pin.endpoint} side={pinSide(data.card, group, pin)} label={pin.endpoint} readOnly={data.readOnly} />
     </div>
   );
 }
@@ -87,7 +87,7 @@ export function BoundaryPortNode({ id, data }: NodeProps<BoundaryFlowNode>) {
               </button>
               {group.overflow ? !expanded && group.pins.map((pin) =>
                 <NodeSocket key={pin.endpoint} id={pin.endpoint} side={pinSide(card, group, pin)} label={pin.endpoint} folded />,
-              ) : sockets(card, group).map((socket) => <NodeSocket key={socket.id} {...socket} label={label} />)}
+              ) : sockets(card, group).map((socket) => <NodeSocket key={socket.id} {...socket} label={label} readOnly={data.readOnly} />)}
             </div>
             {expanded && <div className="boundary-group-pins">
               {group.pins.map((pin) => <BoundaryPin key={pin.endpoint} pin={pin} group={group} data={data} />)}
