@@ -1,8 +1,10 @@
 export type Language = 'en' | 'zh';
 export type Theme = 'light' | 'dark';
 export type FileKind = 'yaml' | 'verilog';
+export type SignalKind = 'clock' | 'reset' | 'bus_ctrl' | 'bus_data' | 'irq' | 'inout' | 'signal';
 
 export interface PinPort {
+  signalKind?: SignalKind;
   endpoint: string;
   portName: string;
   direction: 'INPUT' | 'OUTPUT' | 'INOUT';
@@ -27,6 +29,9 @@ export interface BusGroup {
 }
 
 export interface CanvasNode {
+  hasChildren?: boolean;
+  childCount?: number;
+  subSpecPath?: string;
   id: string;
   kind: 'top_inputs' | 'top_inouts' | 'top_outputs' | 'ip';
   title: string;
@@ -48,11 +53,13 @@ export interface CanvasNodeData extends Record<string, unknown> {
   open: ReadonlySet<string>;
   synced: ReadonlySet<string>;
   language: Language;
+  readOnly?: boolean;
   onToggle: (key: string, nodeId: string) => void;
   onReveal: (source: SourceLines) => void;
 }
 
 export interface CanvasEdge {
+  signalKind?: SignalKind;
   id: string;
   netId: string;
   netName: string;
@@ -78,6 +85,21 @@ export interface CanvasEdge {
   verilogLine: number | null;
 }
 
+export interface BreadcrumbEntry {
+  instance: string;
+  module: string;
+  sourceFile?: string;
+  specPath?: string;
+}
+
+export interface HierarchyContext {
+  mode: 'editable' | 'readonly_rtl';
+  canPromoteEditable: boolean;
+  rtlFile?: string;
+  specPath?: string;
+  breadcrumb: BreadcrumbEntry[];
+}
+
 export interface CanvasState {
   protocolVersion: 2;
   topModule: string;
@@ -95,6 +117,7 @@ export interface CanvasState {
   };
   ipTree: IpTreeEntry[];
   designHierarchy?: DesignHierarchy;
+  hierarchyContext?: HierarchyContext;
   nodes: CanvasNode[];
   edges: CanvasEdge[];
   drcFindings: DrcFinding[];
@@ -200,6 +223,9 @@ export type HostMessage =
   | { type: 'toggleLanguage'; language: Language }
   | { type: 'toggleTheme'; theme: Theme }
   | { type: 'openYaml' }
+  | { type: 'drillDown'; instance: string; module: string }
+  | { type: 'navigateBreadcrumb'; depth: number }
+  | { type: 'promoteSubProject' }
   | { type: 'promoteToTop'; endpoint: string; portName?: string }
   | { type: 'renameTopPort'; oldName: string; newName: string }
   | { type: 'removeTopPort'; portName: string };

@@ -96,6 +96,12 @@ export function activate(context: vscode.ExtensionContext): void {
       await canvas.mutate("project.instantiateIp", { moduleName: item.topModule });
     }
   });
+  register("socComposer.drillIntoInstance", async (item?: IpTreeItem) => {
+    if (item?.instancePath?.length) {
+      await canvas.drillToPath(item.instancePath);
+    }
+  });
+  register("socComposer.popHierarchy", () => canvas.popHierarchy());
   register("socComposer.reverseImportTop", async () => {
     const rtl = await vscode.window.showOpenDialog({
       title: "Select the Wrapper and Its RTL Sources",
@@ -136,8 +142,12 @@ export function activate(context: vscode.ExtensionContext): void {
   register("socComposer.switchLanguage", () => canvas.switchLanguage());
   register("socComposer.toggleTheme", () => canvas.toggleTheme());
   register("socComposer.openSpecYaml", async () => {
-    const uri = canvas.projectPath ? vscode.Uri.file(canvas.projectPath) : await selectProject();
-    if (uri) await canvas.openSpecYaml(uri);
+    if (canvas.projectPath) {
+      await canvas.openSpecYaml();
+    } else {
+      const uri = await selectProject();
+      if (uri) await canvas.openSpecYaml(uri);
+    }
   });
   register(APPLY_QUICK_FIX, (request: QuickFixRequest) => canvas.applyQuickFix(request));
   register("socComposer.undoCanvas", () => canvas.moveHistory("undo"));

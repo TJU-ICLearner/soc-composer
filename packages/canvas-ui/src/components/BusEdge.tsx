@@ -1,13 +1,37 @@
 import { BaseEdge, EdgeLabelRenderer, getSmoothStepPath, type Edge, type EdgeProps } from '@xyflow/react';
+import { inferSignalKind } from '../graph';
 import type { Point } from '../layout/geometry';
-import type { CanvasEdge } from '../types';
+import type { CanvasEdge, SignalKind } from '../types';
 
 export type BusFlowEdge = Edge<{
   wire: CanvasEdge;
   protocol: string;
   active: boolean;
   route?: Point[];
+  activeSignalFilter?: SignalKind | null;
+  markerPrefix: string;
 }, 'bus'>;
+
+export function signalMarkerProps(kind: SignalKind, prefix: string) {
+  if (kind !== 'irq' && kind !== 'inout') return {};
+  const marker = `url(#${prefix}-${kind})`;
+  return { markerEnd: marker, markerStart: kind === 'inout' ? marker : undefined };
+}
+
+export function SignalMarkers({ prefix }: { prefix: string }) {
+  return (
+    <svg className="signal-markers" width="0" height="0" aria-hidden="true">
+      <defs>
+        {(['irq', 'inout'] as const).map((kind) => (
+          <marker key={kind} id={`${prefix}-${kind}`} className={`signal-${kind}`} orient="auto-start-reverse"
+            viewBox="0 0 12 10" refX="12" refY="5" markerWidth="12" markerHeight="10" markerUnits="userSpaceOnUse">
+            <path d="M 0 1 L 8 5 L 0 9 Z" />
+          </marker>
+        ))}
+      </defs>
+    </svg>
+  );
+}
 
 function moveToward(from: Point, to: Point, radius: number) {
   const length = Math.hypot(from.x - to.x, from.y - to.y);
@@ -41,20 +65,21 @@ function routedPath(points: Point[]) {
 export function BusEdge(props: EdgeProps<BusFlowEdge>) {
   const { data, selected } = props;
   if (!data) return null;
-  const { wire, active, route, protocol } = data;
+  const { wire, active, route, protocol, activeSignalFilter, markerPrefix } = data;
   const [path, labelX, labelY] = route && route.length > 1
     ? routedPath(route)
     : getSmoothStepPath({ ...props, borderRadius: 8, offset: 22 });
-  const color = wire.hasError ? 'error' : wire.hasWarning || wire.isStale ? 'warning'
-    : /sram|fifo|data/i.test(protocol) ? 'violet'
-    : wire.isBus || /clk|clock|rst|reset|apb|axi/i.test(protocol) ? 'emerald' : 'normal';
+  const kind = inferSignalKind(wire, protocol);
+  const health = wire.hasError ? 'error' : wire.hasWarning || wire.isStale ? 'warning' : '';
+  const filterClass = activeSignalFilter ? activeSignalFilter === kind ? 'filtered-match' : 'dimmed' : '';
   const label = wire.mappingLabel || (wire.isBus ? wire.label : '');
   return (
     <>
-      <BaseEdge id={props.id} path={path} interactionWidth={18}
-        className={`bus-edge ${color}${active || selected ? ' active' : ''}${wire.isBus ? ' bundled' : ''}`} />
+      <BaseEdge id={props.id} path={path} interactionWidth={18} {...signalMarkerProps(kind, markerPrefix)}
+        className={['bus-edge', `signal-${kind}`, health, filterClass, (active || selected) && 'active'].filter(Boolean).join(' ')} />
       {label && <EdgeLabelRenderer>
-        <span className="edge-badge" data-color={wire.mappingLabel ? 'mapping' : color}
+        <span className={`edge-badge signal-${kind} ${filterClass}`} data-health={health || undefined}
+          data-mapping={Boolean(wire.mappingLabel)}
           style={{ transform: `translate(-50%, -50%) translate(${labelX}px, ${labelY}px)` }}>{label}</span>
       </EdgeLabelRenderer>}
     </>

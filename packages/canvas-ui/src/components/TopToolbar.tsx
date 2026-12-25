@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react';
 import { busToggleLabel, strings } from '../i18n';
 import type { FileKind, Language, Theme, VerilatorResult } from '../types';
 
@@ -8,13 +9,14 @@ interface Props {
   cursor?: { fileKind: FileKind; line: number };
   running: boolean;
   result?: VerilatorResult;
-  onSmartConnect: () => void;
+  onSmartConnect?: () => void;
   onFold: () => void;
   onLayout: () => void;
   onVerilator: () => void;
   onLanguage: (language: Language) => void;
   onTheme: (theme: Theme) => void;
   onOpenYaml: () => void;
+  children?: ReactNode;
 }
 
 export function TopToolbar(props: Props) {
@@ -27,7 +29,9 @@ export function TopToolbar(props: Props) {
     <div className="toolbar-area">
       <div className="canvas-controls">
         <div className="canvas-toolbar" role="toolbar" aria-label={copy.canvas}>
-          <button type="button" onClick={props.onSmartConnect}><span aria-hidden="true">✨</span> {copy.smartConnect}</button>
+          {props.onSmartConnect && <button type="button" onClick={props.onSmartConnect}>
+            <span aria-hidden="true">✨</span> {copy.smartConnect}
+          </button>}
           <button type="button" aria-pressed={folded} onClick={props.onFold}><span aria-hidden="true">▤</span> {busToggleLabel(language, folded)}</button>
           <button type="button" onClick={props.onLayout}><span aria-hidden="true">⊞</span> {copy.autoLayout}</button>
           <button type="button" onClick={props.onVerilator} disabled={running} title={result?.message}
@@ -50,6 +54,7 @@ export function TopToolbar(props: Props) {
           </div>
         </div>
       </div>
+      {props.children}
       {cursor && <span className="sync-pill" role="status">⇄ {copy.syncedLine(cursor.fileKind, cursor.line)}</span>}
     </div>
   );

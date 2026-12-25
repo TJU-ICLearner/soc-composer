@@ -2,6 +2,7 @@ export type Language = 'en' | 'zh';
 export type FileKind = 'yaml' | 'verilog';
 export type CanvasTheme = 'light' | 'dark';
 export type ThemeSetting = 'auto' | CanvasTheme;
+export type SignalKind = 'clock' | 'reset' | 'bus_ctrl' | 'bus_data' | 'irq' | 'inout' | 'signal';
 
 export interface PinPort {
   endpoint: string;
@@ -16,6 +17,7 @@ export interface PinPort {
   hasWarning: boolean;
   yamlLine: number | null;
   verilogLine: number | null;
+  signalKind?: SignalKind;
 }
 
 export interface BusGroup {
@@ -40,6 +42,9 @@ export interface CanvasNode {
   hasError: boolean;
   hasWarning: boolean;
   busGroups: BusGroup[];
+  hasChildren?: boolean;
+  childCount?: number;
+  subSpecPath?: string;
 }
 
 export interface CanvasEdge {
@@ -61,11 +66,27 @@ export interface CanvasEdge {
   widthMapping: string;
   mappingLabel: string;
   isInout: boolean;
+  signalKind?: SignalKind;
   isStale: boolean;
   hasError: boolean;
   hasWarning: boolean;
   yamlLine: number | null;
   verilogLine: number | null;
+}
+
+export interface BreadcrumbEntry {
+  instance: string;
+  module: string;
+  sourceFile?: string;
+  specPath?: string;
+}
+
+export interface HierarchyContext {
+  mode: 'editable' | 'readonly_rtl';
+  canPromoteEditable: boolean;
+  rtlFile?: string;
+  specPath?: string;
+  breadcrumb: BreadcrumbEntry[];
 }
 
 export interface CanvasState {
@@ -85,6 +106,7 @@ export interface CanvasState {
   };
   ipTree: IpTreeEntry[];
   designHierarchy?: DesignHierarchy;
+  hierarchyContext?: HierarchyContext;
   nodes: CanvasNode[];
   edges: CanvasEdge[];
   drcFindings: DrcFinding[];
@@ -193,6 +215,9 @@ export type ConnectMessage = {
 export type HostMessage =
   | { type: 'ready' }
   | { type: 'revealSource'; file: FileKind | 'rtl'; path?: string; line: number }
+  | { type: 'drillDown'; instance: string; module: string }
+  | { type: 'navigateBreadcrumb'; depth: number }
+  | { type: 'promoteSubProject' }
   | ConnectMessage
   | { type: 'disconnect'; connIds?: string[]; endpoint?: string }
   | { type: 'smartConnect' }
@@ -221,6 +246,15 @@ export interface ProjectResult {
   yamlText: string;
 }
 
+export interface InspectHierarchyResponse {
+  state: CanvasState;
+  breadcrumb: BreadcrumbEntry[];
+  mode: HierarchyContext['mode'];
+  rtlFile: string;
+  subSpecPath?: string;
+  yamlText?: string;
+}
+
 export type WidthMismatchResult = Omit<WidthMismatchPrompt, 'screenX' | 'screenY'> & { needsWidthMapping: true };
 
 export interface WorkspaceScanResult {
@@ -241,6 +275,8 @@ export interface RpcMethods {
   ping: { params: undefined; result: { ok: boolean; version: string; pyslang: string; verilator: string } };
   'workspace.scan': { params: { workspaceRoot: string }; result: WorkspaceScanResult };
   'project.load': { params: ProjectParams; result: ProjectResult };
+  'project.inspectHierarchy': { params: ProjectParams & { instancePath: string[] }; result: InspectHierarchyResponse };
+  'project.promoteSubProject': { params: ProjectParams & { instancePath: string[] }; result: InspectHierarchyResponse };
   'project.updateText': { params: ProjectParams & { text: string }; result: ProjectResult };
   'project.syncFromWrapper': {
     params: ProjectParams & { wrapperText: string; text: string };

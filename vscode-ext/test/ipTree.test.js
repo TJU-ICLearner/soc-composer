@@ -58,17 +58,23 @@ test("groups the top wrapper and library and reveals exact top ports and nested 
   assert.equal(dma.label, "u_dma : dma_top");
   assert.equal(dma.description, "DEPTH=64");
   assert.equal(dma.collapsibleState, vscode.TreeItemCollapsibleState.Collapsed);
+  assert.equal(dma.contextValue, "hierarchyContainer");
+  assert.deepEqual(dma.instancePath, ["u_dma"]);
   assert.deepEqual(dma.command.arguments, [join(root, "rtl/dma.sv"), 3, 20]);
   assert.equal(dma2.description, "dma");
+  assert.equal(dma2.contextValue, "hierarchyNode");
   assert.deepEqual(dma2.command.arguments, [wrapperPath, 30, 30]);
 
   const [fifo] = provider.getChildren(dma);
   const [mem] = provider.getChildren(fifo);
   assert.equal(fifo.label, "u_fifo : dma_fifo");
+  assert.equal(fifo.contextValue, "hierarchyContainer");
+  assert.deepEqual(fifo.instancePath, ["u_dma", "u_fifo"]);
   assert.deepEqual(fifo.command.arguments, [join(root, "rtl/fifo.sv"), 10]);
   assert.equal(mem.label, "u_mem : dma_fifo_mem");
   assert.equal(mem.description, "Blackbox");
   assert.equal(mem.collapsibleState, vscode.TreeItemCollapsibleState.None);
+  assert.equal(mem.contextValue, "hierarchyNode");
   assert.deepEqual(mem.command.arguments, [join(root, "rtl/mem.sv"), 17]);
 
   assert.equal(library.collapsibleState, vscode.TreeItemCollapsibleState.Expanded);
@@ -111,6 +117,8 @@ test("renders one IP package with recursively expandable hierarchy and exact sou
   assert.equal(ip.collapsibleState, vscode.TreeItemCollapsibleState.Collapsed);
   const [ctrl] = provider.getChildren(ip);
   assert.equal(ctrl.label, "u_ctrl : dma_ctrl");
+  assert.equal(ctrl.contextValue, "hierarchyNode");
+  assert.equal(ctrl.instancePath, undefined);
   assert.equal(ctrl.command.command, REVEAL_RTL_SOURCE);
   assert.deepEqual(ctrl.command.arguments, [join(root, "rtl/dma.sv"), 21]);
   const [timer] = provider.getChildren(ctrl);
@@ -124,6 +132,16 @@ test("renders one IP package with recursively expandable hierarchy and exact sou
   assert.equal(localized.description, "IP 顶层: dma_top · 已加入画布");
   assert.equal(localized.children[0].command.title, "跳转到 RTL 源码");
   assert.deepEqual(localized.children[0].command.arguments, ctrl.command.arguments);
+});
+
+test("contributes the drill-down command inline for hierarchy containers", () => {
+  const { commands, menus } = require("../package.json").contributes;
+  assert.ok(commands.some((command) => command.command === "socComposer.popHierarchy"));
+  assert.deepEqual(menus["view/item/context"].find((entry) => entry.command === "socComposer.drillIntoInstance"), {
+    command: "socComposer.drillIntoInstance",
+    when: "view == socComposer.ipHierarchy && viewItem == hierarchyContainer",
+    group: "inline",
+  });
 });
 
 test("lists unique workspace project and filelist entries before loading a project", () => {

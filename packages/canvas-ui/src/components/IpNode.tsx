@@ -1,4 +1,4 @@
-import { useLayoutEffect } from 'react';
+import { useLayoutEffect, useRef } from 'react';
 import { useUpdateNodeInternals, type Node, type NodeProps } from '@xyflow/react';
 import { strings } from '../i18n';
 import { groupKey, isIndividualGroup, pinSide, sockets } from '../layout/geometry';
@@ -8,6 +8,7 @@ import { NodeSocket, pinRange } from './NodeSocket';
 export type IpFlowNode = Node<CanvasNodeData & {
   onRevealRtl: (path: string, line: number) => void;
   onPromote: (endpoint: string) => void;
+  onDrillDown?: (instance: string, module: string) => void;
 }, 'ipNode'>;
 
 const directions = { INPUT: 'IN', OUTPUT: 'OUT', INOUT: 'INOUT' } as const;
@@ -33,10 +34,10 @@ function PinRow({ pin, group, data }: { pin: PinPort; group: BusGroup; data: IpF
         {pin.tieOff && <span className="pin-tie" title={pin.tieOff}>Tie-off</span>}
         {disconnected && <span className="pin-unconnected" title={copy.unconnected} aria-label={copy.unconnected} />}
       </button>
-      {!pin.connected && <button type="button" className="promote-pin nodrag" data-direction={pin.direction}
+      {!data.readOnly && !pin.connected && <button type="button" className="promote-pin nodrag" data-direction={pin.direction}
         title={copy.promotePin(pin.portName)} aria-label={copy.promotePin(pin.portName)}
         onClick={() => data.onPromote(pin.endpoint)}>{copy.promoteTop}</button>}
-      <NodeSocket id={pin.endpoint} side={pinSide(data.card, group, pin)} label={pin.endpoint} />
+      <NodeSocket id={pin.endpoint} side={pinSide(data.card, group, pin)} label={pin.endpoint} readOnly={data.readOnly} />
     </div>
   );
 }
@@ -51,11 +52,28 @@ export function IpNode({ id, data }: NodeProps<IpFlowNode>) {
     synced.has(group.id) || group.pins.some((pin) => synced.has(pin.endpoint)),
   );
   const parameters = Object.entries(card.params).map(([name, value]) => `${name}=${value}`);
+  const canDrillDown = card.kind === 'ip' && card.hasChildren === true;
+  const revealTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useLayoutEffect(() => () => clearTimeout(revealTimer.current), [id]);
+  const enter = () => {
+    clearTimeout(revealTimer.current);
+    data.onDrillDown?.(card.id, card.subtitle);
+  };
   return (
     <article className="ip-card" data-kind={card.kind} data-synced={isSynced}
       data-health={health(card.hasError, card.hasWarning)}>
-      <div className="ip-header">
-        <button type="button" className="ip-heading nodrag" aria-label={`${card.title} ${card.subtitle}`} onClick={() => data.onReveal(card)}>
+      <div className="ip-header" onDoubleClick={canDrillDown ? (event) => {
+        event.stopPropagation();
+        if (event.target instanceof Element && event.target.closest('.rtl-link, .ip-enter')) return;
+        enter();
+      } : undefined}>
+        <button type="button" className="ip-heading nodrag" aria-label={`${card.title} ${card.subtitle}`} onClick={(event) => {
+          if (!canDrillDown || event.detail === 0) data.onReveal(card);
+          else if (event.detail === 1) {
+            // Opening the source can move focus out of the canvas before a second click arrives.
+            revealTimer.current = setTimeout(() => data.onReveal(card), 500);
+          }
+        }}>
           <span className="ip-icon" aria-hidden="true">◇</span>
           <span className="ip-heading-text">
             <strong title={card.title}>{card.title}</strong>
@@ -69,6 +87,8 @@ export function IpNode({ id, data }: NodeProps<IpFlowNode>) {
         {card.sourceFile && card.sourceLine && <button type="button" className="rtl-link nodrag"
           title={copy.openRtl} aria-label={copy.openRtl}
           onClick={() => data.onRevealRtl(card.sourceFile, card.sourceLine!)}>↗</button>}
+        {canDrillDown && <button type="button" className="ip-enter nodrag" title={copy.drillInto(card.subtitle, card.childCount ?? 0)}
+          onClick={(event) => { if (event.detail < 2) enter(); }}>{copy.enterIp}</button>}
       </div>
       {card.busGroups.map((group) => {
         if (isIndividualGroup(group)) return <PinRow key={group.id} pin={group.pins[0]} group={group} data={data} />;
@@ -86,7 +106,7 @@ export function IpNode({ id, data }: NodeProps<IpFlowNode>) {
               <button type="button" className="group-toggle nodrag" aria-expanded={expanded}
                 aria-label={expanded ? copy.collapse(group.label) : copy.expand(group.label)}
                 onClick={() => data.onToggle(key, id)}>{expanded ? '▾' : '▸'}</button>
-              {sockets(card, group).map((socket) => <NodeSocket key={socket.id} {...socket} label={group.label} />)}
+              {sockets(card, group).map((socket) => <NodeSocket key={socket.id} {...socket} label={group.label} readOnly={data.readOnly} />)}
             </div>
             {expanded && group.pins.map((pin) => <PinRow key={pin.endpoint} pin={pin} group={group} data={data} />)}
           </div>

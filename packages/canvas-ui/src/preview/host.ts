@@ -1,5 +1,5 @@
-import type { CanvasEdge, CanvasMessage, ConnectMessage, HostMessage, Language, Theme } from '../types';
-import { acceptanceEdges, acceptanceNodes, acceptanceState, endpoints, fixtureEdge } from './fixture';
+import type { BreadcrumbEntry, CanvasEdge, CanvasMessage, CanvasNode, ConnectMessage, HostMessage, Language, Theme } from '../types';
+import { acceptanceEdges, acceptanceNodes, acceptanceState, emptyRail, endpoints, fixtureEdge, previewSubCanvas } from './fixture';
 
 export type RevealMessage = Extract<HostMessage, { type: 'revealSource' }>;
 
@@ -10,19 +10,34 @@ export interface PreviewHost {
   subscribeReveal(listener: (message: RevealMessage) => void): () => void;
 }
 
+interface PreviewProject {
+  entry: BreadcrumbEntry;
+  nodes: CanvasNode[];
+  connections: CanvasEdge[];
+  baseline: CanvasEdge[];
+}
+
 export function createPreviewHost(send: (message: CanvasMessage) => void): PreviewHost {
-  let connections = acceptanceEdges();
+  const root: PreviewProject = {
+    entry: { instance: 'acceptance_top', module: 'acceptance_top', specPath: 'acceptance_example.yaml' },
+    nodes: acceptanceNodes(), connections: acceptanceEdges(), baseline: acceptanceEdges(),
+  };
+  const projects = new Map<string, PreviewProject>([['', root]]);
+  let trail = [root];
+  let project = root;
   let folded = true;
   let language: Language = 'en';
   let theme: Theme = 'light';
   let sequence = 50;
   let yaml = '';
-  const nodes = acceptanceNodes();
-  let baseline = acceptanceEdges();
   const revealListeners = new Set<(message: RevealMessage) => void>();
 
   function publish() {
-    const snapshot = acceptanceState(connections, folded, nodes);
+    const { nodes, connections, entry } = project;
+    const snapshot = acceptanceState(connections, folded, nodes, {
+      mode: entry.specPath ? 'editable' : 'readonly_rtl', canPromoteEditable: !entry.specPath,
+      rtlFile: entry.sourceFile, specPath: entry.specPath, breadcrumb: trail.map((item) => ({ ...item.entry })),
+    });
     yaml = snapshot.yaml;
     send({ type: 'state', state: snapshot.state, language, bundleBuses: folded, theme });
   }
@@ -32,7 +47,23 @@ export function createPreviewHost(send: (message: CanvasMessage) => void): Previ
     if (message.file !== 'rtl') send({ type: 'cursorChanged', fileKind: message.file, line: message.line });
   }
 
+  function drillDown(instance: string, module: string) {
+    const node = project.nodes.find((item) => item.id === instance && item.subtitle === module && item.hasChildren);
+    if (!node) return;
+    const key = [...trail.slice(1).map((item) => item.entry.instance), instance].join('/');
+    let child = projects.get(key);
+    if (!child) {
+      const { nodes, edges } = previewSubCanvas(module);
+      child = { entry: { instance, module, sourceFile: node.sourceFile }, nodes, connections: [...edges], baseline: edges };
+      projects.set(key, child);
+    }
+    trail = [...trail, child];
+    project = child;
+    publish();
+  }
+
   function connect(message: ConnectMessage) {
+    const { nodes, connections } = project;
     if (message.isBus) {
       const groups = nodes.flatMap((node) => node.busGroups);
       const source = groups.find((group) => group.id === message.source);
@@ -64,24 +95,29 @@ export function createPreviewHost(send: (message: CanvasMessage) => void): Previ
       return;
     }
     if (!message.replaceExisting && connections.some((edge) => edge.targetEndpoint === message.target)) return;
-    connections = connections.filter((edge) => edge.targetEndpoint !== message.target);
-    connections.push(fixtureEdge(`conn_${sequence++}`, message.source, message.target, message.widthMapping, message, pins));
+    project.connections = connections.filter((edge) => edge.targetEndpoint !== message.target);
+    project.connections.push(fixtureEdge(`conn_${sequence++}`, message.source, message.target, message.widthMapping, message, pins));
     publish();
   }
 
   function promote(endpoint: string, preferredName?: string) {
+    const { nodes, connections } = project;
     const pins = endpoints(nodes);
     const source = pins.get(endpoint);
     if (!source || source.node.kind !== 'ip' || connections.some((edge) => touches(edge, endpoint))) return;
     const { direction, portName } = source.pin;
     const kind = direction === 'INPUT' ? 'top_inputs' : direction === 'OUTPUT' ? 'top_outputs' : 'top_inouts';
-    const rail = nodes.find((node) => node.kind === kind)!;
     let name = preferredName ?? portName;
     if (!/^[a-zA-Z_][\w$]*$/.test(name) || (preferredName && pins.has(`TOP:${name}`))) return;
     let suffix = 2;
     while (pins.has(`TOP:${name}`)) name = `${portName}_${suffix++}`;
     const topEndpoint = `TOP:${name}`;
     source.pin.tieOff = '';
+    let rail = nodes.find((node) => node.kind === kind);
+    if (!rail) {
+      rail = emptyRail(kind);
+      nodes.push(rail);
+    }
     rail.busGroups.push({ id: topEndpoint, label: name, protocol: '', side: kind === 'top_outputs' ? 'left' : 'right', count: 1,
       pins: [{ ...source.pin, portName: name, endpoint: topEndpoint }] });
     const pair = direction === 'OUTPUT' ? [endpoint, topEndpoint] : [topEndpoint, endpoint];
@@ -90,6 +126,7 @@ export function createPreviewHost(send: (message: CanvasMessage) => void): Previ
   }
 
   function rename(oldName: string, name: string) {
+    const { nodes } = project;
     const pins = endpoints(nodes);
     const oldEndpoint = `TOP:${oldName}`;
     const newEndpoint = `TOP:${name}`;
@@ -108,25 +145,26 @@ export function createPreviewHost(send: (message: CanvasMessage) => void): Previ
       const target = edge.targetEndpoint === oldEndpoint ? newEndpoint : edge.targetEndpoint;
       return { ...fixtureEdge(edge.id, source, target, edge.widthMapping, {}, updated), mappingLabel: edge.mappingLabel };
     };
-    connections = connections.map(remap);
-    baseline = baseline.map(remap);
+    project.connections = project.connections.map(remap);
+    project.baseline = project.baseline.map(remap);
     publish();
   }
 
   function remove(name: string) {
     const endpoint = `TOP:${name}`;
-    const item = endpoints(nodes).get(endpoint);
+    const item = endpoints(project.nodes).get(endpoint);
     if (!item) return;
     item.group.pins = item.group.pins.filter((pin) => pin.endpoint !== endpoint);
     item.group.count = item.group.pins.length;
     if (!item.group.count) item.node.busGroups = item.node.busGroups.filter((group) => group !== item.group);
-    connections = connections.filter((edge) => !touches(edge, endpoint));
-    baseline = baseline.filter((edge) => !touches(edge, endpoint));
+    project.connections = project.connections.filter((edge) => !touches(edge, endpoint));
+    project.baseline = project.baseline.filter((edge) => !touches(edge, endpoint));
     publish();
   }
 
   return {
     receive(message) {
+      const editable = Boolean(project.entry.specPath);
       switch (message.type) {
         case 'ready': publish(); break;
         case 'toggleBundle': folded = message.bundleBuses; publish(); break;
@@ -140,20 +178,37 @@ export function createPreviewHost(send: (message: CanvasMessage) => void): Previ
           break;
         case 'openYaml': reveal({ type: 'revealSource', file: 'yaml', line: 1 }); break;
         case 'revealSource': reveal(message); break;
-        case 'promoteToTop': promote(message.endpoint, message.portName); break;
-        case 'renameTopPort': rename(message.oldName, message.newName); break;
-        case 'removeTopPort': remove(message.portName); break;
+        case 'drillDown': drillDown(message.instance, message.module); break;
+        case 'navigateBreadcrumb':
+          if (Number.isInteger(message.depth) && message.depth >= 0 && message.depth < trail.length - 1) {
+            trail = trail.slice(0, message.depth + 1);
+            project = trail[message.depth];
+            publish();
+          }
+          break;
+        case 'promoteSubProject':
+          if (!editable) {
+            project.entry.specPath = `subprojects/${project.entry.instance}.yaml`;
+            publish();
+          }
+          break;
+        case 'promoteToTop': if (editable) promote(message.endpoint, message.portName); break;
+        case 'renameTopPort': if (editable) rename(message.oldName, message.newName); break;
+        case 'removeTopPort': if (editable) remove(message.portName); break;
         case 'smartConnect':
-          for (const edge of baseline) {
+          if (!editable) break;
+          for (const edge of project.baseline) {
+            const { connections } = project;
             if (edge.widthMapping === 'FULL' && !connections.some((item) => item.targetEndpoint === edge.targetEndpoint)) {
               connections.push({ ...edge });
             }
           }
           publish();
           break;
-        case 'connect': connect(message); break;
+        case 'connect': if (editable) connect(message); break;
         case 'disconnect':
-          connections = connections.filter((edge) => !message.connIds?.includes(edge.id) &&
+          if (!editable) break;
+          project.connections = project.connections.filter((edge) => !message.connIds?.includes(edge.id) &&
             (!message.endpoint || !touches(edge, message.endpoint)));
           publish();
           break;
@@ -167,7 +222,7 @@ export function createPreviewHost(send: (message: CanvasMessage) => void): Previ
     },
     readYaml: () => yaml,
     readRtl(path) {
-      const node = nodes.find((item) => item.sourceFile === path);
+      const node = [...projects.values()].flatMap((item) => item.nodes).find((item) => item.sourceFile === path);
       if (!node) return '';
       const ports = node.busGroups.flatMap((group) => group.pins.map((pin) =>
         `  ${pin.direction.toLowerCase()} wire ${pin.range ? `${pin.range} ` : ''}${pin.portName}`));
