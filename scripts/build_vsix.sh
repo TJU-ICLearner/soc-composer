@@ -9,6 +9,12 @@ version="$(node -p 'require(process.argv[1]).version' "$extension/package.json")
 name="$(node -p 'require(process.argv[1]).name' "$extension/package.json")"
 vsix="out/${name}-${version}.vsix"
 
+canvas_version="$(node -p 'require(process.argv[1]).version' "$canvas/package.json")"
+if [[ "$canvas_version" != "$version" ]]; then
+  echo "Canvas version $canvas_version does not match extension version $version" >&2
+  exit 1
+fi
+
 export NPM_CONFIG_CACHE="${NPM_CONFIG_CACHE:-/tmp/npm-cache-soc-composer}"
 mkdir -p "$NPM_CONFIG_CACHE"
 

@@ -422,9 +422,9 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
               requestedFit.current = true;
               setLayoutRequest((value) => value + 1);
             }}
-            onVerilator={() => { setRunning(true); setResult(undefined); bridge.post({ type: 'runVerilator' }); }}
+            onVerilator={readOnly ? undefined : () => { setRunning(true); setResult(undefined); bridge.post({ type: 'runVerilator' }); }}
             onTheme={(next) => { setTheme(next); bridge.post({ type: 'toggleTheme', theme: next }); }}
-            onOpenYaml={() => bridge.post({ type: 'openYaml' })}
+            onOpenYaml={readOnly ? undefined : () => bridge.post({ type: 'openYaml' })}
             onLanguage={(next) => { setLanguage(next); bridge.post({ type: 'toggleLanguage', language: next }); }}>
             {hierarchy && <BreadcrumbBar context={hierarchy} language={language} onNavigate={navigateBreadcrumb}
               onPromote={() => bridge.post({ type: 'promoteSubProject' })} />}

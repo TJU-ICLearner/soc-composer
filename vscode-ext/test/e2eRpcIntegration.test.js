@@ -1,7 +1,7 @@
 const assert = require("node:assert/strict");
 const { cp, mkdtemp, readFile, rm } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
-const { dirname, join } = require("node:path");
+const { basename, dirname, join } = require("node:path");
 const { test } = require("node:test");
 const { RpcClient } = require("../out/rpcClient");
 
@@ -193,4 +193,54 @@ test("the real Python backend loads subsys_demo hierarchy, lints with Verilator 
   assert.ok(!synced.state.designHierarchy.topPorts.some((port) => port.name === "dma_irq"));
   assert.equal(synced.state.stats.drcErrors, 0);
   assert.equal(synced.state.stats.drcWarnings, 0);
+});
+
+test("the real Python backend classifies subsystem signals and inspects and promotes nested IP", { timeout: 60_000 }, async (t) => {
+  const workspace = await mkdtemp(join(tmpdir(), "soc-composer-hierarchy-"));
+  const subsys = join(workspace, "subsys_demo");
+  const filePath = join(subsys, "peri_subsys_top.stitch.yaml");
+  const rpc = new RpcClient({ cwd: workspace, pythonPath: python, log: (line) => t.diagnostic(line) });
+  t.after(async () => {
+    rpc.dispose();
+    await rm(workspace, { recursive: true, force: true });
+  });
+  await cp(join(repo, "examples", "subsys_demo"), subsys, { recursive: true });
+
+  const { state, yamlText } = await rpc.request("project.load", { filePath });
+  const kinds = new Set(["clock", "reset", "bus_ctrl", "bus_data", "irq", "inout", "signal"]);
+  assert.deepEqual(new Set(state.edges.map((edge) => edge.signalKind)), kinds);
+  const dmaCard = state.nodes.find((node) => node.id === "u_dma");
+  assert.equal(dmaCard?.hasChildren, true);
+  assert.equal(dmaCard.childCount, 2);
+
+  const dmaParams = { filePath, text: yamlText, instancePath: ["u_dma"] };
+  const dma = await rpc.request("project.inspectHierarchy", dmaParams);
+  assert.equal(dma.mode, "readonly_rtl");
+  assert.equal(basename(dma.rtlFile), "dma_top.sv");
+  assert.deepEqual(dma.breadcrumb.map(({ instance }) => instance), ["peri_subsys_top", "u_dma"]);
+  assert.equal(dma.state.hierarchyContext.mode, dma.mode);
+  assert.deepEqual(dma.state.hierarchyContext.breadcrumb, dma.breadcrumb);
+  assert.equal(dma.state.hierarchyContext.canPromoteEditable, true);
+  assert.ok(dma.state.nodes.some((node) => node.id === "u_ctrl" && node.kind === "ip"));
+  assert.equal(dma.state.nodes.find((node) => node.id === "u_fifo")?.hasChildren, true);
+
+  const fifo = await rpc.request("project.inspectHierarchy", { ...dmaParams, instancePath: ["u_dma", "u_fifo"] });
+  assert.equal(fifo.mode, "readonly_rtl");
+  assert.equal(basename(fifo.rtlFile), "dma_fifo.sv");
+  assert.deepEqual(fifo.breadcrumb.map(({ instance }) => instance), ["peri_subsys_top", "u_dma", "u_fifo"]);
+  assert.ok(fifo.state.nodes.some((node) => node.id === "u_mem" && node.kind === "ip"));
+
+  const originalRtl = await readFile(dma.rtlFile);
+  const promoted = await rpc.request("project.promoteSubProject", dmaParams);
+  assert.equal(promoted.mode, "editable");
+  assert.equal(promoted.state.hierarchyContext.mode, promoted.mode);
+  assert.equal(promoted.state.hierarchyContext.canPromoteEditable, false);
+  assert.equal(promoted.subSpecPath, join(dirname(dma.rtlFile), "dma_top.soc.yaml"));
+  assert.equal(await readFile(promoted.subSpecPath, "utf8"), promoted.yamlText);
+  assert.notEqual(promoted.rtlFile, dma.rtlFile);
+  assert.deepEqual(await readFile(dma.rtlFile), originalRtl);
+
+  const inspectedAgain = await rpc.request("project.inspectHierarchy", dmaParams);
+  assert.equal(inspectedAgain.mode, "editable");
+  assert.equal(inspectedAgain.subSpecPath, promoted.subSpecPath);
 });

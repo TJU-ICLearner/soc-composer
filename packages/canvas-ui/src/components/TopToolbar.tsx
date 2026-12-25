@@ -12,10 +12,10 @@ interface Props {
   onSmartConnect?: () => void;
   onFold: () => void;
   onLayout: () => void;
-  onVerilator: () => void;
+  onVerilator?: () => void;
   onLanguage: (language: Language) => void;
   onTheme: (theme: Theme) => void;
-  onOpenYaml: () => void;
+  onOpenYaml?: () => void;
   children?: ReactNode;
 }
 
@@ -34,14 +34,14 @@ export function TopToolbar(props: Props) {
           </button>}
           <button type="button" aria-pressed={folded} onClick={props.onFold}><span aria-hidden="true">▤</span> {busToggleLabel(language, folded)}</button>
           <button type="button" onClick={props.onLayout}><span aria-hidden="true">⊞</span> {copy.autoLayout}</button>
-          <button type="button" onClick={props.onVerilator} disabled={running} title={result?.message}
+          {props.onVerilator && <button type="button" onClick={props.onVerilator} disabled={running} title={result?.message}
             data-result={result && (result.passed ? 'pass' : 'fail')}>
             <span aria-hidden="true">{result ? '▷' : '▶'}</span> {running ? copy.verilatorRunning : verilator}
-          </button>
+          </button>}
           <div className="toolbar-utilities">
-            <button type="button" className="yaml-button" onClick={props.onOpenYaml} title={copy.openYaml} aria-label={copy.openYaml}>
+            {props.onOpenYaml && <button type="button" className="yaml-button" onClick={props.onOpenYaml} title={copy.openYaml} aria-label={copy.openYaml}>
               <span aria-hidden="true">{'</>'}</span> YAML
-            </button>
+            </button>}
             <button type="button" className="theme-toggle" title={themeLabel} aria-label={themeLabel}
               onClick={() => props.onTheme(theme === 'light' ? 'dark' : 'light')}>
               <span aria-hidden="true" data-current={theme === 'light'}>☀</span><span aria-hidden="true">/</span>

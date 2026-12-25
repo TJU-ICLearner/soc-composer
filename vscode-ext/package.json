@@ -2,7 +2,7 @@
   "name": "soc-composer",
   "displayName": "SoC Composer",
   "description": "Visual IP/SoC Integration & RTL Co-Debugging Workbench for VS Code",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "publisher": "tju-iclearner",
   "license": "MIT",
   "engines": {

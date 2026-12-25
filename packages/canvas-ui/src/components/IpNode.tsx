@@ -77,13 +77,12 @@ export function IpNode({ id, data }: NodeProps<IpFlowNode>) {
           <span className="ip-icon" aria-hidden="true">◇</span>
           <span className="ip-heading-text">
             <strong title={card.title}>{card.title}</strong>
-            <span title={card.subtitle}>{card.subtitle}</span>
+            <span className="ip-module" title={card.subtitle}>{card.subtitle}</span>
+            {parameters.length > 0 && <span className="ip-params" title={parameters.join(' · ')}>
+              {parameters.slice(0, 2).join(' · ')}{parameters.length > 2 && ` · +${parameters.length - 2}`}
+            </span>}
           </span>
         </button>
-        {parameters.length > 0 && <span className="ip-params" title={parameters.join(' · ')}>
-          {parameters.slice(0, 2).map((parameter) => <span key={parameter}>{parameter}</span>)}
-          {parameters.length > 2 && <span>+{parameters.length - 2}</span>}
-        </span>}
         {card.sourceFile && card.sourceLine && <button type="button" className="rtl-link nodrag"
           title={copy.openRtl} aria-label={copy.openRtl}
           onClick={() => data.onRevealRtl(card.sourceFile, card.sourceLine!)}>↗</button>}
@@ -95,8 +94,10 @@ export function IpNode({ id, data }: NodeProps<IpFlowNode>) {
         const key = groupKey(card, group);
         const expanded = open.has(key);
         const source = group.pins.find((pin) => pin.verilogLine) ?? group.pins.find((pin) => pin.yamlLine) ?? card;
+        const kind = group.pins[0]?.signalKind;
+        const signalClass = kind && group.pins.every((pin) => pin.signalKind === kind) ? ` signal-${kind}` : '';
         return (
-          <div key={group.id} className="ip-group" data-protocol={group.protocol.toUpperCase()} data-side={group.side}>
+          <div key={group.id} className={`ip-group${signalClass}`} data-protocol={group.protocol.toUpperCase()} data-side={group.side}>
             <div className="group-row" data-expanded={expanded}
               data-synced={synced.has(group.id) || group.pins.some((pin) => synced.has(pin.endpoint))}>
               <button type="button" className="group-reveal nodrag" onClick={() => data.onReveal(source)}>

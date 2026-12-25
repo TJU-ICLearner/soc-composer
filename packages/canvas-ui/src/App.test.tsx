@@ -127,6 +127,8 @@ it('keeps navigation and inspection interactive while blocking edits in read-onl
   const { state } = acceptanceState(acceptanceEdges(), false, acceptanceNodes(), hierarchyContext);
   push({ type: 'state', state, bundleBuses: false });
   expect(screen.queryByRole('button', { name: 'Smart Connect' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Verilator' })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Open YAML' })).toBeNull();
   expect(screen.getByRole('button', { name: 'Auto Layout' })).toBeTruthy();
   expect(screen.getByRole('button', { name: 'Switch language' })).toBeTruthy();
   expect(screen.getByRole('region', { name: 'Signal Legend' })).toBeTruthy();
@@ -156,6 +158,8 @@ it('keeps navigation and inspection interactive while blocking edits in read-onl
   push({ type: 'state', state: { ...state, hierarchyContext: { ...hierarchyContext, mode: 'editable' } } });
   expect(screen.getByText('Editable Sub-Canvas')).toBeTruthy();
   expect(screen.getByRole('button', { name: 'Smart Connect' })).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Verilator' })).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Open YAML' })).toBeTruthy();
   push({ type: 'widthMismatch', prompt: { source: 'TOP:gpio_oe', target: 'u_gpio.oe', sourceWidth: 6,
     targetWidth: 8, allowedMappings: ['EXTEND_CUSTOM'], screenX: 0, screenY: 0 } });
   postMessage.mockClear();

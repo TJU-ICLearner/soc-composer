@@ -11,7 +11,7 @@ Prerequisites: Node.js/npm, Python 3.12, `uv`, `Verilator`, and VS Code (`code` 
 ```sh
 uv sync
 ./scripts/build_vsix.sh
-code --install-extension vscode-ext/out/soc-composer-1.1.0.vsix
+code --install-extension vscode-ext/out/soc-composer-1.2.0.vsix
 ```
 
 ### Try the Multi-IP Subsystem Demo (`examples/subsys_demo/`)
@@ -22,6 +22,10 @@ code --install-extension vscode-ext/out/soc-composer-1.1.0.vsix
    - **Left (`IP & Hierarchy`)**: Full `peri_subsys_top` Design Hierarchy — Top Wrapper, `Top Ports`, all 6 placed IPs (`u_clk_rst`, `u_apb_xbar`, `u_dma` with 3-level `u_fifo -> u_mem` sub-modules, `u_uart`, `u_spi`, `u_sram`), plus the `IP Library` with unplaced `timer_ip` ready to add to the canvas.
    - **Middle (RTL-First Wrapper)**: `peri_subsys_top.sv` opens by default with live bidirectional sync. Canvas edits update the wrapper and background `.soc.yaml` / `.stitch.yaml` atomically; manual edits to `peri_subsys_top.sv` reverse-sync back to the canvas on save. Click **`</> YAML`** anytime to inspect the declarative spec directly.
    - **Right (Interactive IP Canvas)**: Dual **Light EDA Blueprint** & **Dark Obsidian** themes (follows VS Code theme automatically, or toggle live with **`☀ / ☾`**), colored Top Boundary Rails (**`▶ TOP INPUTS`** emerald, **`◀ TOP OUTPUTS`** amber, **`◆ TOP INOUTS`** violet), in-place bus folding/unfolding, one-click **`↗ Top`** promotion & drag-to-edge, width mapping popover, `EN / 中文` toggle, and one-click **Verilator** lint.
+
+All signal wires are solid. The collapsible **Signal Legend** maps cyan to clocks, rose to resets, emerald to control buses (APB), violet to data buses (SRAM/MEM), amber to interrupts (one arrow), magenta to bidirectional signals (two arrows), and slate to general signals. Click a legend row to highlight that signal class and dim the others.
+
+Click **↳ Enter** on an IP card with children to inspect its internal connections and open its RTL. Use the breadcrumb to jump to an ancestor, or press **Esc** or click **← Back** to go up one level. **Make Editable** creates a subproject spec for the inspected IP while preserving its source RTL.
 
 ### Supported Project Specs & Settings
 

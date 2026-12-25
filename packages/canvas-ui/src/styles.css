@@ -211,25 +211,24 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--cyan); outl
   color: var(--ip-accent); font-size: 19px; background: var(--ip-accent-bg);
   border: 1px solid var(--ip-accent-border);
 }
-.ip-heading-text { flex: 1; min-width: 0; display: grid; gap: 3px; }
-.ip-heading-text strong, .ip-heading-text > span, .ip-params > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ip-heading-text { flex: 1; min-width: 0; display: grid; gap: 2px; }
+.ip-heading-text > * { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ip-heading-text strong { font-size: 14px; letter-spacing: 0.02em; }
-.ip-heading-text > span { font: 11px var(--mono); color: var(--muted); }
-.ip-params { display: grid; max-width: 100px; border: 1px solid var(--border); border-radius: 5px; padding: 3px 5px; font: 10px/1.2 var(--mono); color: var(--muted); }
+.ip-module { font: 11px var(--mono); color: var(--muted); }
+.ip-params { font: 10px/1.2 var(--mono); color: var(--faint); }
 .rtl-link { padding: 1px 3px; border: 0; border-radius: 4px; background: transparent; color: var(--faint); }
 .rtl-link:hover, .ip-heading:hover .ip-heading-text strong { color: var(--cyan); }
-.ip-header:has(.ip-enter) .ip-params { max-width: 62px; }
 .ip-enter {
   flex: 0 0 auto; border: 1px solid var(--ip-accent-border); border-radius: 6px; padding: 4px 5px;
   background: var(--ip-accent-bg); color: var(--ip-accent); font-size: 10px; font-weight: 700; white-space: nowrap;
 }
 .ip-enter:hover { border-color: currentColor; }
 
-.ip-group { --protocol: var(--faint); }
-.ip-group[data-protocol^='CLK'], .ip-group[data-protocol='CLOCK'] { --protocol: var(--cyan); }
-.ip-group[data-protocol^='APB'], .ip-group[data-protocol^='AXI'] { --protocol: var(--green); }
-.ip-group[data-protocol^='SRAM'], .ip-group[data-protocol^='FIFO'] { --protocol: var(--violet); }
-.ip-group[data-protocol^='GPIO'] { --protocol: var(--amber); }
+.ip-group { --protocol: var(--signal-color, var(--protocol-fallback, var(--faint))); }
+.ip-group[data-protocol^='CLK'], .ip-group[data-protocol='CLOCK'] { --protocol-fallback: var(--cyan); }
+.ip-group[data-protocol^='APB'], .ip-group[data-protocol^='AXI'] { --protocol-fallback: var(--green); }
+.ip-group[data-protocol^='SRAM'], .ip-group[data-protocol^='FIFO'] { --protocol-fallback: var(--violet); }
+.ip-group[data-protocol^='GPIO'] { --protocol-fallback: var(--amber); }
 .group-row, .pin-row { display: flex; align-items: center; position: relative; }
 .group-row { height: 30px; padding: 0 11px; box-shadow: inset 0 -1px var(--line); }
 .group-row[data-expanded='true'] { background: color-mix(in srgb, var(--protocol) 7%, transparent); }
