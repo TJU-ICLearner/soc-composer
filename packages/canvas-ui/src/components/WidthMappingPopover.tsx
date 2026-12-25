@@ -1,11 +1,12 @@
-import { useLayoutEffect, useRef, useState, type FormEvent } from 'react';
+import { useRef, useState, type FormEvent } from 'react';
 import { strings } from '../i18n';
 import type { ConnectMessage, Language, WidthMismatchPrompt } from '../types';
+import { useCanvasPopover } from './useCanvasPopover';
 
 const extensions = ['EXTEND_ZERO', 'EXTEND_CUSTOM', 'EXTEND_SIGN'] as const;
 const reductions = ['TRUNCATE', 'PART_SELECT', 'BIT_SELECT'] as const;
 type Mode = typeof extensions[number] | typeof reductions[number];
-type MappingFields = Pick<ConnectMessage, 'widthMapping' | 'msb' | 'lsb' | 'customPad'>;
+type MappingFields = Pick<ConnectMessage, 'widthMapping' | 'msb' | 'lsb' | 'customPad' | 'replaceExisting'>;
 
 export function validModes(prompt: WidthMismatchPrompt): Mode[] {
   const { sourceWidth: source, targetWidth: target, allowedMappings } = prompt;
@@ -46,48 +47,22 @@ export function WidthMappingPopover({ prompt, language, onClose, onApply }: {
   const copy = strings(language);
   const { sourceWidth: source, targetWidth: target } = prompt;
   const modes = validModes(prompt);
-  const [mode, setMode] = useState<Mode | undefined>(modes[0]);
-  const [pad, setPad] = useState('');
-  const [msb, setMsb] = useState(String(target - 1));
-  const [lsb, setLsb] = useState('0');
+  const [mode, setMode] = useState<Mode | undefined>(() => modes.find((option) => option === prompt.initialMapping) ?? modes[0]);
+  const [pad, setPad] = useState(prompt.initialPad ?? '');
+  const [msb, setMsb] = useState(String(prompt.initialMsb ?? target - 1));
+  const [lsb, setLsb] = useState(String(prompt.initialLsb ?? 0));
   const form = useRef<HTMLFormElement>(null);
   const preview = mode && previewMapping(mode, source, target, pad,
     msb === '' ? NaN : Number(msb), lsb === '' ? NaN : Number(lsb));
   const error = mode === 'EXTEND_CUSTOM' ? copy.badPad(target - source)
     : mode === 'PART_SELECT' ? copy.badSlice(target) : mode === 'BIT_SELECT' ? copy.badIndex(source) : '';
 
-  useLayoutEffect(() => {
-    const element = form.current;
-    const container = element?.parentElement;
-    if (!element || !container) return;
-    function place() {
-      if (!element || !container) return;
-      const width = container.clientWidth;
-      const height = container.clientHeight;
-      const containerBounds = container.getBoundingClientRect();
-      const dropX = containerBounds.left + prompt.screenX;
-      const dropY = containerBounds.top + prompt.screenY;
-      const card = Array.from(container.querySelectorAll('.ip-card'), (node) => node.getBoundingClientRect())
-        .find((bounds) => dropX >= bounds.left - 8 && dropX <= bounds.right + 8 &&
-          dropY >= bounds.top && dropY <= bounds.bottom);
-      const left = prompt.screenX - element.offsetWidth - 14;
-      const right = prompt.screenX + 14;
-      const preferLeft = card && dropX < (card.left + card.right) / 2;
-      const x = (preferLeft && left >= 8) || right + element.offsetWidth > width - 8 ? left : right;
-      element.style.left = `${Math.max(8, Math.min(x, width - element.offsetWidth - 8))}px`;
-      element.style.top = `${Math.max(8, Math.min(prompt.screenY + 10, height - element.offsetHeight - 8))}px`;
-    }
-    place();
-    element.focus({ preventScroll: true });
-    const observer = new ResizeObserver(place);
-    observer.observe(container);
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, [prompt.screenX, prompt.screenY]);
+  useCanvasPopover(form, prompt.screenX, prompt.screenY);
 
   function submit(event: FormEvent) {
     event.preventDefault();
-    if (preview) onApply(preview.fields);
+    if (preview) onApply(prompt.replaceExisting === undefined ? preview.fields :
+      { ...preview.fields, replaceExisting: prompt.replaceExisting });
   }
 
   return (

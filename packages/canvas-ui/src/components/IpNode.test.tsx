@@ -1,5 +1,5 @@
 import { ReactFlowProvider, Position, type NodeProps } from '@xyflow/react';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { useState } from 'react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { groupKey } from '../layout/geometry';
@@ -24,6 +24,7 @@ it('unfolds pins in place with individual handles and reveals the selected sourc
       positionAbsoluteX: 0, positionAbsoluteY: 0, sourcePosition: Position.Right,
       data: { card, open, synced: new Set(), language: 'en', onReveal: reveal,
         onPromote: (endpoint) => post({ type: 'promoteToTop', endpoint }),
+        onEditTieOff: vi.fn(), onSetFloating: vi.fn(),
         onRevealRtl: vi.fn(), onToggle: () => setOpen(open.size ? new Set() : new Set([groupKey(card, apb)])) } };
     return <ReactFlowProvider><IpNode {...node} /></ReactFlowProvider>;
   }
@@ -55,6 +56,7 @@ it('shows Enter only for hierarchical IPs and drills down from the button or the
     positionAbsoluteX: 0, positionAbsoluteY: 0,
     data: { card, open: new Set(), synced: new Set(), language: 'en', readOnly: true,
       onReveal: reveal, onPromote: vi.fn(), onToggle: vi.fn(), onRevealRtl: vi.fn(),
+      onEditTieOff: vi.fn(), onSetFloating: vi.fn(),
       onDrillDown: (instance, module) => post({ type: 'drillDown', instance, module }) },
   };
   const { rerender } = render(<ReactFlowProvider><IpNode {...props} /></ReactFlowProvider>);
@@ -73,4 +75,54 @@ it('shows Enter only for hierarchical IPs and drills down from the button or the
   expect(screen.queryByRole('button', { name: '↳ Enter' })).toBeNull();
   fireEvent.doubleClick(screen.getByRole('button', { name: 'u_gpio gpio_ctrl' }));
   expect(post).toHaveBeenCalledTimes(2);
+});
+
+it('shows pin annotations, exposes inline actions on editable rows and preserves the badges in read-only mode', () => {
+  const card = acceptanceNodes().find((node) => node.id === 'u_fifo')!;
+  const group = card.busGroups.find((candidate) => candidate.label === 'FIFO_IF')!;
+  const tied = group.pins.find((pin) => pin.portName === 'wr_en')!;
+  const untied = group.pins.find((pin) => pin.portName === 'rd_en')!;
+  untied.tieOff = '';
+  const editTieOff = vi.fn();
+  const setFloating = vi.fn();
+  const props: NodeProps<IpFlowNode> = {
+    id: card.id, type: 'ipNode', selected: false, dragging: false, zIndex: 0, selectable: false, deletable: false,
+    draggable: true, isConnectable: true, positionAbsoluteX: 0, positionAbsoluteY: 0,
+    data: { card, open: new Set([groupKey(card, group)]), synced: new Set(), language: 'en',
+      onReveal: vi.fn(), onPromote: vi.fn(), onToggle: vi.fn(), onRevealRtl: vi.fn(),
+      onEditTieOff: editTieOff, onSetFloating: setFloating },
+  };
+  const { rerender } = render(<ReactFlowProvider><IpNode {...props} /></ReactFlowProvider>);
+  const row = (name: RegExp) => within(screen.getByRole('button', { name }).closest<HTMLElement>('.pin-row')!);
+  const tiedRow = row(/^IN wr_en/);
+  const untiedRow = row(/^IN rd_en/);
+  const floatingRow = row(/^OUT empty/);
+  const freeOutputRow = row(/^OUT full/);
+
+  fireEvent.click(tiedRow.getByRole('button', { name: "⊥ 1'b0" }), { clientX: 90, clientY: 30 });
+  expect(editTieOff).toHaveBeenCalledWith(tied, 90, 30);
+  expect(untiedRow.getByRole('button', { name: 'Promote rd_en to Top' })).toBeTruthy();
+  const tieAction = untiedRow.getByRole('button', { name: '⊥ Tie' });
+  expect(tieAction.classList.contains('pin-action')).toBe(true);
+  fireEvent.click(tieAction);
+  expect(editTieOff).toHaveBeenLastCalledWith(untied, 0, 0);
+  const floatingBadge = floatingRow.getByRole('button', { name: '⊘ NC' });
+  expect(floatingBadge.getAttribute('title')).toBe('Intentional Float (NC) — click to unmark');
+  fireEvent.click(floatingBadge);
+  expect(setFloating).toHaveBeenLastCalledWith('u_fifo.empty', false);
+  expect(freeOutputRow.getByRole('button', { name: 'Promote full to Top' })).toBeTruthy();
+  const floatAction = freeOutputRow.getByRole('button', { name: '⊘ NC' });
+  expect(floatAction.classList.contains('pin-action')).toBe(true);
+  fireEvent.click(floatAction);
+  expect(setFloating).toHaveBeenLastCalledWith('u_fifo.full', true);
+
+  rerender(<ReactFlowProvider><IpNode {...props} data={{ ...props.data, language: 'zh' }} /></ReactFlowProvider>);
+  expect(untiedRow.getByRole('button', { name: '⊥ 绑值' })).toBeTruthy();
+  expect(freeOutputRow.getByRole('button', { name: '⊘ 悬空' })).toBeTruthy();
+  expect(floatingRow.getByTitle('有意悬空 (NC) — 点击取消')).toBeTruthy();
+
+  rerender(<ReactFlowProvider><IpNode {...props} data={{ ...props.data, readOnly: true }} /></ReactFlowProvider>);
+  expect(tiedRow.getByText("⊥ 1'b0").tagName).toBe('SPAN');
+  expect(floatingRow.getByText('⊘ NC').tagName).toBe('SPAN');
+  expect(screen.queryByRole('button', { name: /⊥|⊘|Promote/ })).toBeNull();
 });

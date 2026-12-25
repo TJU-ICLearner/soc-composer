@@ -5,7 +5,7 @@ type Receiver = (message: CanvasMessage) => void;
 type VSCodeApi = { postMessage(message: HostMessage): void };
 type HostWindow = Window & { acquireVsCodeApi?: () => VSCodeApi };
 
-const inboundTypes = new Set(['state', 'cursorChanged', 'widthMismatch', 'verilatorResult', 'languageChanged', 'themeChanged']);
+const inboundTypes = new Set(['state', 'cursorChanged', 'widthMismatch', 'smartConnectResult', 'verilatorResult', 'languageChanged', 'themeChanged']);
 
 export class HostBridge {
   readonly preview?: PreviewHost;

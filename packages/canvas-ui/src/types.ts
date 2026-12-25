@@ -12,6 +12,7 @@ export interface PinPort {
   range: string;
   connected: boolean;
   tieOff: string;
+  isFloating?: boolean;
   stale: boolean;
   hasError: boolean;
   hasWarning: boolean;
@@ -74,9 +75,16 @@ export interface CanvasEdge {
   label: string;
   signals: string[];
   connIds: string[];
-  members?: Pick<CanvasEdge, 'yamlLine' | 'verilogLine' | 'widthMapping' | 'mappingLabel'>[];
+  members?: Pick<CanvasEdge, 'yamlLine' | 'verilogLine' | 'widthMapping' | 'mappingLabel' |
+    'sourceWidth' | 'targetWidth' | 'mappingMsb' | 'mappingLsb' | 'mappingCustom' | 'allowedMappings'>[];
   widthMapping: string;
   mappingLabel: string;
+  sourceWidth?: number | null;
+  targetWidth?: number | null;
+  mappingMsb?: number | null;
+  mappingLsb?: number | null;
+  mappingCustom?: string;
+  allowedMappings?: string[];
   isInout: boolean;
   isStale: boolean;
   hasError: boolean;
@@ -197,6 +205,21 @@ export interface WidthMismatchPrompt {
   allowedMappings: string[];
   screenX: number;
   screenY: number;
+  initialMapping?: string;
+  initialMsb?: number | null;
+  initialLsb?: number | null;
+  initialPad?: string;
+  replaceExisting?: boolean;
+}
+
+export interface SmartConnectMismatch {
+  source: string;
+  target: string;
+  sourceWidth: number;
+  targetWidth: number;
+  allowedMappings: string[];
+  rule: string;
+  reason: string;
 }
 
 export type ConnectMessage = {
@@ -216,6 +239,8 @@ export type HostMessage =
   | { type: 'revealSource'; file: FileKind | 'rtl'; path?: string; line: number }
   | ConnectMessage
   | { type: 'disconnect'; connIds?: string[]; endpoint?: string }
+  | { type: 'setTieOff'; endpoint: string; value: string }
+  | { type: 'setFloating'; endpoint: string; floating: boolean }
   | { type: 'smartConnect' }
   | { type: 'toggleBundle'; bundleBuses: boolean }
   | { type: 'runVerilator' }
@@ -236,6 +261,7 @@ export type CanvasMessage =
   | { type: 'state'; state: HostCanvasState; language?: Language; bundleBuses?: boolean; theme?: Theme }
   | { type: 'cursorChanged'; fileKind: FileKind; line: number }
   | { type: 'widthMismatch'; prompt: WidthMismatchPrompt }
+  | { type: 'smartConnectResult'; applied: number; skipped: number; widthMismatches: SmartConnectMismatch[] }
   | VerilatorResult
   | { type: 'languageChanged'; language: Language }
   | { type: 'themeChanged'; theme: Theme };

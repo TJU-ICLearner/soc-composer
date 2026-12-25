@@ -1,7 +1,8 @@
 import { BaseEdge, EdgeLabelRenderer, getSmoothStepPath, type Edge, type EdgeProps } from '@xyflow/react';
 import { inferSignalKind } from '../graph';
+import { strings } from '../i18n';
 import type { Point } from '../layout/geometry';
-import type { CanvasEdge, SignalKind } from '../types';
+import type { CanvasEdge, Language, SignalKind } from '../types';
 
 export type BusFlowEdge = Edge<{
   wire: CanvasEdge;
@@ -10,6 +11,9 @@ export type BusFlowEdge = Edge<{
   route?: Point[];
   activeSignalFilter?: SignalKind | null;
   markerPrefix: string;
+  language?: Language;
+  readOnly?: boolean;
+  onEditMapping?: (wire: CanvasEdge, screenX: number, screenY: number) => void;
 }, 'bus'>;
 
 export function signalMarkerProps(kind: SignalKind, prefix: string) {
@@ -65,7 +69,7 @@ function routedPath(points: Point[]) {
 export function BusEdge(props: EdgeProps<BusFlowEdge>) {
   const { data, selected } = props;
   if (!data) return null;
-  const { wire, active, route, protocol, activeSignalFilter, markerPrefix } = data;
+  const { wire, active, route, protocol, activeSignalFilter, markerPrefix, onEditMapping } = data;
   const [path, labelX, labelY] = route && route.length > 1
     ? routedPath(route)
     : getSmoothStepPath({ ...props, borderRadius: 8, offset: 22 });
@@ -73,14 +77,23 @@ export function BusEdge(props: EdgeProps<BusFlowEdge>) {
   const health = wire.hasError ? 'error' : wire.hasWarning || wire.isStale ? 'warning' : '';
   const filterClass = activeSignalFilter ? activeSignalFilter === kind ? 'filtered-match' : 'dimmed' : '';
   const label = wire.mappingLabel || (wire.isBus ? wire.label : '');
+  const editable = wire.mappingLabel && !wire.isBus && !data.readOnly && onEditMapping && wire.allowedMappings?.length &&
+    wire.sourceWidth != null && wire.targetWidth != null && wire.sourceWidth !== wire.targetWidth;
+  const badge = {
+    'data-health': health || undefined,
+    'data-mapping': Boolean(wire.mappingLabel),
+    style: { transform: `translate(-50%, -50%) translate(${labelX}px, ${labelY}px)` },
+  };
+  const colorClass = [`signal-${kind}`, filterClass].filter(Boolean).join(' ');
   return (
     <>
       <BaseEdge id={props.id} path={path} interactionWidth={18} {...signalMarkerProps(kind, markerPrefix)}
         className={['bus-edge', `signal-${kind}`, health, filterClass, (active || selected) && 'active'].filter(Boolean).join(' ')} />
       {label && <EdgeLabelRenderer>
-        <span className={`edge-badge signal-${kind} ${filterClass}`} data-health={health || undefined}
-          data-mapping={Boolean(wire.mappingLabel)}
-          style={{ transform: `translate(-50%, -50%) translate(${labelX}px, ${labelY}px)` }}>{label}</span>
+        {editable ? <button type="button" className={`edge-badge mapping-editable nodrag nopan ${colorClass}`} {...badge}
+          title={strings(data.language ?? 'en').editMapping}
+          onClick={(event) => { event.stopPropagation(); onEditMapping(wire, event.clientX, event.clientY); }}>{label}</button> :
+          <span className={`edge-badge ${colorClass}`} {...badge}>{label}</span>}
       </EdgeLabelRenderer>}
     </>
   );
