@@ -6,8 +6,8 @@ from copy import copy
 from dataclasses import dataclass, field
 from typing import Iterable
 
-from .connection_engine import ConnectionEngine
-from .models import PortDirection, PortInfo, TopPort, make_inst_ref, make_top_ref
+from .connection_engine import ConnectionEngine, type_compatibility
+from .models import PortDirection, PortInfo, TopPort, WidthMapping, make_inst_ref, make_top_ref
 from .project import Project
 
 
@@ -28,6 +28,7 @@ class BatchWiringPlan:
     proposals: list[ProposedConnection] = field(default_factory=list)
     skipped: list[ProposedConnection] = field(default_factory=list)
     replace_existing: bool = False
+    width_mismatches: list[ProposedConnection] = field(default_factory=list)
 
     @property
     def valid_count(self) -> int:
@@ -106,9 +107,29 @@ def _validation_engine(project, replace_existing):
 
 
 def _skip(plan, source, destination, rule, message):
-    plan.skipped.append(ProposedConnection(
+    proposal = ProposedConnection(
         source, destination, rule, reason=message, valid=False, conflict_reason=message,
-    ))
+    )
+    plan.skipped.append(proposal)
+    return proposal
+
+
+def allowed_width_mappings(source, target):
+    """Return the selectable mappings for a resolved directional width mismatch."""
+    if (source is None or target is None
+            or not isinstance(source.width, int) or not isinstance(target.width, int)
+            or not source.type_ok or not target.type_ok
+            or PortDirection.INOUT in (source.direction, target.direction)
+            or source.width == target.width):
+        return []
+    if type_compatibility(source, target, WidthMapping.FULL)[0]:
+        return []
+    if source.width < target.width:
+        return [WidthMapping.EXTEND_ZERO, WidthMapping.EXTEND_SIGN, WidthMapping.EXTEND_CUSTOM]
+    mappings = [WidthMapping.TRUNCATE, WidthMapping.PART_SELECT]
+    if target.width == 1:
+        mappings.append(WidthMapping.BIT_SELECT)
+    return mappings
 
 
 def _propose(plan, engine, sources, sink, rule, reason, *, confidence="high"):
@@ -124,8 +145,15 @@ def _propose(plan, engine, sources, sink, rule, reason, *, confidence="high"):
     elif matches:
         _skip(plan, ", ".join(matches), sink, rule, "Ambiguous multiple drivers")
     elif results:
-        source, verdict = results[0]
-        _skip(plan, source, sink, rule, verdict.message)
+        fallback = _skip(plan, results[0][0], sink, rule, results[0][1].message)
+        target_port = engine.project.get_endpoint(sink)
+        for source, verdict in results:
+            if (verdict.error_code == "WIDTH_MISMATCH"
+                    and allowed_width_mappings(engine.project.get_endpoint(source), target_port)):
+                proposal = fallback if source == fallback.source else _skip(
+                    plan, source, sink, rule, verdict.message,
+                )
+                plan.width_mismatches.append(proposal)
 
 
 def _match(project, pins, source_key, target_key, rule, *, replace_existing, confidence="high"):

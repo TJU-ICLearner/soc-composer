@@ -8,6 +8,7 @@ import itertools
 import json
 import logging
 import os
+import re
 import sys
 import tempfile
 from dataclasses import dataclass
@@ -20,7 +21,7 @@ from rtl_studio.checker.drc import DrcChecker
 from rtl_studio.core.connection_engine import ConnectionValidationError
 from rtl_studio.core.models import PortDirection, WidthMapping, parse_endpoint_ref
 from rtl_studio.core.smart_wiring import (
-    apply_wiring_plan, plan_bus_bundle_match, plan_clock_reset_broadcast, plan_exact_name_match,
+    allowed_width_mappings, apply_wiring_plan, plan_bus_bundle_match, plan_clock_reset_broadcast, plan_exact_name_match,
 )
 from rtl_studio.generator.verilator import run_verilator_lint, verilator_version
 from rtl_studio.generator.wrapper_gen import GenerationOptions, normalize_output_path
@@ -30,13 +31,15 @@ from rtl_studio.parser.reverse_import import reverse_import_top
 
 from .protocol import build_canvas_state, instance_package
 from .yaml_spec import (
-    _StitchProject, connect_bus, dump_stitch_yaml, edit_stitch_yaml, find_sub_spec, import_stitch_ip, is_legacy_text,
+    INTENTIONAL_NC_REASON, _StitchProject, connect_bus, dump_stitch_yaml, edit_stitch_yaml, find_sub_spec,
+    import_stitch_ip, is_legacy_text,
     load_rtl_preview, load_stitch_yaml, promote_top_port, read_project_text, reconcile_wrapper,
-    rename_top_port, render_wrapper, snapshot_spec, wrapper_path,
+    rename_top_port, render_wrapper, require_instance_port, snapshot_spec, wrapper_path,
 )
 
 _LOG = logging.getLogger(__name__)
 _ABSENT = object()
+_TIE_OFF_CONSTANT = re.compile(r"\d+'[bBdDhHoO][0-9a-fA-F_xXzZ?]+|'[01xzXZ]|\d+", re.ASCII)
 
 
 class _RpcError(Exception):
@@ -277,14 +280,7 @@ def _connect_pin(project, source, target, mapping, msb, lsb, pad, replace_existi
         )
         if verdict.error_code == "WIDTH_MISMATCH":
             src, dst = project.get_endpoint(source), project.get_endpoint(target)
-            allowed = []
-            if src.direction != PortDirection.INOUT:
-                if src.width < dst.width:
-                    allowed = [WidthMapping.EXTEND_ZERO, WidthMapping.EXTEND_SIGN, WidthMapping.EXTEND_CUSTOM]
-                elif src.width > dst.width:
-                    allowed = [WidthMapping.TRUNCATE, WidthMapping.PART_SELECT]
-                    if dst.width == 1:
-                        allowed.append(WidthMapping.BIT_SELECT)
+            allowed = allowed_width_mappings(src, dst)
             if allowed:
                 return {
                     "needsWidthMapping": True, "source": source, "target": target,
@@ -322,6 +318,49 @@ def _disconnect(filePath, text=None, connIds=None, endpoint=None, bundleBuses=Tr
                 engine.disconnect_endpoint(endpoint)
 
     return _edit(filePath, text, bundleBuses, disconnect)
+
+
+def _set_tie_off(filePath, endpoint, value, text=None, bundleBuses=True):
+    if not isinstance(value, str):
+        raise ValueError("Tie-off value must be a string")
+    value = value.strip()
+    if value and not _TIE_OFF_CONSTANT.fullmatch(value):
+        raise ValueError(f"Invalid Verilog constant: {value!r}")
+
+    def set_tie_off(project):
+        require_instance_port(project, endpoint, PortDirection.INPUT)
+        engine = project.connection_engine
+        if not value:
+            engine.clear_tie_off(endpoint)
+            return
+        with project.transaction("Set tie-off"):
+            for conn in list(project.connections.values()):
+                if conn.destination == endpoint:
+                    engine.disconnect(conn.conn_id)
+            engine.set_tie_off(endpoint, value)
+
+    return _edit(filePath, text, bundleBuses, set_tie_off)
+
+
+def _set_floating(filePath, endpoint, floating, text=None, bundleBuses=True):
+    if not isinstance(floating, bool):
+        raise ValueError("Floating must be a boolean")
+
+    def set_floating(project):
+        instance, port = require_instance_port(project, endpoint, PortDirection.OUTPUT)
+        waiver_id = f"FLOATING_OUTPUT|{instance}|{port}"
+        waiver = project.waivers.get(waiver_id)
+        with project.transaction("Set intentional float"):
+            if floating:
+                for conn in list(project.connections.values()):
+                    if conn.source == endpoint:
+                        project.connection_engine.disconnect(conn.conn_id)
+                if waiver is None or waiver.reason != INTENTIONAL_NC_REASON:
+                    project.add_waiver("FLOATING_OUTPUT", instance, port, INTENTIONAL_NC_REASON)
+            elif waiver is not None:
+                project.remove_waiver(waiver_id)
+
+    return _edit(filePath, text, bundleBuses, set_floating)
 
 
 def _promote_to_top(filePath, endpoint, text=None, portName=None, bundleBuses=True):
@@ -403,9 +442,21 @@ def _smart_connect(filePath, text=None, mode="auto", dryRun=False, bundleBuses=T
 
     def smart(project):
         connected = skipped = 0
+        width_mismatches = {}
 
         def apply(plan):
             nonlocal connected, skipped
+            for proposal in plan.width_mismatches:
+                pair = (proposal.source, proposal.destination)
+                if pair in width_mismatches:
+                    continue
+                source, target = map(project.get_endpoint, pair)
+                width_mismatches[pair] = {
+                    "source": pair[0], "target": pair[1],
+                    "sourceWidth": source.width, "targetWidth": target.width,
+                    "allowedMappings": allowed_width_mappings(source, target),
+                    "rule": proposal.rule, "reason": proposal.conflict_reason,
+                }
             count, errors = apply_wiring_plan(project, plan)
             connected += count
             skipped += plan.skipped_count + len(errors)
@@ -417,7 +468,10 @@ def _smart_connect(filePath, text=None, mode="auto", dryRun=False, bundleBuses=T
         if mode in ("auto", "bus"):
             for source, target in itertools.combinations(("TOP", *project.instances), 2):
                 apply(plan_bus_bundle_match(project, source_owner=source, target_owner=target))
-        return {"connectedCount": connected, "planSummary": f"{connected} ready, {skipped} skipped"}
+        return {
+            "connectedCount": connected, "planSummary": f"{connected} ready, {skipped} skipped",
+            "applied": connected, "skipped": skipped, "widthMismatches": list(width_mismatches.values()),
+        }
 
     if dryRun:
         loaded, original = _loaded(filePath, text)
@@ -493,6 +547,8 @@ _METHODS = {
     "project.instantiateIp": _instantiate_ip,
     "project.connect": _connect,
     "project.disconnect": _disconnect,
+    "project.setTieOff": _set_tie_off,
+    "project.setFloating": _set_floating,
     "project.promoteToTop": _promote_to_top,
     "project.renameTopPort": _rename_top_port,
     "project.removeTopPort": _remove_top_port,

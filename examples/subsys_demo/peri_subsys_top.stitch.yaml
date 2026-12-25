@@ -60,6 +60,8 @@ connect:
   - rst: u_clk_rst.sys_rst_n -> [u_apb_xbar.sys_rst_n, u_dma.sys_rst_n, u_uart.sys_rst_n, u_spi.sys_rst_n, u_sram.sys_rst_n]
   - bus: TOP:apb <-> u_apb_xbar.apb
   - bus: u_apb_xbar.m0 <-> u_dma.apb
+  - pin: u_apb_xbar.m0_paddr -> u_dma.paddr
+    mapping: EXTEND_ZERO
   - bus: u_apb_xbar.m1 <-> u_uart.apb
   - bus: u_apb_xbar.m2 <-> u_spi.apb
   - bus: u_dma.mem <-> u_sram.mem
@@ -72,5 +74,7 @@ connect:
   - pin: u_spi.spi_cs_n -> TOP:spi_cs_n
   - pin: u_dma.dma_irq -> TOP:dma_irq
   - inout: TOP:gpio_io <-> u_spi.gpio_io
+  - tie: u_sram.test_en = 1'b0
 
-waivers: []
+waivers:
+  - {rule: FLOATING_OUTPUT, instance: u_uart, port: rx_overrun, reason: "Intentional NC"}

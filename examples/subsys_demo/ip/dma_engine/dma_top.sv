@@ -1,7 +1,7 @@
 // APB word addresses and length feed the DMA controller.
 module dma_top (
     input  logic        sys_clk, sys_rst_n,
-    input  logic [7:0]  paddr,
+    input  logic [15:0] paddr,
     input  logic        psel, penable, pwrite,
     input  logic [31:0] pwdata,
     output logic [31:0] prdata,
@@ -13,7 +13,7 @@ module dma_top (
     input  logic        mem_ready,
     output logic        dma_irq
 );
-    localparam logic [7:0] SRC = 8'h00, DST = 8'h04, LENGTH = 8'h08, CONTROL = 8'h0c;
+    localparam logic [15:0] SRC = 16'h0000, DST = 16'h0004, LENGTH = 16'h0008, CONTROL = 16'h000c;
     logic [11:0] src_addr, dst_addr, word_count;
     logic busy, access_active, write_ok;
     logic fifo_full, fifo_empty, fifo_push, fifo_pop;

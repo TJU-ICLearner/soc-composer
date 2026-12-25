@@ -34,6 +34,9 @@ from rtl_studio.parser.dependency import collect_rtl_files
 from rtl_studio.parser.slang_parser import _compile, _line_at, _path_at, _read_sources, parse_files
 
 
+INTENTIONAL_NC_REASON = "Intentional NC"
+
+
 @dataclass
 class LoadedSpec:
     project: Project
@@ -478,6 +481,24 @@ def _stabilize_ids(project):
     project.connections = {conn.conn_id: conn for conn in project.connections.values()}
 
 
+def require_instance_port(project, endpoint, direction):
+    port = project.get_endpoint(endpoint)
+    if port is not None and port.direction == direction:
+        is_top, instance, name = parse_endpoint_ref(endpoint)
+        if not is_top:
+            return instance, name
+    raise ValueError(f"{endpoint!r} must be an instance {direction} port")
+
+
+def _float_waiver(endpoint):
+    if not isinstance(endpoint, str):
+        raise ValueError("Float entries must be instance port references")
+    is_top, instance, name = parse_endpoint_ref(endpoint)
+    if is_top:
+        raise ValueError(f"{endpoint!r} must be an instance port reference")
+    return Waiver("FLOATING_OUTPUT", instance, name, INTENTIONAL_NC_REASON)
+
+
 def _load_yaml(text, path):
     doc = _Document(text)
     top = doc.get("top", "top_wrapper")
@@ -564,6 +585,14 @@ def _load_yaml(text, path):
                 waiver = project.add_waiver(row["rule"], row.get("instance", "*"), row.get("port", "*"), row["reason"])
                 lines[f"waiver:{waiver.waiver_id}"] = node.line
             except (KeyError, TypeError, ValueError) as error:
+                raise ValueError(f"Line {node.line}: {error}") from error
+        for node in doc.sequence("float"):
+            try:
+                waiver = _float_waiver(node.plain())
+                if waiver.waiver_id not in project.waivers:
+                    project.add_waiver(waiver)
+                    lines[f"waiver:{waiver.waiver_id}"] = node.line
+            except (TypeError, ValueError) as error:
                 raise ValueError(f"Line {node.line}: {error}") from error
     _stabilize_ids(project)
     for conn in project.connections.values():
@@ -997,7 +1026,7 @@ def _render_entries(section, entries):
                         yield f"      {_scalar(param)}: {_scalar(override)}"
                 else:
                     yield f"    {key}: {_scalar(value)}"
-    elif section == "sources":
+    elif section in ("sources", "float"):
         yield from (f"  - {_scalar(value)}" for value in entries.values())
     else:
         rows = _groups(entries.values()) if section == "connect" else entries.values()
@@ -1064,6 +1093,9 @@ def _original_entries(doc, section, loaded, original):
     elif section == "sources":
         for node in doc.sequence(section):
             yield node, [_resolve(loaded.yaml_path.parent, node.plain())]
+    elif section == "float":
+        for node in doc.sequence(section):
+            yield node, [node.plain()]
     elif section == "connect":
         by_line = {}
         for key in original:
@@ -1100,6 +1132,20 @@ def edit_stitch_yaml(loaded, text, before):
         return _dump_legacy(loaded.project, loaded.yaml_path)
     doc = _Document(text)
     after = snapshot_spec(loaded.project)
+    if floats := doc.sequence("float"):
+        # Keep shorthand rows in their original section while diffing the same waivers.
+        before = {**before, "waivers": before["waivers"].copy(), "float": {}}
+        after["float"] = {}
+        explicit = {keys[0] for _, keys in _original_entries(doc, "waivers", loaded, before["waivers"])}
+        for ref in dict.fromkeys(node.plain() for node in floats):
+            key = _float_waiver(ref).waiver_id
+            before["float"][ref] = ref
+            if before["waivers"].get(key) == after["waivers"].get(key) and key in after["waivers"]:
+                after["float"][ref] = ref
+                if key not in explicit:
+                    after["waivers"].pop(key, None)
+            if key not in explicit:
+                before["waivers"].pop(key, None)
     edits = []
     for section, original in before.items():
         current = after[section]

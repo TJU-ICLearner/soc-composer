@@ -8,7 +8,8 @@ module uart_top #(
     output logic [31:0] prdata,
     output logic        pready, pslverr,
     output logic        uart_tx, uart_irq,
-    input  logic        uart_rx
+    input  logic        uart_rx,
+    output logic        rx_overrun
 );
     localparam logic [7:0] DATA = 8'h00, STATUS = 8'h04;
     logic access_active, tx_busy, rx_valid;
@@ -16,6 +17,7 @@ module uart_top #(
 
     assign pready = 1'b1;
     assign access_active = psel && penable;
+    assign rx_overrun = rx_valid && uart_irq && !(access_active && !pwrite && paddr == DATA);
     assign pslverr = access_active && (
         (paddr != DATA && paddr != STATUS) ||
         (pwrite && (paddr != DATA || tx_busy || (|pwdata[31:8])))

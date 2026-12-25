@@ -106,7 +106,7 @@ module peri_subsys_top (
     dma_top u_dma (
         .sys_clk   (sys_clk),
         .sys_rst_n (sys_rst_n),
-        .paddr     (m0_paddr),
+        .paddr     ({{8{1'b0}}, m0_paddr}),
         .psel      (m0_psel),
         .penable   (m0_penable),
         .pwrite    (m0_pwrite),
@@ -126,19 +126,20 @@ module peri_subsys_top (
     uart_top #(
         .CLKS_PER_BIT (8)
     ) u_uart (
-        .sys_clk   (sys_clk),
-        .sys_rst_n (sys_rst_n),
-        .paddr     (m1_paddr),
-        .psel      (m1_psel),
-        .penable   (m1_penable),
-        .pwrite    (m1_pwrite),
-        .pwdata    (m1_pwdata),
-        .prdata    (u_uart_prdata),
-        .pready    (u_uart_pready),
-        .pslverr   (u_uart_pslverr),
-        .uart_tx   (uart_tx),
-        .uart_irq  (uart_irq),
-        .uart_rx   (uart_rx)
+        .sys_clk    (sys_clk),
+        .sys_rst_n  (sys_rst_n),
+        .paddr      (m1_paddr),
+        .psel       (m1_psel),
+        .penable    (m1_penable),
+        .pwrite     (m1_pwrite),
+        .pwdata     (m1_pwdata),
+        .prdata     (u_uart_prdata),
+        .pready     (u_uart_pready),
+        .pslverr    (u_uart_pslverr),
+        .uart_tx    (uart_tx),
+        .uart_irq   (uart_irq),
+        .uart_rx    (uart_rx),
+        .rx_overrun () /* NC */
     );
 
     spi_top u_spi (
@@ -162,6 +163,7 @@ module peri_subsys_top (
     sram_bank_top u_sram (
         .sys_clk   (sys_clk),
         .sys_rst_n (sys_rst_n),
+        .test_en   (1'b0),
         .mem_req   (mem_req),
         .mem_we    (mem_we),
         .mem_addr  (mem_addr),

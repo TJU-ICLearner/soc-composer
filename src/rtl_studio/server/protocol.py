@@ -5,8 +5,9 @@ from collections import defaultdict
 from functools import cached_property
 
 from rtl_studio.checker.drc import DrcReport, DrcSeverity
-from rtl_studio.core.models import ConnectionStatus, NetStatus, NetType, PortDirection, parse_endpoint_ref
-from rtl_studio.core.smart_wiring import detect_bus_groups
+from rtl_studio.core.models import ConnectionStatus, NetStatus, NetType, PortDirection, WidthMapping, parse_endpoint_ref
+from rtl_studio.core.smart_wiring import allowed_width_mappings, detect_bus_groups
+from rtl_studio.generator.wrapper_gen import has_intentional_float_waiver
 from rtl_studio.parser.hierarchy import analyze_hierarchy, analyze_project_hierarchy
 from rtl_studio.schematic.builder import _blocks, _mapping_label
 
@@ -273,7 +274,8 @@ class _Canvas:
             return self._line("yaml", key), self._line("verilog", f"port:{ref}", key)
         connections = self.edges_by_pin[ref]
         key = f"ip:{owner}"
-        yaml = self._line("yaml", f"tie:{ref}", *(f"conn:{conn.conn_id}" for conn in connections), key)
+        waiver = f"waiver:FLOATING_OUTPUT|{owner}|{name}"
+        yaml = self._line("yaml", f"tie:{ref}", *(f"conn:{conn.conn_id}" for conn in connections), waiver, key)
         return yaml, self._line("verilog", f"pin:{ref}", f"port:{ref}", key)
 
     def nodes(self, design_hierarchy):
@@ -298,15 +300,20 @@ class _Canvas:
                 tie = self.project.tie_offs.get(ref, "")
                 stale = any(self._stale(conn) for conn in connections)
                 port = self.project.get_endpoint(ref)
+                floating = (not connections and port.direction == PortDirection.OUTPUT
+                            and node in self.project.instances
+                            and has_intentional_float_waiver(self.project, node, pin.port_name))
+                flags = _flags(self.endpoint_flags[ref])
+                flags["hasWarning"] = flags["hasWarning"] and not floating
                 bundled = protocol in _BUNDLE_PROTOCOLS
                 pin_kind = classify_signal_kind(self.project, ref, protocols=(protocol,), bundled=bundled)
                 kinds = [pin_kind, *(self._connection_kind(conn, bundled=bundled) for conn in connections)]
                 payloads.append({
                     "endpoint": ref, "portName": pin.port_name, "direction": pin.direction,
                     "width": pin.width, "range": port.effective_range, "connected": bool(connections),
-                    "tieOff": tie, "stale": stale, "yamlLine": yaml, "verilogLine": verilog,
+                    "tieOff": tie, "isFloating": floating, "stale": stale, "yamlLine": yaml, "verilogLine": verilog,
                     "signalKind": min(kinds, key=_SIGNAL_PRIORITY.index),
-                    **_flags(self.endpoint_flags[ref]),
+                    **flags,
                 })
             groups[node].append({
                 "id": handle, "label": label, "protocol": protocol, "side": side, "count": len(payloads),
@@ -392,6 +399,17 @@ class _Canvas:
                               self.net_flags[conn.net_id])
         mappings = {member["widthMapping"] for member in members}
         labels = {member["mappingLabel"] for member in members}
+        mapping_details = {}
+        if not bundled:
+            source_port = self.project.get_endpoint(first.source)
+            target_port = self.project.get_endpoint(first.destination)
+            mapping_details = {
+                "sourceWidth": source_port.width if source_port else None,
+                "targetWidth": target_port.width if target_port else None,
+                "mappingMsb": first.mapping_msb, "mappingLsb": first.mapping_lsb,
+                "mappingCustom": first.mapping_custom or "",
+                "allowedMappings": allowed_width_mappings(source_port, target_port),
+            }
         return {
             "id": edge, "netId": first.net_id, "netName": name, "sourceNode": source, "sourceHandle": source_handle,
             "targetNode": target, "targetHandle": target_handle, "sourceEndpoint": first.source,
@@ -402,6 +420,7 @@ class _Canvas:
             "members": members,
             "widthMapping": next(iter(mappings)) if len(mappings) == 1 else "MIXED",
             "mappingLabel": next(iter(labels)) if len(labels) == 1 else "Mixed width mappings",
+            **mapping_details,
             "isInout": bool(net and net.net_type == NetType.INOUT),
             "signalKind": min((self._connection_kind(conn, bundled=bundled) for conn in connections),
                               key=_SIGNAL_PRIORITY.index),
@@ -418,6 +437,7 @@ class _Canvas:
             kind = self._connection_kind(conn, bundled=True)
             if (bundle_buses and "::bus:" in source and "::bus:" in target and
                     not self._stale(conn) and self.project.nets.get(conn.net_id) and
+                    conn.width_mapping == WidthMapping.FULL and
                     kind not in ("inout", "clock", "reset")):
                 key = (source, target)
             else:

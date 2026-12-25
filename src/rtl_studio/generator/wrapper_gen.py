@@ -117,9 +117,17 @@ def _port_lines(ports, language):
     ]
 
 
-def _named_lines(items):
+def has_intentional_float_waiver(project, instance, port):
+    waiver = project.waivers.get(f"FLOATING_OUTPUT|{instance}|{port}")
+    return waiver is not None and isinstance(waiver.reason, str) and bool(waiver.reason.strip())
+
+
+def _named_lines(items, *, floating=()):
     max_width = max((len(name) for name, _ in items), default=0)
-    return ",\n".join(f"        .{name:<{max_width}} ({expr})" for name, expr in items)
+    return ",\n".join(
+        f"        .{name} () /* NC */" if name in floating else f"        .{name:<{max_width}} ({expr})"
+        for name, expr in items
+    )
 
 
 class WrapperGenerator:
@@ -284,6 +292,7 @@ class _WrapperLayout:
         blocks = []
         for instance in self.project.instances.values():
             ports = []
+            floating = set()
             for port in sorted(instance.resolved_ports, key=lambda port: port.declaration_order):
                 ref = make_inst_ref(instance.instance_name, port.port_name)
                 if port.direction == PortDirection.INPUT:
@@ -293,6 +302,10 @@ class _WrapperLayout:
                         expression = self._expression(conn, port)
                 elif port.direction == PortDirection.OUTPUT:
                     expression = self.by_driver.get(ref, "")
+                    if not expression and has_intentional_float_waiver(
+                        self.project, instance.instance_name, port.port_name,
+                    ):
+                        floating.add(port.port_name)
                 else:
                     expression = self.by_inout.get(ref, "")
                 ports.append((port.port_name, expression))
@@ -305,6 +318,6 @@ class _WrapperLayout:
             if param_names:
                 declaration += f"#(\n{_named_lines([(name, params[name]) for name in param_names])}\n    ) "
             declaration += f"{instance.instance_name} "
-            declaration += f"(\n{_named_lines(ports)}\n    );" if ports else "();"
+            declaration += f"(\n{_named_lines(ports, floating=floating)}\n    );" if ports else "();"
             blocks.append(declaration)
         return ["\n\n".join(blocks)] if blocks else []
