@@ -4,11 +4,13 @@ import re
 from collections import defaultdict
 from functools import cached_property
 
+from rtl_studio.checker.cdc import analyze_clock_domains
 from rtl_studio.checker.drc import DrcReport, DrcSeverity
 from rtl_studio.core.models import (
     ConnectionStatus, InstanceStatus, NetStatus, NetType, PortDirection, WidthMapping, parse_endpoint_ref,
 )
 from rtl_studio.core.smart_wiring import allowed_width_mappings, detect_bus_groups
+from rtl_studio.core.sv_interface import parse_interface_port
 from rtl_studio.generator.wrapper_gen import has_intentional_float_waiver
 from rtl_studio.parser.hierarchy import analyze_hierarchy, analyze_project_hierarchy
 from rtl_studio.schematic.builder import _blocks, _mapping_label
@@ -22,12 +24,18 @@ _BUS_PROTOCOLS = {
     "bus_data": frozenset("axi sram mem fifo dma stream axis ram ddr".split()),
 }
 _BUNDLE_PROTOCOLS = _BUS_PROTOCOLS["bus_ctrl"] | _BUS_PROTOCOLS["bus_data"]
-_SIGNAL_PRIORITY = ("inout", "clock", "reset", "irq", "bus_ctrl", "bus_data", "signal")
+_SIGNAL_PRIORITY = ("sv_interface", "inout", "clock", "reset", "irq", "bus_ctrl", "bus_data", "signal")
+_INTERFACE_OUT_ROLES = frozenset({"master", "initiator", "producer", "tx"})
 
 
 def classify_signal_kind(project, source, target="", *, net=None, protocols=(), bundled=False):
     """Classify an endpoint or connection using HDL names and detected bus protocols."""
     refs = [ref for ref in (source, target) if ref]
+    if any(
+        (port := project.get_endpoint(ref)) is not None and parse_interface_port(port) is not None
+        for ref in refs
+    ):
+        return "sv_interface"
     if (net is not None and net.net_type == NetType.INOUT) or any(
         getattr(project.get_endpoint(ref), "direction", None) == PortDirection.INOUT for ref in refs
     ):
@@ -237,18 +245,26 @@ def _groups(project, blocks):
         pins_by_group = defaultdict(list)
         timing_by_side = defaultdict(set)
         for pin in block.pins:
-            timing = _clock_kind(pin.endpoint)
-            if timing == "clk":
-                name, protocol, label = "clock", "clock", "CLK"
-                timing_by_side[pin.side].add(protocol)
-            elif timing == "rst":
-                name, protocol, label = "reset", "reset", "RST"
-                timing_by_side[pin.side].add(protocol)
-            elif pin.endpoint in detected:
-                name, protocol, label = detected[pin.endpoint]
-            else:
+            port = project.get_endpoint(pin.endpoint)
+            iface = parse_interface_port(port) if port is not None else None
+            side = pin.side
+            if iface is not None:
+                if not pin.endpoint.startswith("TOP:") and iface[1].casefold() in _INTERFACE_OUT_ROLES:
+                    side = "right"
                 name, protocol, label = pin.endpoint, "", pin.port_name
-            pins_by_group[name, protocol, label, pin.side].append(pin)
+            else:
+                timing = _clock_kind(pin.endpoint)
+                if timing == "clk":
+                    name, protocol, label = "clock", "clock", "CLK"
+                    timing_by_side[side].add(protocol)
+                elif timing == "rst":
+                    name, protocol, label = "reset", "reset", "RST"
+                    timing_by_side[side].add(protocol)
+                elif pin.endpoint in detected:
+                    name, protocol, label = detected[pin.endpoint]
+                else:
+                    name, protocol, label = pin.endpoint, "", pin.port_name
+            pins_by_group[name, protocol, label, side].append(pin)
         counts = defaultdict(int)
         for name, protocol, _, _ in pins_by_group:
             if protocol:
@@ -331,6 +347,23 @@ class _Canvas:
             self.edges_by_pin[conn.source].append(conn)
             self.edges_by_pin[conn.destination].append(conn)
         self.concat_pins = {ref for binding in self.project.concats.values() for ref in (binding.target, *binding.sources)}
+        self.interfaces_by_pin = defaultdict(list)
+        for binding in self.project.interface_bindings.values():
+            self.interfaces_by_pin[binding.source].append(binding)
+            self.interfaces_by_pin[binding.destination].append(binding)
+        self.cdc_report = analyze_clock_domains(self.project)
+        self.cdc_by_conn = {
+            crossing.conn_id: {
+                "sourceDomain": crossing.source_domain,
+                "targetDomain": crossing.target_domain,
+                "suggestion": crossing.suggestion,
+            }
+            for crossing in self.cdc_report.crossings
+        }
+        self.region_by_node = {}
+        for region in getattr(self.project, "regions", ()):
+            for node_id in region.get("nodes", ()):
+                self.region_by_node.setdefault(node_id, region["id"])
 
     def _line(self, document, *keys):
         index = self.positions[document]
@@ -346,9 +379,15 @@ class _Canvas:
             key = f"top_port:{name}"
             return self._line("yaml", key), self._line("verilog", f"port:{ref}", key)
         connections = self.edges_by_pin[ref]
+        interfaces = self.interfaces_by_pin[ref]
         key = f"ip:{owner}"
         waiver = f"waiver:FLOATING_OUTPUT|{owner}|{name}"
-        yaml = self._line("yaml", f"tie:{ref}", *(f"conn:{conn.conn_id}" for conn in connections), waiver, key)
+        yaml = self._line(
+            "yaml", f"tie:{ref}", *(f"conn:{conn.conn_id}" for conn in connections),
+            *(f"interface:{binding.binding_id}" for binding in interfaces),
+            *(f"interface:{binding.source}->{binding.destination}" for binding in interfaces),
+            waiver, key,
+        )
         return yaml, self._line("verilog", f"pin:{ref}", f"port:{ref}", key)
 
     def nodes(self, design_hierarchy, hierarchy):
@@ -367,7 +406,7 @@ class _Canvas:
                 self.handles[ref] = handle
                 self.pin_nodes[ref] = node
                 connections = self.edges_by_pin[ref]
-                connected = bool(connections) or ref in self.concat_pins
+                connected = bool(connections) or ref in self.concat_pins or bool(self.interfaces_by_pin[ref])
                 yaml, verilog = self._pin_positions(ref)
                 self._index("yaml", yaml, node)
                 self._index("verilog", verilog, node)
@@ -419,6 +458,8 @@ class _Canvas:
             flags["hasError"] |= block.is_error
             self._index("yaml", yaml, node)
             self._index("verilog", verilog, node)
+            clock_domains = list(self.cdc_report.instance_domains.get(node, ())) if instance else []
+            region_id = self.region_by_node.get(node)
             nodes.append({
                 "id": node, "kind": "ip" if instance else block.kind.lower(),
                 "title": node if instance else node.replace("_", " "),
@@ -428,6 +469,8 @@ class _Canvas:
                 "sourceFile": module.source_file if module else "", "sourceLine": module.source_line if module else 0,
                 "hasChildren": bool(child_count or sub_spec), "childCount": child_count,
                 "subSpecPath": str(sub_spec) if sub_spec else "",
+                **({"clockDomains": clock_domains} if clock_domains else {}),
+                **({"regionId": region_id} if region_id else {}),
                 **flags, "busGroups": groups[node],
             })
         return nodes
@@ -497,6 +540,7 @@ class _Canvas:
                 "allowedMappings": allowed_width_mappings(source_port, target_port),
                 "invert": bool(first.invert),
             }
+        cdc_crossing = next((self.cdc_by_conn[conn.conn_id] for conn in connections if conn.conn_id in self.cdc_by_conn), None)
         return {
             "id": edge, "netId": first.net_id, "netName": name, "sourceNode": source, "sourceHandle": source_handle,
             "targetNode": target, "targetHandle": target_handle, "sourceEndpoint": first.source,
@@ -511,8 +555,55 @@ class _Canvas:
             "isInout": bool(net and net.net_type == NetType.INOUT),
             "signalKind": min((self._connection_kind(conn, bundled=bundled) for conn in connections),
                               key=_SIGNAL_PRIORITY.index),
+            **({"cdcCrossing": cdc_crossing} if cdc_crossing is not None else {}),
             "isStale": any(self._stale(conn) for conn in connections), **_flags(severities),
             "yamlLine": members[0]["yamlLine"], "verilogLine": members[0]["verilogLine"],
+        }
+
+    def _interface_edge(self, binding):
+        source = self.pin_nodes[binding.source]
+        target = self.pin_nodes[binding.destination]
+        source_handle = self.handles[binding.source]
+        target_handle = self.handles[binding.destination]
+        edge = f"edge_{binding.binding_id}"
+        yaml_line = self._line(
+            "yaml", f"interface:{binding.binding_id}", f"interface:{binding.source}->{binding.destination}",
+            f"interface:{binding.instance_name}",
+        )
+        _, source_line = self._pin_positions(binding.source)
+        _, target_line = self._pin_positions(binding.destination)
+        iface_line = self._line("verilog", f"interface:{binding.instance_name}")
+        verilog_line = iface_line or target_line or source_line
+        self._index("yaml", yaml_line, source, edge, target, binding.source, binding.destination)
+        self._index("verilog", source_line, source, edge, binding.source)
+        self._index("verilog", target_line, target, edge, binding.destination)
+        self._index("verilog", iface_line, source, edge, target, binding.source, binding.destination)
+        severities = set()
+        severities.update(self.endpoint_flags[binding.source], self.endpoint_flags[binding.destination])
+        return {
+            "id": edge,
+            "netId": binding.binding_id,
+            "netName": binding.instance_name,
+            "sourceNode": source,
+            "sourceHandle": source_handle,
+            "targetNode": target,
+            "targetHandle": target_handle,
+            "sourceEndpoint": binding.source,
+            "targetEndpoint": binding.destination,
+            "isBus": False,
+            "busCount": 1,
+            "label": binding.interface_type,
+            "signals": [f"{binding.source} -> {binding.destination}"],
+            "connIds": [binding.binding_id],
+            "widthMapping": "FULL",
+            "mappingLabel": "",
+            "isInout": False,
+            "signalKind": "sv_interface",
+            "interfaceType": binding.interface_type,
+            "isStale": False,
+            **_flags(severities),
+            "yamlLine": yaml_line,
+            "verilogLine": verilog_line,
         }
 
     def edges(self, bundle_buses):
@@ -530,7 +621,11 @@ class _Canvas:
             else:
                 key = conn.conn_id
             groups.setdefault(key, []).append(conn)
-        return [self._edge(connections) for connections in groups.values()]
+        result = [self._edge(connections) for connections in groups.values()]
+        for binding in self.project.interface_bindings.values():
+            if binding.source in self.handles and binding.destination in self.handles:
+                result.append(self._interface_edge(binding))
+        return result
 
     def findings(self):
         results = []
@@ -581,7 +676,8 @@ def build_canvas_state(loaded: LoadedSpec, drc_report: DrcReport, *, bundle_buse
             "breadcrumb": [{"instance": top, "module": top, "sourceFile": rtl_path, "specPath": spec_path}],
         },
         "stats": {
-            "ips": len(project.instances), "modules": len(project.modules), "connections": len(project.connections),
+            "ips": len(project.instances), "modules": len(project.modules),
+            "connections": len(project.connections) + len(project.interface_bindings),
             "topPorts": len(project.top_ports), "drcErrors": drc_report.error_count, "drcWarnings": drc_report.warning_count,
         },
         "ipTree": _ip_tree(project, hierarchy), "designHierarchy": design_hierarchy,
@@ -594,6 +690,10 @@ def build_canvas_state(loaded: LoadedSpec, drc_report: DrcReport, *, bundle_buse
             for target, binding in project.concats.items()
         ],
         "savedPositions": getattr(project, "saved_positions", None) or {},
+        "regions": [
+            {"id": region["id"], "label": region["label"], "nodeIds": list(region["nodes"])}
+            for region in getattr(project, "regions", ())
+        ],
         "lineIndex": {document: {line: list(ids) for line, ids in index.items()}
                       for document, index in canvas.index.items()},
     }

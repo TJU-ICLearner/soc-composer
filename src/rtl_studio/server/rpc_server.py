@@ -23,17 +23,22 @@ from rtl_studio import __version__
 from rtl_studio.checker.drc import DrcChecker
 from rtl_studio.core.bus_connect import apply_bus_connection, plan_bus_connection
 from rtl_studio.core.connection_engine import ConnectionEngine, ConnectionValidationError
-from rtl_studio.core.models import InstanceStatus, NetType, PortDirection, WidthMapping, parse_endpoint_ref
+from rtl_studio.core.models import (
+    ConnectionStatus, InstanceStatus, NetType, PortDirection, WidthMapping, parse_endpoint_ref,
+)
 from rtl_studio.core.smart_wiring import (
     allowed_width_mappings, apply_wiring_plan, plan_bus_bundle_match,
     plan_clock_reset_broadcast, plan_exact_name_match,
 )
+from rtl_studio.core.sv_interface import connect_interface, disconnect_interface, parse_interface_port
 from rtl_studio.core.table_io import export_connection_table, import_connection_table
+from rtl_studio.generator.surgical_patch import apply_project_surgical_patch
 from rtl_studio.generator.verilator import run_verilator_lint, verilator_version
 from rtl_studio.generator.wrapper_gen import GenerationOptions, normalize_output_path
 from rtl_studio.parser.dependency import collect_source_inputs
 from rtl_studio.parser.hierarchy import analyze_hierarchy, analyze_project_hierarchy
 from rtl_studio.parser.reverse_import import reverse_import_top
+from rtl_studio.parser.sync_diff import apply_ip_sync_migrations, compute_ip_sync_diff
 
 from .protocol import build_canvas_state, instance_package, resolve_bus_groups
 from .smart_session import (
@@ -41,16 +46,18 @@ from .smart_session import (
     reverse_issues, snapshot_fingerprint, stitch_plan, validate_choices, validate_doc, validate_tie_off_literal,
 )
 from .yaml_spec import (
-    INTENTIONAL_NC_REASON, _StitchProject, _editor_name_available, connect_bus, dump_stitch_yaml, edit_layout, edit_stitch_yaml,
-    find_sub_spec, import_stitch_sources, is_legacy_text, layout_positions,
-    load_rtl_preview, load_stitch_yaml, promote_top_port, read_project_text, reconcile_wrapper,
-    rename_stitch_net, rename_top_port, render_wrapper, require_instance_port, snapshot_spec, wrapper_path,
+    INTENTIONAL_NC_REASON, _StitchProject, _editor_name_available, _wrapper_lines, connect_bus, dump_stitch_yaml,
+    edit_layout, edit_regions, edit_stitch_yaml, find_sub_spec, import_stitch_sources, is_legacy_text,
+    layout_positions, load_rtl_preview, load_stitch_yaml, normalize_regions, promote_top_port, read_project_text,
+    reconcile_wrapper, rename_stitch_net, rename_top_port, render_wrapper, require_instance_port, snapshot_spec,
+    wrapper_path,
 )
 
 _LOG = logging.getLogger(__name__)
 _ABSENT = object()
 _TIE_OFF_CONSTANT = re.compile(r"\d+'[bBdDhHoO][0-9a-fA-F_xXzZ?]+|'[01xzXZ]|\d+", re.ASCII)
 _LAYOUT_CACHE = OrderedDict()
+_BASELINE_CACHE = OrderedDict()
 _NOTIFY = ContextVar("rpc_notify", default=lambda method, params: None)
 
 
@@ -94,6 +101,32 @@ def _remember_snapshot(key, loaded, payload):
         _LAYOUT_CACHE.popitem(last=False)
 
 
+def _cache_path(path):
+    try:
+        return Path(path).resolve()
+    except OSError:
+        return Path(os.path.abspath(path))
+
+
+def _remember_baseline(path, text, loaded):
+    if path is None or loaded.rtl_path is not None:
+        return
+    key = _cache_path(path)
+    _BASELINE_CACHE[key] = (text, deepcopy(loaded))
+    _BASELINE_CACHE.move_to_end(key)
+    while len(_BASELINE_CACHE) > 8:
+        _BASELINE_CACHE.popitem(last=False)
+
+
+def _baseline_loaded(filePath, text=None):
+    path = Path(filePath).resolve() if text is None else Path(os.path.abspath(filePath))
+    original = read_project_text(path) if text is None else text
+    cached = _BASELINE_CACHE.get(_cache_path(path))
+    if cached is not None and cached[0] == original:
+        return deepcopy(cached[1]), original
+    return load_stitch_yaml(path, text_override=original), original
+
+
 def _response(loaded, text, bundle_buses, *, cache=True):
     paths = project_inputs(loaded, text)
     state = _state(loaded, bundle_buses)
@@ -103,6 +136,7 @@ def _response(loaded, text, bundle_buses, *, cache=True):
     }
     if cache and loaded.yaml_path and loaded.rtl_path is None:
         _remember_snapshot((loaded.yaml_path, bundle_buses), loaded, payload)
+        _remember_baseline(loaded.yaml_path, text, loaded)
     return payload
 
 
@@ -442,6 +476,9 @@ def _instance_edit(instance_name, new_name, params, *, preview=False):
                 positions = dict(project.saved_positions)
                 positions[name] = positions.pop(instance_name)
                 project.saved_positions = positions
+            if isinstance(project, _StitchProject) and project.regions:
+                for region in project.regions:
+                    region["nodes"] = [name if node == instance_name else node for node in region["nodes"]]
         if params is not None:
             updated = project.update_instance_parameters(name, params)
             if updated.status == InstanceStatus.ERROR:
@@ -476,6 +513,12 @@ def _remove_instance(filePath, instanceName, text=None, bundleBuses=True):
             project.saved_positions = {
                 node: position for node, position in project.saved_positions.items() if node != instanceName
             } or None
+        if isinstance(project, _StitchProject) and project.regions:
+            project.regions = [
+                {**region, "nodes": remaining}
+                for region in project.regions
+                if (remaining := [node for node in region["nodes"] if node != instanceName])
+            ]
 
     return _edit(filePath, text, bundleBuses, remove)
 
@@ -548,6 +591,225 @@ def _patch_layout(file_path, text, bundle_buses, positions, *, clear=False):
     return payload
 
 
+def _save_regions(filePath, regions, text=None, bundleBuses=True):
+    path = Path(filePath).resolve() if text is None else Path(os.path.abspath(filePath))
+    original = read_project_text(path) if text is None else text
+    if is_legacy_text(path, original):
+        raise ValueError("Subsystem regions require a YAML project")
+    key = path, bundleBuses
+    loaded, payload = _LAYOUT_CACHE.get(key, (None, None))
+    if (payload is None or payload["yamlText"] != original
+            or snapshot_fingerprint(loaded, original, project_inputs(loaded, original)) != payload["fingerprint"]):
+        loaded, _ = _loaded(path, original)
+        payload = _response(loaded, original, bundleBuses, cache=False)
+    revised, saved, end, delta = edit_regions(original, regions)
+    payload = deepcopy(payload)
+    state = payload["state"]
+    if delta and end:
+        _shift_yaml_lines(state, end, delta)
+        line_index = state["lineIndex"]["yaml"]
+        state["lineIndex"]["yaml"] = {
+            str(int(line) + delta if int(line) > end else int(line)): ids for line, ids in line_index.items()
+        }
+    region_by_node = {}
+    for region in saved:
+        for node_id in region["nodes"]:
+            region_by_node.setdefault(node_id, region["id"])
+    for node in state["nodes"]:
+        if node["id"] in region_by_node:
+            node["regionId"] = region_by_node[node["id"]]
+        else:
+            node.pop("regionId", None)
+    state["regions"] = [
+        {"id": region["id"], "label": region["label"], "nodeIds": list(region["nodes"])}
+        for region in saved
+    ]
+    if isinstance(loaded.project, _StitchProject):
+        loaded.project.regions = saved
+    cache_key = _cache_path(path)
+    cached = _BASELINE_CACHE.get(cache_key)
+    if cached is not None and cached[0] == original:
+        baseline = deepcopy(cached[1])
+        if isinstance(baseline.project, _StitchProject):
+            baseline.project.regions = deepcopy(saved)
+        _BASELINE_CACHE[cache_key] = (revised, baseline)
+    payload.update(yamlText=revised, fingerprint=snapshot_fingerprint(loaded, revised, payload["inputPaths"]))
+    _remember_snapshot(key, loaded, payload)
+    return payload
+
+
+def _binding_payload(binding):
+    return {
+        "bindingId": binding.binding_id,
+        "interfaceType": binding.interface_type,
+        "instanceName": binding.instance_name,
+        "source": binding.source,
+        "destination": binding.destination,
+        "sourceModport": binding.source_modport,
+        "destinationModport": binding.destination_modport,
+        "params": dict(binding.params),
+    }
+
+
+def _connect_interface(filePath, source, destination, text=None, instanceName="", replaceExisting=False, bundleBuses=True):
+    created = {}
+
+    def bind(project):
+        binding = connect_interface(
+            project, source, destination, instance_name=instanceName or "", replace_existing=replaceExisting,
+        )
+        created["source"] = binding.source
+        created["destination"] = binding.destination
+        return {"binding": _binding_payload(binding)}
+
+    response = _edit(filePath, text, bundleBuses, bind)
+    edge = next(
+        (item for item in response["state"]["edges"]
+         if item.get("signalKind") == "sv_interface"
+         and item["sourceEndpoint"] == created["source"]
+         and item["targetEndpoint"] == created["destination"]),
+        None,
+    )
+    if edge is not None:
+        response["binding"]["bindingId"] = edge["netId"]
+    return response
+
+
+def _sync_diff_payload(project, report):
+    modules = [
+        {
+            "module": module_name,
+            "addedPorts": list(diff.added_ports),
+            "removedPorts": list(diff.removed_ports),
+            "widthChangedPorts": list(diff.width_changed_ports),
+            "directionChangedPorts": list(diff.direction_changed_ports),
+        }
+        for module_name, diff in report.module_diffs.items()
+    ]
+    affected = {}
+    for diff in report.instance_diffs.values():
+        for row in diff.affected_connections:
+            conn = project.connections.get(row["connId"])
+            net = project.nets.get(conn.net_id) if conn is not None else None
+            enriched = {
+                **row,
+                **({"netName": net.net_name} if net is not None else {}),
+            }
+            affected[(row["connId"], row["source"], row["destination"], row["reason"])] = enriched
+    suggested = []
+    seen_renames = set()
+    if report.instance_diffs:
+        for owner, diff in report.instance_diffs.items():
+            for item in diff.suggested_renames:
+                old_ref = f"{owner}.{item['oldPort']}"
+                new_ref = f"{owner}.{item['newPort']}"
+                key = (old_ref, new_ref)
+                if key not in seen_renames:
+                    seen_renames.add(key)
+                    suggested.append({"oldPort": old_ref, "newPort": new_ref, "confidence": item["confidence"]})
+    else:
+        for diff in report.module_diffs.values():
+            for item in diff.suggested_renames:
+                key = (item["oldPort"], item["newPort"])
+                if key not in seen_renames:
+                    seen_renames.add(key)
+                    suggested.append(dict(item))
+    return {
+        "hasChanges": bool(report.has_changes),
+        "modules": modules,
+        "affectedConnections": list(affected.values()),
+        "suggestedRenames": suggested,
+        "diagnostics": list(report.diagnostics),
+    }
+
+
+def _sync_diff(filePath, text=None, bundleBuses=True, fileOverrides=None):
+    loaded, _ = _baseline_loaded(filePath, text)
+    report = compute_ip_sync_diff(loaded.project, file_overrides=fileOverrides)
+    return _sync_diff_payload(loaded.project, report)
+
+
+def _apply_sync_diff(filePath, text=None, acceptRenames=None, bundleBuses=True, fileOverrides=None):
+    renames = []
+    if acceptRenames is not None:
+        if not isinstance(acceptRenames, list):
+            raise ValueError("acceptRenames must be a list of [oldPort, newPort] pairs")
+        for item in acceptRenames:
+            if isinstance(item, dict) and isinstance(item.get("oldPort"), str) and isinstance(item.get("newPort"), str):
+                renames.append((item["oldPort"], item["newPort"]))
+            elif isinstance(item, (list, tuple)) and len(item) == 2 and all(isinstance(part, str) for part in item):
+                renames.append((item[0], item[1]))
+            else:
+                raise ValueError("Each rename entry must be a [oldPort, newPort] pair")
+
+    loaded, original = _baseline_loaded(filePath, text)
+    file_path = loaded.yaml_path
+    legacy = is_legacy_text(file_path, original)
+    before = None if legacy else snapshot_spec(loaded.project)
+    report = compute_ip_sync_diff(loaded.project, file_overrides=fileOverrides)
+    summary = apply_ip_sync_migrations(loaded.project, report, accept_renames=renames)
+    if not legacy:
+        engine = loaded.project.connection_engine
+        removed_conns = 0
+        for conn in list(loaded.project.connections.values()):
+            if conn.status == ConnectionStatus.STALE:
+                verdict = engine.validate(
+                    conn.source, conn.destination, conn.width_mapping, conn.mapping_msb, conn.mapping_lsb,
+                    conn.mapping_custom, invert=conn.invert, ignore_connection_id=conn.conn_id,
+                )
+                if verdict.error_code in ("UNKNOWN_ENDPOINT", "DIRECTION_MISMATCH"):
+                    engine.disconnect(conn.conn_id)
+                    removed_conns += 1
+        if removed_conns:
+            summary["removed_connections"] = removed_conns
+    revised = edit_stitch_yaml(loaded, original, before)
+    if fileOverrides:
+        code = render_wrapper(loaded.project)
+        loaded.wrapper_code = code
+        loaded.verilog_line_map = _wrapper_lines(loaded.project, code)
+        return {**_response(loaded, revised, bundleBuses, cache=False), "summary": summary}
+    current = load_stitch_yaml(file_path, text_override=revised)
+    return {**_response(current, revised, bundleBuses), "summary": summary}
+
+
+def _surgical_patch(filePath, originalRtl, text=None, oldText=None, bundleBuses=True):
+    if not isinstance(originalRtl, str) or not originalRtl.strip():
+        raise ValueError("originalRtl must be a nonempty RTL string")
+    new_loaded, _ = _loaded(filePath, text)
+    new_project = new_loaded.project
+    if oldText is not None:
+        old_project = _loaded(filePath, oldText)[0].project
+    else:
+        output = wrapper_path(new_project)
+        files = [path for path in new_project.ordered_rtl_files() if Path(path) != output]
+        includes = list(dict.fromkeys([str(output.parent), str(new_project.path.parent), *new_project.settings.include_paths]))
+        with tempfile.TemporaryDirectory(prefix="soc-composer-patch-") as directory:
+            wrapper = Path(directory) / output.name
+            wrapper.write_text(originalRtl, encoding="utf-8")
+            old_project, _ = reverse_import_top(
+                [*files, wrapper], new_project.settings.top_module_name,
+                include_paths=includes, defines=new_project.settings.defines,
+            )
+    result = apply_project_surgical_patch(originalRtl, old_project, new_project)
+    return {
+        "ok": result.ok,
+        "patchedText": result.patched_text,
+        "unifiedDiff": result.unified_diff,
+        "hunks": [
+            {
+                "startLine": hunk.start_line,
+                "endLine": hunk.end_line,
+                "before": hunk.before,
+                "after": hunk.after,
+                "description": hunk.description,
+            }
+            for hunk in result.hunks
+        ],
+        "unpatchableReasons": list(result.unpatchable_reasons),
+        "preservedCommentCount": result.preserved_comment_count,
+    }
+
+
 def _connect_bus_groups(filePath, sourceGroup, targetGroup, text=None, replaceExisting=False, bundleBuses=True):
     def connect(project):
         source_pins, target_pins = resolve_bus_groups(project, sourceGroup, targetGroup)
@@ -617,6 +879,13 @@ def _connect(filePath, source, target, text=None, isBus=False, widthMapping=None
             if not connect_bus(project, source, target, replace_existing=replaceExisting):
                 raise ValueError(f"No new compatible bus connections for {source!r} and {target!r}")
             return {"needsWidthMapping": False}
+        src_port = project.get_endpoint(source)
+        dst_port = project.get_endpoint(target)
+        if (src_port is not None and parse_interface_port(src_port) is not None) or (
+            dst_port is not None and parse_interface_port(dst_port) is not None
+        ):
+            binding = connect_interface(project, source, target, replace_existing=replaceExisting)
+            return {"needsWidthMapping": False, "binding": _binding_payload(binding)}
         return _connect_pin(project, source, target, widthMapping, msb, lsb, customPad, replaceExisting)
 
     return _edit(filePath, text, bundleBuses, connect)
@@ -627,9 +896,15 @@ def _disconnect(filePath, text=None, connIds=None, endpoint=None, bundleBuses=Tr
         engine = project.connection_engine
         with project.transaction("Disconnect"):
             for conn_id in connIds or ():
-                engine.disconnect(conn_id)
+                if conn_id in project.interface_bindings:
+                    disconnect_interface(project, conn_id)
+                else:
+                    engine.disconnect(conn_id)
             if endpoint:
                 engine.disconnect_endpoint(endpoint)
+                for binding_id, binding in list(project.interface_bindings.items()):
+                    if endpoint in (binding.source, binding.destination):
+                        disconnect_interface(project, binding_id)
 
     return _edit(filePath, text, bundleBuses, disconnect)
 
@@ -945,9 +1220,14 @@ _METHODS = {
     "project.renameNet": _rename_net,
     "project.saveLayout": _save_layout,
     "project.clearLayout": _clear_layout,
+    "project.saveRegions": _save_regions,
     "project.connectBus": _connect_bus_groups,
+    "project.connectInterface": _connect_interface,
     "project.connect": _connect,
     "project.disconnect": _disconnect,
+    "project.syncDiff": _sync_diff,
+    "project.applySyncDiff": _apply_sync_diff,
+    "project.surgicalPatch": _surgical_patch,
     "project.toggleInvert": _toggle_invert,
     "project.setConcat": _set_concat,
     "project.setTieOff": _set_tie_off,

@@ -3,5 +3,6 @@
   "command.openSmart": "Open with SoC Composer",
   "command.addTargets": "Add to Current Canvas",
   "command.saveDraft": "Save Draft as .soc.yaml",
-  "command.previewWrapper": "Preview RTL Wrapper"
+  "command.previewWrapper": "Preview RTL Wrapper",
+  "command.syncIpDiff": "Check IP Upgrade Diff"
 }

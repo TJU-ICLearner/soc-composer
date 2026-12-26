@@ -257,6 +257,11 @@ export function activate(context: vscode.ExtensionContext): void {
       await canvas.mutate("project.smartConnect", {});
     }
   });
+  register("socComposer.syncIpDiff", async () => {
+    if (canvas.projectPath || await openCanvas()) {
+      await canvas.checkIpSyncDiff();
+    }
+  });
   register("socComposer.exportTable", async () => {
     if (canvas.projectPath || await openCanvas()) await canvas.exportTable();
   });

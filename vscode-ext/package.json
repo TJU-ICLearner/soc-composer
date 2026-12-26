@@ -2,7 +2,7 @@
   "name": "soc-composer",
   "displayName": "SoC Composer",
   "description": "Visual IP/SoC Integration & RTL Co-Debugging Workbench for VS Code",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "publisher": "tju-iclearner",
   "license": "MIT",
   "engines": {
@@ -65,6 +65,7 @@
       { "command": "socComposer.popHierarchy", "title": "Return to Parent Level", "category": "SoC Composer", "icon": "$(arrow-left)" },
       { "command": "socComposer.reverseImportTop", "title": "Reverse-Import Existing Top Wrapper...", "category": "SoC Composer" },
       { "command": "socComposer.smartConnect", "title": "Smart Auto-Connect", "category": "SoC Composer" },
+      { "command": "socComposer.syncIpDiff", "title": "%command.syncIpDiff%", "category": "SoC Composer" },
       { "command": "socComposer.exportTable", "title": "Export Connection Table (CSV / YAML / JSON)", "category": "SoC Composer" },
       { "command": "socComposer.importTable", "title": "Import Connection Table (CSV / YAML / JSON)", "category": "SoC Composer" },
       { "command": "socComposer.exportDiagramSvg", "title": "Export Schematic as SVG", "category": "SoC Composer" },

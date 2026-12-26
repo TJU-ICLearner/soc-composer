@@ -27,6 +27,7 @@ from rtl_studio.core.project import Project
 from rtl_studio.core.smart_wiring import (
     CLOCK_PATTERNS, RESET_PATTERNS, apply_wiring_plan, detect_bus_groups, plan_bus_bundle_match,
 )
+from rtl_studio.core.sv_interface import connect_interface
 from rtl_studio.generator.wrapper_gen import (
     GenerationOptions, WrapperGenerator, _WrapperLayout, normalize_output_path,
 )
@@ -89,6 +90,31 @@ class _StitchProject(_EditorProject):
         self.document_includes: list[str] = []
         self.document_defines: list[str] = []
         self.saved_positions: dict[str, dict[str, float]] | None = None
+        self.regions: list[dict] = []
+
+
+def normalize_regions(regions):
+    if not isinstance(regions, list):
+        raise ValueError("Regions must be a list")
+    result = []
+    seen_ids = set()
+    for entry in regions:
+        if not isinstance(entry, dict):
+            raise ValueError("Each region must be a mapping")
+        region_id = entry.get("id")
+        label = entry.get("label")
+        raw_nodes = entry.get("nodes") if "nodes" in entry else entry.get("nodeIds")
+        if not isinstance(region_id, str) or not region_id.strip():
+            raise ValueError("Each region must have a nonempty string id")
+        if region_id in seen_ids:
+            raise ValueError(f"Duplicate region id: {region_id!r}")
+        if not isinstance(label, str) or not label.strip():
+            raise ValueError(f"Region {region_id!r} must have a nonempty string label")
+        if not isinstance(raw_nodes, list) or any(not isinstance(node, str) or not node.strip() for node in raw_nodes):
+            raise ValueError(f"Region {region_id!r} nodes must be a list of nonempty strings")
+        seen_ids.add(region_id)
+        result.append({"id": region_id, "label": label, "nodes": list(dict.fromkeys(raw_nodes))})
+    return result
 
 
 def layout_positions(positions, *, from_yaml=False):
@@ -656,6 +682,9 @@ def _stabilize_ids(project):
         connection.conn_id = _identity("conn_", connection.source, connection.destination)
         connection.net_id = net_ids[connection.net_id]
     project.connections = {conn.conn_id: conn for conn in project.connections.values()}
+    for binding in project.interface_bindings.values():
+        binding.binding_id = _identity("iface_", binding.source, binding.destination)
+    project.interface_bindings = {binding.binding_id: binding for binding in project.interface_bindings.values()}
 
 
 def require_instance_port(project, endpoint, direction):
@@ -710,6 +739,8 @@ def _load_yaml(text, path):
         project.saved_positions = layout_positions(
             {key: node.plain() for key, node in doc.map("layout").items()}, from_yaml=True,
         )
+    if "regions" in doc.root:
+        project.regions = normalize_regions([_mapping(node) for node in doc.sequence("regions")])
     lines = {"top": doc.root.get("top", _Node(None, 1, 1)).line}
     packages = {}
     diagnostics = []
@@ -778,6 +809,32 @@ def _load_yaml(text, path):
                     lines["tie:" + entry["tie"].split("=", 1)[0].strip()] = node.line
             except (KeyError, TypeError, ValueError) as error:
                 raise ValueError(f"Line {node.line}: {error}") from error
+        for node in doc.sequence("interfaces"):
+            row = _mapping(node)
+            try:
+                binding = connect_interface(
+                    project, row["source"], row["destination"], instance_name=row.get("name", ""),
+                )
+                if row.get("type") and row["type"] != binding.interface_type:
+                    raise ValueError(
+                        f"Interface type {row['type']!r} does not match resolved type {binding.interface_type!r}"
+                    )
+                if "source_modport" in row and row["source_modport"] != binding.source_modport:
+                    raise ValueError(
+                        f"source_modport {row['source_modport']!r} does not match {binding.source_modport!r}"
+                    )
+                if "destination_modport" in row and row["destination_modport"] != binding.destination_modport:
+                    raise ValueError(
+                        f"destination_modport {row['destination_modport']!r} does not match {binding.destination_modport!r}"
+                    )
+                if raw_params := row.get("params"):
+                    if not isinstance(raw_params, dict):
+                        raise ValueError("Interface params must be a mapping")
+                    binding.params = {str(key): str(value) for key, value in raw_params.items()}
+                lines[f"interface:{binding.source}->{binding.destination}"] = node.line
+                lines[f"interface:{binding.instance_name}"] = node.line
+            except (KeyError, TypeError, ValueError, ConnectionValidationError) as error:
+                raise ValueError(f"Line {node.line}: {error}") from error
         for node in doc.sequence("concats"):
             try:
                 row = _mapping(node)
@@ -805,6 +862,9 @@ def _load_yaml(text, path):
         line = lines[f"conn:{conn.source}->{conn.destination}"]
         lines[f"conn:{conn.conn_id}"] = line
         lines.setdefault(f"net:{project.nets[conn.net_id].net_name}", line)
+    for binding in project.interface_bindings.values():
+        if line := lines.get(f"interface:{binding.source}->{binding.destination}"):
+            lines[f"interface:{binding.binding_id}"] = line
     return project, lines, list(dict.fromkeys(diagnostics))
 
 
@@ -930,6 +990,7 @@ def _wrapper_lines(project, code):
     lines = {}
     instance = ""
     nets = {}
+    iface_names = {binding.instance_name for binding in project.interface_bindings.values()}
     _, named = _wrapper_net_names(project, project.settings.wrapper_language)
     for number, raw in enumerate(code.splitlines(), 1):
         line = raw.strip()
@@ -940,6 +1001,9 @@ def _wrapper_lines(project, code):
             lines[f"port:TOP:{declaration[1]}"] = number
         elif declaration := re.fullmatch(rf"(?:wire|logic)\s+(?:.*\s+)?({_WRAPPER_IDENTIFIER});", line):
             nets[declaration[1]] = number
+        elif iface_names and (iface := re.fullmatch(rf"(?:{_WRAPPER_IDENTIFIER}|\))\s+({_WRAPPER_IDENTIFIER})\s*\(\)\s*;", line)):
+            if iface[1] in iface_names:
+                lines[f"interface:{iface[1]}"] = number
         elif assignment := re.match(rf"assign ({_WRAPPER_IDENTIFIER})\s*=", line):
             lines[f"assignment:{assignment[1]}"] = number
             if f"TOP:{assignment[1]}" in project.concats:
@@ -960,6 +1024,10 @@ def _wrapper_lines(project, code):
         number = nets.get(alias) or lines.get(f"top_port:{alias}")
         if number:
             lines[f"net:{net.net_name}"] = number
+    for binding in project.interface_bindings.values():
+        if f"interface:{binding.instance_name}" not in lines:
+            if number := lines.get(f"top_port:{binding.instance_name}"):
+                lines[f"interface:{binding.instance_name}"] = number
     return lines
 
 
@@ -1241,6 +1309,18 @@ def _sections(project, base):
         "ips": ips,
         "top_ports": {port.port_name: _port_row(port) for port in project.top_ports.values()},
         "connect": _connect_rows(project),
+        "interfaces": {
+            (binding.source, binding.destination): {
+                "type": binding.interface_type,
+                "name": binding.instance_name,
+                "source": binding.source,
+                "destination": binding.destination,
+                "source_modport": binding.source_modport,
+                "destination_modport": binding.destination_modport,
+                **({"params": dict(binding.params)} if binding.params else {}),
+            }
+            for binding in project.interface_bindings.values()
+        } or None,
         "concats": {
             target: {"target": target, "sources": binding.sources,
                      **({"comment": binding.comment} if binding.comment else {})}
@@ -1261,6 +1341,10 @@ def _sections(project, base):
             },
         },
         "layout": getattr(project, "saved_positions", None),
+        "regions": {
+            region["id"]: {"id": region["id"], "label": region["label"], "nodes": list(region["nodes"])}
+            for region in getattr(project, "regions", ())
+        } or None,
     }
 
 
@@ -1330,7 +1414,12 @@ def _render_entries(section, entries):
         for row in rows:
             for index, (key, value) in enumerate(row.items()):
                 prefix = "  - " if index == 0 else "    "
-                yield f"{prefix}{key}: {_scalar(value, rule=section == 'connect' and index == 0)}"
+                if isinstance(value, dict):
+                    yield f"{prefix}{key}:"
+                    for sub_key, sub_value in value.items():
+                        yield f"      {_scalar(sub_key)}: {_scalar(sub_value)}"
+                else:
+                    yield f"{prefix}{key}: {_scalar(value, rule=section == 'connect' and index == 0)}"
 
 
 def _render_section(section, entries):
@@ -1394,6 +1483,13 @@ def _original_entries(doc, section, loaded, original):
     elif section == "concats":
         for node in doc.sequence(section):
             yield node, [node.value["target"].plain()]
+    elif section == "interfaces":
+        for node in doc.sequence(section):
+            row = node.plain()
+            yield node, [(row["source"], row["destination"])]
+    elif section == "regions":
+        for node in doc.sequence(section):
+            yield node, [node.plain()["id"]]
     elif section == "connect":
         by_line = {}
         for key in original:
@@ -1435,6 +1531,28 @@ def edit_layout(text, positions, *, clear=False):
     newline = "\r\n" if "\r\n" in text else "\n"
     start, end = (header.line - 1, header.end) if header else (len(doc.rows), len(doc.rows))
     rows = _render_section("layout", updated) if updated else []
+    if header:
+        rows = _preserve_comments(doc.rows[start:end], rows)
+    elif start:
+        rows.insert(0, "")
+    if rows and start and not doc.rows[start - 1].endswith(("\n", "\r")):
+        doc.rows[start - 1] += newline
+    doc.rows[start:end] = [line + newline for line in rows]
+    return "".join(doc.rows), updated, end, len(rows) - (end - start)
+
+
+def edit_regions(text, regions):
+    """Return a YAML regions patch and the source-line range it replaces."""
+    doc = _Document(text)
+    header = doc.root.get("regions")
+    current = normalize_regions([_mapping(node) for node in doc.sequence("regions")]) if header else []
+    updated = normalize_regions(regions)
+    if (not updated and header is None) or updated == current:
+        return text, updated, len(doc.rows), 0
+    newline = "\r\n" if "\r\n" in text else "\n"
+    start, end = (header.line - 1, header.end) if header else (len(doc.rows), len(doc.rows))
+    entries = {region["id"]: region for region in updated}
+    rows = _render_section("regions", entries) if entries else []
     if header:
         rows = _preserve_comments(doc.rows[start:end], rows)
     elif start:

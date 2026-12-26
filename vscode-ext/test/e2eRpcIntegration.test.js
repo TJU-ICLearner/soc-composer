@@ -678,3 +678,149 @@ test("v2.1 cross-stack capabilities, zero-disk-pollution Smart Open, stitch plan
   assert.equal(multiIpLint.exitCode, 0, multiIpLint.stderr);
   assert.equal(multiIpLint.passed, true, multiIpLint.stderr);
 });
+
+test("v2.3.0 RPCs support SV interfaces, CDC/regions, IP sync diff migration, and surgical patch", { timeout: 90_000 }, async (t) => {
+  const workspace = await mkdtemp(join(tmpdir(), "soc-composer-v23-rpc-"));
+  let backendLog = "";
+  const rpc = new RpcClient({ cwd: workspace, pythonPath: python, log: (line) => { backendLog += line; } });
+  t.after(async () => {
+    rpc.dispose();
+    await rm(workspace, { recursive: true, force: true });
+    if (backendLog) t.diagnostic(backendLog);
+  });
+
+  // 1. SV Interface connectInterface + Verilator lint
+  const ifaceRtl = join(workspace, "iface.sv");
+  await writeFile(ifaceRtl, [
+    "interface apb_if;",
+    "  logic [7:0] req, rsp;",
+    "  modport master (output req, input rsp);",
+    "  modport slave (input req, output rsp);",
+    "endinterface",
+    "module apb_m (input logic [7:0] a, output logic [7:0] b, apb_if.master m);",
+    "  assign m.req = a; assign b = m.rsp;",
+    "endmodule",
+    "module apb_s (apb_if.slave s);",
+    "  assign s.rsp = s.req + 8'd1;",
+    "endmodule",
+    "",
+  ].join("\n"));
+  const ifaceSpec = join(workspace, "iface_top.soc.yaml");
+  await writeFile(ifaceSpec, [
+    "top: iface_top",
+    "language: sv",
+    "ips:",
+    "  u_m: {from: iface.sv, top: apb_m}",
+    "  u_s: {from: iface.sv, top: apb_s}",
+    "top_ports:",
+    "  - {name: a, dir: INPUT, width: 8}",
+    "  - {name: b, dir: OUTPUT, width: 8}",
+    "connect:",
+    "  - pin: TOP:a -> u_m.a",
+    "  - pin: u_m.b -> TOP:b",
+    "",
+  ].join("\n"));
+  const ifaceRes = await rpc.request("project.connectInterface", {
+    filePath: ifaceSpec, source: "u_m.m", destination: "u_s.s",
+  });
+  assert.equal(ifaceRes.binding.interfaceType, "apb_if");
+  assert.ok(ifaceRes.state.edges.some((edge) => edge.signalKind === "sv_interface" && edge.interfaceType === "apb_if"));
+  const ifaceLint = await rpc.request("project.runVerilator", { filePath: ifaceSpec, text: ifaceRes.yamlText });
+  assert.equal(ifaceLint.passed, true, ifaceLint.stderr);
+
+  // 2. Dual-clock CDC edges + layout-only saveRegions
+  const cdcRtl = join(workspace, "cdc.sv");
+  await writeFile(cdcRtl, [
+    "module fast_tx (input logic aclk, output logic data_o);",
+    "  assign data_o = aclk;",
+    "endmodule",
+    "module slow_rx (input logic sys_clk, input logic data_i, output logic out_o);",
+    "  assign out_o = sys_clk ^ data_i;",
+    "endmodule",
+    "",
+  ].join("\n"));
+  const cdcSpec = join(workspace, "cdc_top.soc.yaml");
+  await writeFile(cdcSpec, [
+    "top: cdc_top",
+    "language: sv",
+    "ips:",
+    "  u_tx: {from: cdc.sv, top: fast_tx}",
+    "  u_rx: {from: cdc.sv, top: slow_rx}",
+    "top_ports:",
+    "  - {name: clk_fast, dir: INPUT, width: 1}",
+    "  - {name: clk_slow, dir: INPUT, width: 1}",
+    "  - {name: out_o, dir: OUTPUT, width: 1}",
+    "connect:",
+    "  - clk: TOP:clk_fast -> u_tx.aclk",
+    "  - clk: TOP:clk_slow -> u_rx.sys_clk",
+    "  - pin: u_tx.data_o -> u_rx.data_i",
+    "  - pin: u_rx.out_o -> TOP:out_o",
+    "",
+  ].join("\n"));
+  const cdcLoaded = await rpc.request("project.load", { filePath: cdcSpec });
+  assert.deepEqual(cdcLoaded.state.nodes.find((n) => n.id === "u_tx").clockDomains, ["clk_fast"]);
+  assert.deepEqual(cdcLoaded.state.nodes.find((n) => n.id === "u_rx").clockDomains, ["clk_slow"]);
+  const cdcEdge = cdcLoaded.state.edges.find((e) => e.sourceEndpoint === "u_tx.data_o");
+  assert.equal(cdcEdge.cdcCrossing.sourceDomain, "clk_fast");
+  assert.equal(cdcEdge.cdcCrossing.targetDomain, "clk_slow");
+
+  const withRegions = await rpc.request("project.saveRegions", {
+    filePath: cdcSpec,
+    text: cdcLoaded.yamlText,
+    regions: [{ id: "r_io", label: "CDC Cluster", nodeIds: ["u_tx", "u_rx"] }],
+  });
+  assert.equal(withRegions.state.wrapperCode, cdcLoaded.state.wrapperCode);
+  assert.deepEqual(withRegions.state.regions, [{ id: "r_io", label: "CDC Cluster", nodeIds: ["u_tx", "u_rx"] }]);
+  assert.equal(withRegions.state.nodes.find((n) => n.id === "u_tx").regionId, "r_io");
+
+  // 3. IP syncDiff + applySyncDiff migration
+  const ipRtl = join(workspace, "uart_ip.sv");
+  await writeFile(ipRtl, "module uart_ip(input logic [7:0] data, output logic tx_en); assign tx_en = ^data; endmodule\n");
+  const syncSpec = join(workspace, "sync_top.soc.yaml");
+  await writeFile(syncSpec, [
+    "top: sync_top",
+    "language: sv",
+    "ips:",
+    "  u_uart: {from: uart_ip.sv, top: uart_ip}",
+    "top_ports:",
+    "  - {name: data, dir: INPUT, width: 8}",
+    "  - {name: tx, dir: OUTPUT, width: 1}",
+    "connect:",
+    "  - pin: TOP:data -> u_uart.data",
+    "  - pin: u_uart.tx_en -> TOP:tx",
+    "",
+  ].join("\n"));
+  const syncLoaded = await rpc.request("project.load", { filePath: syncSpec });
+  await writeFile(ipRtl, "module uart_ip(input logic [7:0] data, output logic tx_valid); assign tx_valid = ^data; endmodule\n");
+  const diff = await rpc.request("project.syncDiff", { filePath: syncSpec, text: syncLoaded.yamlText });
+  assert.equal(diff.hasChanges, true);
+  assert.ok(diff.suggestedRenames.some((r) => r.oldPort === "u_uart.tx_en" && r.newPort === "u_uart.tx_valid"));
+  const migrated = await rpc.request("project.applySyncDiff", {
+    filePath: syncSpec,
+    text: syncLoaded.yamlText,
+    acceptRenames: [["u_uart.tx_en", "u_uart.tx_valid"]],
+  });
+  assert.equal(migrated.summary.renamed_connections, 1);
+  assert.match(migrated.yamlText, /u_uart\.tx_valid -> TOP:tx/);
+
+  // 4. Surgical patch preserves handwritten comments
+  const handwritten = [
+    "// Keep this custom header comment",
+    "module sync_top (input logic [7:0] data, output logic tx);",
+    "  // Keep instance comment",
+    "  uart_ip u_uart (.data(data), .tx_valid(tx));",
+    "endmodule",
+    "",
+  ].join("\n");
+  const tiedText = migrated.yamlText.replace("  - pin: TOP:data -> u_uart.data\n", "  - tie: u_uart.data = 8'h5A\n");
+  const patched = await rpc.request("project.surgicalPatch", {
+    filePath: syncSpec,
+    text: tiedText,
+    oldText: migrated.yamlText,
+    originalRtl: handwritten,
+  });
+  assert.equal(patched.ok, true);
+  assert.match(patched.patchedText, /\/\/ Keep this custom header comment/);
+  assert.match(patched.patchedText, /\.data\(8'h5A\)/);
+  assert.ok(patched.hunks.length >= 1);
+});

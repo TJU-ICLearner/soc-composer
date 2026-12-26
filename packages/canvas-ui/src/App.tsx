@@ -299,6 +299,10 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
             setFeedback((previous) => ({ ...previous, syncDiff: {} }));
           } else if (current && !message.ctx) break;
           setSyncDiff(message.diff);
+          if (!requestId) {
+            closePopovers();
+            setSyncDiffOpen(true);
+          }
           break;
         }
         case 'stitchPlan':

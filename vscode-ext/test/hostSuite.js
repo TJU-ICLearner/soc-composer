@@ -10,6 +10,7 @@ const commands = [
   "socComposer.switchProject",
   "socComposer.exportTable",
   "socComposer.importTable",
+  "socComposer.syncIpDiff",
 ];
 
 async function run() {

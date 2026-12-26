@@ -137,10 +137,13 @@ test("contributes localized Open with SoC Composer and Add to Current Canvas men
   const pkg = require("../package.json");
   const nlsEn = require("../package.nls.json");
   const nlsZh = require("../package.nls.zh-cn.json");
-  assert.equal(pkg.version, "2.2.0");
+  assert.equal(pkg.version, "2.3.0");
   assert.equal(pkg.contributes.commands.find(({ command }) => command === "socComposer.setupBackend").title, "%command.setupBackend%");
+  assert.equal(pkg.contributes.commands.find(({ command }) => command === "socComposer.syncIpDiff").title, "%command.syncIpDiff%");
   assert.equal(nlsEn["command.setupBackend"], "Setup / Repair Python Backend");
   assert.equal(nlsZh["command.setupBackend"], "安装 / 修复 Python 后端");
+  assert.equal(nlsEn["command.syncIpDiff"], "Check IP Upgrade Diff");
+  assert.equal(nlsZh["command.syncIpDiff"], "检查 IP 升级差异");
   assert.equal(nlsEn["command.openSmart"], "Open with SoC Composer");
   assert.equal(nlsEn["command.addTargets"], "Add to Current Canvas");
   assert.equal(nlsZh["command.openSmart"], "用 SoC Composer 打开");
@@ -179,7 +182,7 @@ test("automatic recovery invokes the setup command with cancellable progress and
   const [options] = setup.mock.calls[0].arguments;
   assert.equal(options.extensionPath, context.extensionUri.fsPath);
   assert.equal(options.globalStoragePath, context.globalStorageUri.fsPath);
-  assert.equal(options.extVersion, "2.2.0");
+  assert.equal(options.extVersion, "2.3.0");
   assert.equal(options.forceReinstall, false);
   assert.equal(options.token, cancellation.token);
 });

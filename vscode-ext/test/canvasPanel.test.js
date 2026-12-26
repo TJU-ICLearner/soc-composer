@@ -1019,3 +1019,133 @@ test("v2.1 Webview IPC handles planStitch, applyStitch, previewInstance, cancelO
   assert.equal(posts.findLast((m) => m.type === "operationResult").ok, true);
   assert.equal(posts.findLast((m) => m.type === "state").state.wrapperCode, updatedCode);
 });
+
+test("v2.3.0 webview messages route syncDiff, saveRegions (layout-only), and SV interface connect cleanly", async (t) => {
+  const directory = await realpath(await mkdtemp(join(tmpdir(), "soc-composer-v23-panel-")));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const yamlPath = join(directory, "top.soc.yaml");
+  const wrapperPath = join(directory, "top.sv");
+  const original = "top: top\nlanguage: sv\n";
+  const withRegions = `${original}regions:\n  - id: r1\n    label: Core\n    nodes: [u_m, u_s]\n`;
+  const withIface = `${withRegions}interfaces:\n  - type: apb_if\n    name: u_apb_if_0\n    source: u_m.m_apb\n    destination: u_s.s_apb\n`;
+  const migratedYaml = `${withIface}# migrated\n`;
+  const baseWrapper = "module top; endmodule\n";
+  const ifaceWrapper = "module top; apb_if u_apb_if_0 (); endmodule\n";
+  const migratedWrapper = "module top; /* migrated */ endmodule\n";
+  await writeFile(yamlPath, original);
+  await writeFile(wrapperPath, baseWrapper);
+
+  const posts = [];
+  const calls = [];
+  mockWorkbench();
+  const makeState = (yamlText, wrapperCode, regions = []) => ({
+    yamlText,
+    inputPaths: [],
+    fingerprint: `fp-${yamlText.length}`,
+    lossless: true,
+    issues: [],
+    state: {
+      protocolVersion: 2,
+      topModule: "top",
+      language: "sv",
+      yamlPath,
+      wrapperPath,
+      wrapperCode,
+      stats: { ips: 2, modules: 2, connections: 0, topPorts: 0, drcErrors: 0, drcWarnings: 0 },
+      ipTree: [],
+      regions,
+      nodes: [
+        {
+          id: "u_m", kind: "ip", title: "u_m", subtitle: "apb_m", params: {}, yamlLine: 1, verilogLine: 1,
+          sourceFile: "", sourceLine: null, hasError: false, hasWarning: false,
+          busGroups: [{
+            id: "u_m.m_apb", label: "m_apb", protocol: "", side: "right", count: 1,
+            pins: [{
+              endpoint: "u_m.m_apb", portName: "m_apb", direction: "INOUT", width: null, range: "",
+              connected: false, tieOff: "", stale: false, hasError: false, hasWarning: false,
+              yamlLine: 1, verilogLine: 1, signalKind: "sv_interface",
+            }],
+          }],
+        },
+        {
+          id: "u_s", kind: "ip", title: "u_s", subtitle: "apb_s", params: {}, yamlLine: 1, verilogLine: 1,
+          sourceFile: "", sourceLine: null, hasError: false, hasWarning: false,
+          busGroups: [{
+            id: "u_s.s_apb", label: "s_apb", protocol: "", side: "left", count: 1,
+            pins: [{
+              endpoint: "u_s.s_apb", portName: "s_apb", direction: "INOUT", width: null, range: "",
+              connected: false, tieOff: "", stale: false, hasError: false, hasWarning: false,
+              yamlLine: 1, verilogLine: 1, signalKind: "sv_interface",
+            }],
+          }],
+        },
+      ],
+      edges: [],
+      drcFindings: [],
+      lineIndex: { yaml: {}, verilog: {} },
+    },
+  });
+
+  const panel = new CanvasPanel(vscode.Uri.file(directory), { setLanguage() {}, setProject() {} },
+    { clear() {}, update() {} }, { appendLine() {} }, () => {});
+  t.after(() => panel.dispose());
+  panel.view.open = async () => {};
+  panel.view.post = (message) => posts.push(message);
+  panel.view.setTitle = () => {};
+  panel.client = () => ({
+    async request(method, params) {
+      calls.push([method, params]);
+      if (method === "project.saveRegions") return makeState(withRegions, "SHOULD_NOT_BE_WRITTEN", params.regions);
+      if (method === "project.connectInterface") {
+        return { ...makeState(withIface, ifaceWrapper, [{ id: "r1", label: "Core", nodeIds: ["u_m", "u_s"] }]), binding: { interfaceType: "apb_if" } };
+      }
+      if (method === "project.syncDiff") {
+        return {
+          hasChanges: true,
+          modules: [{ module: "apb_m", addedPorts: [], removedPorts: [], widthChangedPorts: [] }],
+          affectedConnections: [],
+          suggestedRenames: [{ oldPort: "u_m.old_p", newPort: "u_m.new_p", confidence: 0.9 }],
+        };
+      }
+      if (method === "project.applySyncDiff") {
+        return { ...makeState(migratedYaml, migratedWrapper), summary: { renamed_connections: 1 } };
+      }
+      return makeState(params.text, baseWrapper);
+    },
+  });
+
+  await panel.open(vscode.Uri.file(yamlPath));
+  panel.receive({ type: "ready", api: 1 });
+  const ctx0 = posts.findLast((m) => m.type === "state").ctx;
+
+  // 1. saveRegions is layout-only: YAML updated, RTL wrapper untouched on disk!
+  panel.receive({ type: "saveRegions", ctx: ctx0, requestId: "req-reg", regions: [{ id: "r1", label: "Core", nodeIds: ["u_m", "u_s"] }] });
+  await wait(30);
+  assert.equal(calls.at(-1)[0], "project.saveRegions");
+  assert.equal(await readFile(wrapperPath, "utf8"), baseWrapper);
+  assert.equal(await readFile(yamlPath, "utf8"), withRegions);
+
+  // 2. connect between sv_interface pins routes to project.connectInterface!
+  const ctx1 = posts.findLast((m) => m.type === "state").ctx;
+  panel.receive({ type: "connect", ctx: ctx1, requestId: "req-if", source: "u_m.m_apb", target: "u_s.s_apb" });
+  await wait(30);
+  assert.equal(calls.at(-1)[0], "project.connectInterface");
+  assert.equal(calls.at(-1)[1].destination, "u_s.s_apb");
+  assert.equal(await readFile(wrapperPath, "utf8"), ifaceWrapper);
+
+  // 3. requestSyncDiff posts syncDiffResult with ctx + requestId + diff
+  const ctx2 = posts.findLast((m) => m.type === "state").ctx;
+  panel.receive({ type: "requestSyncDiff", ctx: ctx2, requestId: "req-diff" });
+  await wait(30);
+  const diffMsg = posts.find((m) => m.type === "syncDiffResult");
+  assert.equal(diffMsg.requestId, "req-diff");
+  assert.deepEqual(diffMsg.ctx, ctx2);
+  assert.equal(diffMsg.diff.hasChanges, true);
+
+  // 4. applySyncDiff refreshes RTL wrapper and Canvas state
+  panel.receive({ type: "applySyncDiff", ctx: ctx2, requestId: "req-apply-diff", acceptRenames: [["u_m.old_p", "u_m.new_p"]] });
+  await wait(30);
+  assert.equal(calls.at(-1)[0], "project.applySyncDiff");
+  assert.deepEqual(calls.at(-1)[1].acceptRenames, [["u_m.old_p", "u_m.new_p"]]);
+  assert.equal(await readFile(wrapperPath, "utf8"), migratedWrapper);
+});

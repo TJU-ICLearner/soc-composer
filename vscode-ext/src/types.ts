@@ -2,10 +2,72 @@ export type Language = 'en' | 'zh';
 export type FileKind = 'yaml' | 'verilog';
 export type CanvasTheme = 'light' | 'dark';
 export type ThemeSetting = 'auto' | CanvasTheme;
-export type SignalKind = 'clock' | 'reset' | 'bus_ctrl' | 'bus_data' | 'irq' | 'inout' | 'signal';
+export type SignalKind = 'clock' | 'reset' | 'bus_ctrl' | 'bus_data' | 'irq' | 'inout' | 'sv_interface' | 'signal';
 export type TableFormat = 'csv' | 'yaml' | 'json';
 export type DiagramFormat = 'svg' | 'png';
 type LayoutPositions = Record<string, { x: number; y: number }>;
+
+export interface CanvasRegion {
+  id: string;
+  label: string;
+  nodeIds: string[];
+  color?: string;
+}
+
+export interface SyncPort {
+  portName: string;
+  direction: 'INPUT' | 'OUTPUT' | 'INOUT';
+  width: number | null;
+  range: string;
+}
+
+export interface SyncRename {
+  oldPort: string;
+  newPort: string;
+  confidence?: number;
+}
+
+export interface IpSyncDiffPayload {
+  hasChanges: boolean;
+  modules: {
+    module: string;
+    addedPorts: SyncPort[];
+    removedPorts: SyncPort[];
+    widthChangedPorts: { portName: string; oldWidth: number | null; newWidth: number | null; oldRange?: string; newRange?: string }[];
+    directionChangedPorts?: { portName: string; oldDirection: string; newDirection: string }[];
+  }[];
+  affectedConnections: { source: string; destination: string; connId?: string; netName?: string; reason?: string }[];
+  suggestedRenames: (SyncRename | [string, string])[];
+  diagnostics?: string[];
+}
+
+export interface InterfaceBindingInfo {
+  bindingId: string;
+  interfaceType: string;
+  instanceName: string;
+  source: string;
+  destination: string;
+  sourceModport: string;
+  destinationModport: string;
+  params: Record<string, string>;
+}
+
+export interface SurgicalPatchHunk {
+  startLine: number;
+  endLine: number;
+  before: string;
+  after: string;
+  description: string;
+}
+
+export interface SurgicalPatchResult {
+  ok: boolean;
+  patchedText: string;
+  unifiedDiff: string;
+  hunks: SurgicalPatchHunk[];
+  unpatchableReasons: string[];
+  preservedCommentCount: number;
+}
 
 export interface PinPort {
   endpoint: string;
@@ -51,6 +113,8 @@ export interface CanvasNode {
   hasChildren?: boolean;
   childCount?: number;
   subSpecPath?: string;
+  clockDomains?: string[];
+  regionId?: string;
 }
 
 export interface EdgeMember {
@@ -96,6 +160,8 @@ export interface CanvasEdge {
   invert?: boolean;
   isInout: boolean;
   signalKind?: SignalKind;
+  interfaceType?: string;
+  cdcCrossing?: { sourceDomain: string; targetDomain: string; suggestion?: string };
   isStale: boolean;
   hasError: boolean;
   hasWarning: boolean;
@@ -141,6 +207,7 @@ export interface CanvasState {
   nodes: CanvasNode[];
   edges: CanvasEdge[];
   savedPositions?: LayoutPositions;
+  regions?: CanvasRegion[];
   drcFindings: DrcFinding[];
   lineIndex: { yaml: Record<string, string[]>; verilog: Record<string, string[]> };
 }
@@ -333,6 +400,9 @@ type LegacyHostMessage =
 
 export type HostMessage = (LegacyHostMessage & Partial<RequestContext>)
   | { type: 'cancelOpen'; scanId: string }
+  | ({ type: 'requestSyncDiff' } & Partial<RequestContext>)
+  | ({ type: 'applySyncDiff'; acceptRenames?: [string, string][] } & Partial<RequestContext>)
+  | ({ type: 'saveRegions'; regions: Pick<CanvasRegion, 'id' | 'label' | 'nodeIds'>[] } & Partial<RequestContext>)
   | (RequestContext & (
     | { type: 'saveDraft' }
     | { type: 'quickAdd'; packageId: string; position: { x: number; y: number } }
@@ -357,6 +427,7 @@ export type CanvasMessage =
       ctx: SessionContext; mode: SessionMode; dirty: boolean; lossless: boolean; canUndo: boolean; canRedo: boolean;
       fingerprint?: string }
   | ({ type: 'openProgress' } & ScanProgress)
+  | ({ type: 'syncDiffResult'; diff: IpSyncDiffPayload } & Partial<RequestContext>)
   | ({ type: 'stitchPlan'; plan: Plan } & RequestContext)
   | ({ type: 'instancePreview'; parameters: Parameter[]; affectedConnIds: string[]; issues: Issue[] } & RequestContext)
   | ({ type: 'operationResult'; ok: boolean; issues: Issue[]; applied?: number } & RequestContext)
@@ -463,7 +534,27 @@ export interface RpcMethods {
   'project.renameNet': { params: ProjectMessageParams<'renameNet'>; result: ProjectResult };
   'project.saveLayout': { params: ProjectMessageParams<'saveLayout'>; result: ProjectResult };
   'project.clearLayout': { params: ProjectParams; result: ProjectResult };
+  'project.saveRegions': {
+    params: ProjectParams & { regions: Pick<CanvasRegion, 'id' | 'label' | 'nodeIds'>[] };
+    result: ProjectResult;
+  };
   'project.connectBus': { params: ProjectMessageParams<'connectBus'>; result: MutationResponse };
+  'project.connectInterface': {
+    params: ProjectParams & { source: string; destination: string; instanceName?: string; replaceExisting?: boolean };
+    result: ProjectResult & { binding: InterfaceBindingInfo };
+  };
+  'project.syncDiff': {
+    params: ProjectParams & { fileOverrides?: Record<string, string> };
+    result: IpSyncDiffPayload;
+  };
+  'project.applySyncDiff': {
+    params: ProjectParams & { acceptRenames?: [string, string][]; fileOverrides?: Record<string, string> };
+    result: ProjectResult & { summary: Record<string, number> };
+  };
+  'project.surgicalPatch': {
+    params: ProjectParams & { originalRtl: string; oldText?: string };
+    result: SurgicalPatchResult;
+  };
   'project.toggleInvert': { params: ProjectMessageParams<'toggleInvert'>; result: ProjectResult };
   'project.setConcat': { params: ProjectMessageParams<'setConcat'>; result: ProjectResult };
   'project.importTable': { params: ProjectParams & { tablePath: string }; result: ProjectResult };

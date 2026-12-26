@@ -58,13 +58,14 @@ interface ActiveProject {
 }
 
 type MutationMethod =
-  | "project.addIp" | "project.instantiateIp" | "project.connect"
+  | "project.addIp" | "project.instantiateIp" | "project.connect" | "project.connectInterface"
   | "project.disconnect" | "project.smartConnect" | "project.applyQuickFix"
   | "project.setTieOff" | "project.setFloating"
   | "project.promoteToTop" | "project.renameTopPort" | "project.removeTopPort"
   | "project.updateInstance" | "project.removeInstance" | "project.duplicateInstance" | "project.renameNet"
-  | "project.saveLayout" | "project.clearLayout" | "project.connectBus" | "project.toggleInvert" | "project.setConcat"
-  | "project.importTable";
+  | "project.saveLayout" | "project.clearLayout" | "project.saveRegions"
+  | "project.connectBus" | "project.toggleInvert" | "project.setConcat"
+  | "project.applySyncDiff" | "project.importTable";
 type CursorMessage = { type: "cursorChanged"; fileKind: FileKind; line: number };
 
 const historyLimit = 100;
@@ -569,7 +570,7 @@ export class CanvasPanel implements vscode.Disposable {
     expectedPath = this.activeProject?.uri.fsPath,
     expectedContext?: SessionContext,
   ): Promise<{ applied?: number; issues?: Issue[] } | undefined> {
-    const layoutOnly = method === "project.saveLayout" || method === "project.clearLayout";
+    const layoutOnly = method === "project.saveLayout" || method === "project.clearLayout" || method === "project.saveRegions";
     return this.enqueue(async () => {
       this.assertContext(expectedContext);
       if (this.reportReadonly(layoutOnly && !expectedContext)) {
@@ -700,6 +701,28 @@ export class CanvasPanel implements vscode.Disposable {
     this.requireProject();
     await this.view.open();
     this.view.post({ type: "openSearch" });
+  }
+
+  async checkIpSyncDiff(request?: RequestContext): Promise<void> {
+    await this.enqueue(async () => {
+      this.assertContext(request?.ctx);
+      const project = await this.syncProject(this.requireActiveProject(this.activeProject?.uri.fsPath));
+      this.assertContext(request?.ctx);
+      const diff = await project.rpc.request("project.syncDiff", this.doc(project));
+      if (!request) await this.view.open();
+      const ctx = request?.ctx ?? this.context;
+      this.view.post({
+        type: "syncDiffResult",
+        ...(ctx && { ctx }),
+        ...(request && { requestId: request.requestId }),
+        diff,
+      });
+    });
+  }
+
+  private isInterfaceEndpoint(state: CanvasState | undefined, endpoint: string): boolean {
+    return Boolean(state?.nodes.some((node) => node.busGroups.some((group) =>
+      group.pins.some((pin) => pin.endpoint === endpoint && pin.signalKind === "sv_interface"))));
   }
 
   private async exportDiagram({ format, content, suggestedName }: Extract<HostMessage, { type: "exportDiagram" }>): Promise<void> {
@@ -1638,7 +1661,26 @@ export class CanvasPanel implements vscode.Disposable {
           await this.enqueue(() => { this.assertContext(ctx); return this.promoteSubProject(); });
         }
         break;
-      case "connect":
+      case "requestSyncDiff":
+        await this.checkIpSyncDiff(request);
+        break;
+      case "applySyncDiff":
+        return this.mutate("project.applySyncDiff", {
+          ...(message.acceptRenames !== undefined && { acceptRenames: message.acceptRenames }),
+        }, specPath, ctx);
+      case "saveRegions":
+        return this.mutate("project.saveRegions", { regions: message.regions }, specPath, ctx);
+      case "connect": {
+        const { type: _type, ctx: _ctx, requestId: _requestId, ...params } = message;
+        if (!params.isBus && (this.isInterfaceEndpoint(state, params.source) || this.isInterfaceEndpoint(state, params.target))) {
+          return this.mutate("project.connectInterface", {
+            source: params.source,
+            destination: params.target,
+            ...(params.replaceExisting !== undefined && { replaceExisting: params.replaceExisting }),
+          }, specPath, ctx);
+        }
+        return this.mutate("project.connect", params, specPath, ctx);
+      }
       case "disconnect":
       case "promoteToTop":
       case "renameTopPort":
