@@ -6,11 +6,13 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from uuid import uuid4
 
+from . import sv_interface
 from .models import (
     ConcatBinding,
     Connection,
     ConnectionStatus,
     ConnectionType,
+    InterfaceBinding,
     Net,
     NetType,
     PortDirection,
@@ -21,7 +23,6 @@ from .models import (
     parse_endpoint_ref,
 )
 from .naming import (
-    is_scope_name_available,
     suggest_inout_net_name,
     suggest_net_name,
     suggest_top_port_name,
@@ -125,6 +126,8 @@ class ConnectionEngine:
         for ref, port in ((src, source), (dst, destination)):
             if (ref in index.nc if index is not None else self.project.is_intentionally_floating(ref)):
                 return fail("INTENTIONAL_NC", "Intentional NC", f"{ref} is marked as intentionally unconnected")
+            if sv_interface.parse_interface_port(port):
+                return fail("UNRESOLVED_TYPE", "Unresolved Type", f"{ref} requires an interface binding")
             if not port.type_ok:
                 status = getattr(port, "type_status", PortTypeStatus.OK)
                 if status in (PortTypeStatus.OK, PortTypeStatus.UNKNOWN):
@@ -197,7 +200,7 @@ class ConnectionEngine:
     def _create_net(self, name, src, *, inout=False):
         port = self.project.get_endpoint(src)
         net = Net(
-            uuid4().hex, name, port.width, port.data_type, port.signed,
+            uuid4().hex, self.project._available_generated_name(name), port.width, port.data_type, port.signed,
             driver=None if inout else src,
             net_type=NetType.INOUT if inout else NetType.NORMAL,
         )
@@ -265,7 +268,8 @@ class ConnectionEngine:
         if net.net_type == NetType.NORMAL:
             net.sinks = [conn.destination for conn in remaining]
             if net.net_name in self.project.top_ports and make_top_ref(net.net_name) not in [net.driver, *net.sinks]:
-                net.net_name = suggest_net_name(self.project, net.driver, remaining[0].destination)
+                name = suggest_net_name(self.project, net.driver, remaining[0].destination)
+                net.net_name = self.project._available_generated_name(name)
             return
 
         # Connections form the edges of the bidirectional net. Removing a bridge
@@ -288,14 +292,16 @@ class ConnectionEngine:
             group_net = net
             if index:
                 first, second = members[:2]
+                name = suggest_inout_net_name(self.project, first, second)
                 group_net = Net(
-                    uuid4().hex, suggest_inout_net_name(self.project, first, second), net.width,
+                    uuid4().hex, self.project._available_generated_name(name), net.width,
                     net.data_type, net.signed, net_type=NetType.INOUT, status=net.status,
                 )
                 self.project.nets[group_net.net_id] = group_net
             group_net.inout_members = members
             if group_net.net_name in self.project.top_ports and make_top_ref(group_net.net_name) not in group:
-                group_net.net_name = suggest_inout_net_name(self.project, *members[:2])
+                name = suggest_inout_net_name(self.project, *members[:2])
+                group_net.net_name = self.project._available_generated_name(name)
             for conn in remaining:
                 if conn.source in group:
                     conn.net_id = group_net.net_id
@@ -307,6 +313,16 @@ class ConnectionEngine:
                 self._prune_net(self.project.nets[conn.net_id])
         return conn
 
+    def connect_interface(
+        self, source: str, destination: str, *, instance_name: str = "", replace_existing: bool = False,
+    ) -> InterfaceBinding:
+        return sv_interface.connect_interface(
+            self.project, source, destination, instance_name=instance_name, replace_existing=replace_existing,
+        )
+
+    def disconnect_interface(self, binding_id: str) -> InterfaceBinding | None:
+        return sv_interface.disconnect_interface(self.project, binding_id)
+
     def disconnect_endpoint(self, ref):
         with self.project.transaction("Disconnect endpoint"):
             affected = {}
@@ -317,6 +333,9 @@ class ConnectionEngine:
                         affected[conn.net_id] = self.project.nets[conn.net_id]
             for net in affected.values():
                 self._prune_net(net)
+            for binding in list(self.project.interface_bindings.values()):
+                if ref in (binding.source, binding.destination):
+                    self.disconnect_interface(binding.binding_id)
             self.clear_tie_off(ref)
             for binding in list(self.project.concats.values()):
                 if ref == binding.target or ref in binding.sources:
@@ -346,8 +365,8 @@ class ConnectionEngine:
                 raise KeyError(net_id_or_name)
             refs = [net.driver, *net.sinks, *net.inout_members]
             allow_top_port = new_name if make_top_ref(new_name) in refs else None
-            if not is_scope_name_available(
-                self.project, new_name, allow_top_port=allow_top_port, ignore_net_id=net.net_id,
+            if not self.project._scope_name_available(
+                new_name, allow_top_port=allow_top_port, ignore_net_id=net.net_id,
             ):
                 raise ValueError(f"Invalid or unavailable net name: {new_name!r}")
             net.net_name = new_name
@@ -356,7 +375,8 @@ class ConnectionEngine:
     def set_tie_off(self, ref, expr):
         with self.project.transaction("Set tie-off"):
             port = self.project.get_endpoint(ref)
-            if port is None or parse_endpoint_ref(ref)[0] or port.direction != PortDirection.INPUT or not port.type_ok:
+            if (port is None or parse_endpoint_ref(ref)[0] or port.direction != PortDirection.INPUT
+                    or not port.type_ok or sv_interface.parse_interface_port(port)):
                 raise ValueError("Tie-offs require an instance input with a resolved type")
             if ref in self.project.concats or any(conn.destination == ref for conn in self.project.connections.values()):
                 raise ValueError(f"Tie-off Conflict: {ref} already has a driver")
@@ -388,7 +408,7 @@ class ConnectionEngine:
                 return ValidationResult(
                     False, "DIRECTION_MISMATCH", "Direction Mismatch", f"{ref} cannot be a concatenation {role}",
                 )
-            if not port.type_ok:
+            if not port.type_ok or sv_interface.parse_interface_port(port):
                 return ValidationResult(False, "UNKNOWN_WIDTH", "Unknown Width", f"{ref} has no usable width")
             widths.append(port.width)
 
@@ -423,7 +443,7 @@ class ConnectionEngine:
         is_top, owner, port_name = parse_endpoint_ref(ref)
         if is_top or port.direction != direction or not port.type_ok:
             raise ValueError(f"Expected a resolved instance {direction.lower()}: {ref}")
-        name = suggest_top_port_name(self.project, owner, port_name)
+        name = self.project._available_generated_name(suggest_top_port_name(self.project, owner, port_name))
         return self.project.add_top_port(
             name, direction, width=port.width, range=port.range, data_type=port.data_type, signed=port.signed,
         )

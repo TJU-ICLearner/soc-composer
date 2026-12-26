@@ -5,6 +5,7 @@ import os
 from collections import deque
 from contextlib import contextmanager
 from copy import deepcopy
+from itertools import count
 from pathlib import Path
 
 from .models import (
@@ -13,6 +14,7 @@ from .models import (
     ConnectionStatus,
     InstanceDefinition,
     InstanceStatus,
+    InterfaceBinding,
     IpPackage,
     ModuleDefinition,
     Net,
@@ -35,7 +37,7 @@ class Project:
     LEGACY_FORMAT = "LeeDarin RTL Integration Studio Project"
     _EDITABLE = (
         "instances", "top_ports", "nets", "connections", "waivers", "tie_offs", "concats", "instance_packages",
-        "floating_outputs", "top_parameters",
+        "floating_outputs", "top_parameters", "interface_bindings",
     )
     _COLLECTIONS = {
         "modules": (ModuleDefinition, "module_name"),
@@ -44,6 +46,7 @@ class Project:
         "top_ports": (TopPort, "port_name"),
         "nets": (Net, "net_id"),
         "connections": (Connection, "conn_id"),
+        "interface_bindings": (InterfaceBinding, "binding_id"),
         "waivers": (Waiver, "waiver_id"),
         "concats": (ConcatBinding, "target"),
     }
@@ -62,6 +65,7 @@ class Project:
         self.top_parameters: list[ParameterInfo] = []
         self.nets: dict[str, Net] = {}
         self.connections: dict[str, Connection] = {}
+        self.interface_bindings: dict[str, InterfaceBinding] = {}
         self.waivers: dict[str, Waiver] = {}
         self.floating_outputs: set[str] = set()
         self._explicit_floating_outputs = False
@@ -316,7 +320,7 @@ class Project:
             if module_name not in self.modules:
                 raise ValueError(f"Unknown module: {module_name!r}")
             instance = InstanceDefinition(
-                instance_name or suggest_instance_name(self, module_name),
+                instance_name or self._available_generated_name(suggest_instance_name(self, module_name)),
                 module_name,
                 dict(parameter_overrides or {}),
             )
@@ -349,14 +353,33 @@ class Project:
     def update_instance_params(self, instance_name: str, params: dict[str, str]) -> InstanceDefinition:
         return self.update_instance_parameters(instance_name, params)
 
+    def _scope_name_available(self, name, **exceptions):
+        return is_scope_name_available(self, name, **exceptions) and all(
+            binding.instance_name != name for binding in self.interface_bindings.values()
+        )
+
+    def _available_generated_name(self, name):
+        if all(binding.instance_name != name for binding in self.interface_bindings.values()):
+            return name
+        for number in count(2):
+            candidate = f"{name}_{number}"
+            if self._scope_name_available(candidate):
+                return candidate
+
     def _require_name(self, name, **exceptions):
-        if not is_scope_name_available(self, name, **exceptions):
+        if not self._scope_name_available(name, **exceptions):
             raise ValueError(f"Invalid or unavailable name: {name!r}")
 
     def _rewrite_refs(self, ref_mapping):
         for conn in self.connections.values():
             conn.source = ref_mapping(conn.source)
             conn.destination = ref_mapping(conn.destination)
+        for binding in self.interface_bindings.values():
+            binding.source = ref_mapping(binding.source)
+            binding.destination = ref_mapping(binding.destination)
+            top_ref = next((ref for ref in (binding.source, binding.destination) if ref.startswith("TOP:")), None)
+            if top_ref is not None:
+                binding.instance_name = parse_endpoint_ref(top_ref)[2]
         for net in self.nets.values():
             if net.driver is not None:
                 net.driver = ref_mapping(net.driver)
@@ -398,6 +421,8 @@ class Project:
             refs = set(self.tie_offs)
             for conn in self.connections.values():
                 refs.update((conn.source, conn.destination))
+            for binding in self.interface_bindings.values():
+                refs.update((binding.source, binding.destination))
             for net in self.nets.values():
                 refs.update(net.inout_members)
             for binding in self.concats.values():
