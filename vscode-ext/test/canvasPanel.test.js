@@ -233,7 +233,10 @@ async function mutationWorkbench(t, suffix, original, respond) {
   const disposable = () => ({ dispose() {} });
   vscode.Uri.joinPath = (uri, ...segments) => vscode.Uri.file(join(uri.fsPath, ...segments));
   vscode.FileType = { File: 1 };
-  vscode.workspace.fs = { stat: async () => ({ type: vscode.FileType.File }) };
+  vscode.workspace.fs = {
+    stat: async () => ({ type: vscode.FileType.File }),
+    writeFile: (uri, contents) => writeFile(uri.fsPath, contents),
+  };
   vscode.window.createWebviewPanel = () => ({
     dispose: () => dispose(),
     reveal() {},
@@ -339,18 +342,248 @@ test("smartConnect posts width mismatches from the command and from the Webview"
   }]));
 });
 
-test("a project switch before the Webview is ready discards the previous Smart Connect result", async (t) => {
+test("a project switch before the Webview is ready discards queued results and actions for the previous project", async (t) => {
   const text = "top: top\n";
   const { panel, posts, yamlPath, ready } = await mutationWorkbench(t, "soc", text, (method, params, result) => ({
     ...result(params.text, "module top; endmodule\n"), applied: 1,
   }));
   await panel.mutate("project.smartConnect", {});
+  panel.requestDiagramExport("svg");
+  panel.openSearch();
   const nextProject = join(dirname(yamlPath), "other.soc.yaml");
   await writeFile(nextProject, text);
   await panel.open(vscode.Uri.file(nextProject));
   ready();
   assert.deepEqual(posts.map((message) => message.type), ["state", "cursorChanged"]);
   assert.equal(posts[0].state.yamlPath, nextProject);
+});
+
+test("instance lifecycle, net rename, inversion, and concat IPC persist state and support undo and redo", async (t) => {
+  const actions = [
+    { type: "updateInstance", instanceName: "u_ip", newName: "u_core", params: { WIDTH: "8" } },
+    { type: "duplicateInstance", instanceName: "u_core", newName: "u_copy" },
+    { type: "removeInstance", instanceName: "u_copy" },
+    { type: "renameNet", netId: "net-data", newName: "core_data" },
+    { type: "toggleInvert", connId: "conn-data", invert: true },
+    { type: "setConcat", target: "u_core.data", sources: ["TOP:hi", "TOP:lo"] },
+  ];
+  const original = "top: top\n";
+  const specs = [original];
+  const wrapperCode = (text) => `module top;\n${text.split("\n").filter((line) => line.startsWith("#"))
+    .map((line) => `  // ${line.slice(2)}\n`).join("")}endmodule\n`;
+  const { panel, calls, posts, ready, yamlPath, wrapperPath, shown } = await mutationWorkbench(t, "soc", original,
+    (method, params, result) => {
+      const action = actions.find(({ type }) => method === `project.${type}`);
+      const text = action ? `${params.text}# ${action.type}\n` : params.text;
+      return result(text, wrapperCode(text));
+    });
+  ready();
+
+  async function assertState(text) {
+    assert.equal(await readFile(yamlPath, "utf8"), text);
+    assert.equal(await readFile(wrapperPath, "utf8"), wrapperCode(text));
+    assert.equal(shown[0].editor.document.getText(), wrapperCode(text));
+    assert.equal(posts.findLast(({ type }) => type === "state").state.wrapperCode, wrapperCode(text));
+  }
+
+  for (const action of actions) {
+    const { type, ...payload } = action;
+    const text = specs.at(-1);
+    await panel.handleMessage(action);
+    assert.deepEqual(calls.at(-1), [`project.${type}`, { ...payload, filePath: yamlPath, text, bundleBuses: true }]);
+    specs.push(`${text}# ${type}\n`);
+    await assertState(specs.at(-1));
+  }
+  for (const text of specs.slice(0, -1).reverse()) {
+    await panel.handleMessage({ type: "undo" });
+    assert.equal(calls.at(-1)[0], "project.updateText");
+    await assertState(text);
+  }
+  for (const text of specs.slice(1)) {
+    await panel.handleMessage({ type: "redo" });
+    await assertState(text);
+  }
+});
+
+test("saveLayout and clearLayout persist YAML and history without touching dirty RTL", async (t) => {
+  const original = "top: top\r\n";
+  const layout = "top: top\r\nlayout:\r\n  u_ip: {x: 120, y: -40}\r\n";
+  const positions = { u_ip: { x: 120, y: -40 } };
+  const wrapperCode = "module top; endmodule\n";
+  const { panel, calls, posts, ready, yamlPath, wrapperPath, shown, log } = await mutationWorkbench(t,
+    "stitch", original, (method, params, result) => {
+      if (method === "project.saveLayout") {
+        const response = result(layout.replace(/\r\n/g, "\n"), `${wrapperCode}// backend preview\n`);
+        return { ...response, state: { ...response.state, savedPositions: positions } };
+      }
+      const text = method === "project.clearLayout" ? original : params.text;
+      const response = result(text, wrapperCode);
+      return text === layout ? { ...response, state: { ...response.state, savedPositions: positions } } : response;
+    });
+  const wrapper = shown[0].editor.document;
+  const unsaved = `${wrapperCode}// unsaved edit\n`;
+  wrapper.change(unsaved);
+  const editedVersion = wrapper.version;
+  ready();
+  const lastState = () => posts.findLast(({ type }) => type === "state").state;
+
+  await panel.handleMessage({ type: "saveLayout", positions });
+  assert.deepEqual(calls.at(-1), ["project.saveLayout", { filePath: yamlPath, text: original, bundleBuses: true, positions }]);
+  assert.equal(await readFile(yamlPath, "utf8"), layout);
+  assert.deepEqual(lastState().savedPositions, positions);
+  assert.equal(lastState().wrapperCode, wrapperCode);
+
+  await panel.handleMessage({ type: "clearLayout" });
+  assert.deepEqual(calls.at(-1), ["project.clearLayout", { filePath: yamlPath, text: layout, bundleBuses: true }]);
+  assert.equal(await readFile(yamlPath, "utf8"), original);
+  assert.equal(lastState().savedPositions, undefined);
+  await panel.handleMessage({ type: "undo" });
+  assert.equal(await readFile(yamlPath, "utf8"), layout);
+  assert.deepEqual(lastState().savedPositions, positions);
+  await panel.handleMessage({ type: "redo" });
+  assert.equal(await readFile(yamlPath, "utf8"), original);
+  assert.equal(lastState().savedPositions, undefined);
+
+  assert.equal(await readFile(wrapperPath, "utf8"), wrapperCode);
+  assert.equal(wrapper.getText(), unsaved);
+  assert.equal(wrapper.version, editedVersion);
+  assert.equal(wrapper.isDirty, true);
+  assert.deepEqual(log, []);
+});
+
+test("layout persistence preserves an external YAML edit made during the RPC", async (t) => {
+  const original = "top: top\n";
+  const external = `${original}# external edit\n`;
+  const wrapperCode = "module top; endmodule\n";
+  const { panel, yamlPath, wrapperPath } = await mutationWorkbench(t, "soc", original, async (method, params, result) => {
+    if (method === "project.saveLayout") {
+      await writeFile(params.filePath, external);
+      return result(`${original}layout: {}\n`, wrapperCode);
+    }
+    return result(params.text, wrapperCode);
+  });
+  await assert.rejects(panel.handleMessage({ type: "saveLayout", positions: {} }), /changed on disk/);
+  assert.equal(await readFile(yamlPath, "utf8"), external);
+  assert.equal(await readFile(wrapperPath, "utf8"), wrapperCode);
+});
+
+test("connectBus applies compatible members and forwards width mismatches after the new state", async (t) => {
+  const original = "top: top\n";
+  const changed = `${original}connect:\n  - pin: TOP:valid -> u_ip.valid\n`;
+  const widthMismatches = [{ source: "TOP:data", target: "u_ip.data", sourceWidth: 16, targetWidth: 8,
+    allowedMappings: ["TRUNCATE"], rule: "Bus bundle", reason: "Port widths differ" }];
+  const feedback = { applied: 1, skipped: 1, widthMismatches };
+  const wrapperCode = "module top; endmodule\n";
+  const newCode = "module top(input valid); endmodule\n";
+  const { panel, calls, posts, ready, yamlPath, wrapperPath } = await mutationWorkbench(t, "soc", original,
+    (method, params, result) => {
+      if (method !== "project.connectBus") return result(params.text, wrapperCode);
+      return params.text === original ? { ...result(changed, newCode), ...feedback }
+        : { ...result(changed, newCode), applied: 0, skipped: 0, widthMismatches: [] };
+    });
+  ready();
+  const payload = { sourceGroup: "TOP::bus:master", targetGroup: "u_ip::bus:slave", replaceExisting: true };
+  await panel.handleMessage({ type: "connectBus", ...payload });
+  assert.deepEqual(calls.at(-1), ["project.connectBus", { ...payload, filePath: yamlPath, text: original, bundleBuses: true }]);
+  assert.equal(await readFile(yamlPath, "utf8"), changed);
+  assert.equal(await readFile(wrapperPath, "utf8"), newCode);
+  assert.equal(posts.at(-2).state.wrapperCode, newCode);
+  assert.deepEqual(posts.at(-1), { type: "smartConnectResult", ...feedback });
+
+  await panel.handleMessage({ type: "connectBus", ...payload });
+  assert.equal(posts.at(-1).type, "state");
+  assert.equal(posts.filter(({ type }) => type === "smartConnectResult").length, 1);
+});
+
+test("diagram and search requests reach the Webview, and diagram exports preserve SVG and PNG bytes", async (t) => {
+  const { panel, posts, ready, yamlPath } = await mutationWorkbench(t, "soc", "top: top\n",
+    (_method, params, result) => result(params.text, "module top; endmodule\n"));
+  panel.requestDiagramExport("svg");
+  panel.openSearch();
+  assert.deepEqual(posts, []);
+  ready();
+  panel.requestDiagramExport("png");
+  assert.deepEqual(posts.slice(-3), [
+    { type: "requestExportDiagram", format: "svg" }, { type: "openSearch" }, { type: "requestExportDiagram", format: "png" },
+  ]);
+
+  const dialog = t.mock.fn(async ({ defaultUri }) => defaultUri);
+  vscode.window.showSaveDialog = dialog;
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg"><title>总线</title></svg>';
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jSakAAAAASUVORK5CYII=", "base64");
+  const directory = dirname(yamlPath);
+  await panel.handleMessage({ type: "exportDiagram", format: "svg", content: svg, suggestedName: "../architecture.svg" });
+  await panel.handleMessage({ type: "exportDiagram", format: "png", content: png.toString("base64") });
+  await panel.handleMessage({ type: "exportDiagram", format: "png", content: `data:image/png;base64,${png.toString("base64")}`,
+    suggestedName: "diagram" });
+  assert.equal(await readFile(join(directory, "architecture.svg"), "utf8"), svg);
+  assert.deepEqual(await readFile(join(directory, "top.png")), png);
+  assert.deepEqual(await readFile(join(directory, "diagram.png")), png);
+  assert.deepEqual(dialog.mock.calls.map(({ arguments: [options] }) => options.filters), [{ SVG: ["svg"] }, { PNG: ["png"] }, { PNG: ["png"] }]);
+
+  vscode.window.showSaveDialog = async () => undefined;
+  await panel.handleMessage({ type: "exportDiagram", format: "svg", content: svg, suggestedName: "canceled" });
+  await assert.rejects(readFile(join(directory, "canceled.svg")), { code: "ENOENT" });
+});
+
+test("table exports pass live spec text and format, and table import immediately syncs YAML, RTL, and Canvas", async (t) => {
+  const original = "top: top\n";
+  const imported = `${original}connect:\n  - pin: TOP:clk -> u_ip.clk\n`;
+  const wrapperCode = "module top; endmodule\n";
+  const importedCode = "module top(input clk); endmodule\n";
+  const { panel, calls, posts, ready, yamlPath, wrapperPath, shown, log, open } = await mutationWorkbench(t,
+    "soc", original, async (method, params, result) => {
+      if (method === "project.exportTable") {
+        await writeFile(params.outputPath, params.format);
+        return { outputPath: params.outputPath };
+      }
+      if (method === "project.importTable") return result(imported, importedCode);
+      return result(params.text, wrapperCode);
+    });
+  ready();
+  const dir = dirname(yamlPath);
+  const spec = await open(vscode.Uri.file(yamlPath));
+  const edit = `${original}# unsaved\n`;
+  spec.change(edit);
+  for (const [extension, format] of [["csv", "csv"], ["yml", "yaml"], ["JSON", "json"]]) {
+    const outputPath = join(dir, `connection-table.${extension}`);
+    vscode.window.showSaveDialog = async ({ defaultUri, filters }) => {
+      assert.equal(defaultUri.fsPath, join(dir, "top-connections.csv"));
+      assert.deepEqual(filters, { CSV: ["csv"], YAML: ["yaml", "yml"], JSON: ["json"] });
+      return vscode.Uri.file(outputPath);
+    };
+    await panel.exportTable();
+    assert.deepEqual(calls.at(-1), ["project.exportTable", { filePath: yamlPath, text: edit, outputPath, format }]);
+    assert.equal(await readFile(outputPath, "utf8"), format);
+    assert.match(log.at(-1), /^Exported connection table/);
+  }
+  vscode.window.showSaveDialog = async () => undefined;
+  vscode.window.showOpenDialog = async () => undefined;
+  const callCount = calls.length;
+  await panel.exportTable();
+  await panel.importTable();
+  assert.equal(calls.length, callCount);
+  assert.equal(await readFile(yamlPath, "utf8"), original);
+
+  spec.change(original);
+  await spec.save();
+  await panel.pendingOperation;
+  const tablePath = join(dir, "connection-table.csv");
+  vscode.window.showOpenDialog = async ({ defaultUri, canSelectMany, filters }) => {
+    assert.equal(defaultUri.fsPath, dir);
+    assert.equal(canSelectMany, false);
+    assert.ok(filters.CSV.includes("csv"));
+    return [vscode.Uri.file(tablePath)];
+  };
+  await panel.importTable();
+  assert.deepEqual(calls.at(-1), ["project.importTable", { filePath: yamlPath, text: original, bundleBuses: true, tablePath }]);
+  assert.equal(await readFile(yamlPath, "utf8"), imported);
+  assert.equal(await readFile(wrapperPath, "utf8"), importedCode);
+  assert.equal(shown[0].editor.document.getText(), importedCode);
+  assert.equal(posts.at(-1).state.wrapperCode, importedCode);
+  await panel.handleMessage({ type: "undo" });
+  assert.equal(await readFile(yamlPath, "utf8"), original);
+  assert.equal(await readFile(wrapperPath, "utf8"), wrapperCode);
 });
 
 async function hierarchyWorkbench(t) {
@@ -468,6 +701,33 @@ test("drills into read-only RTL and syncs the cursor in both directions", async 
   assert.equal(calls.length, callCount);
   assert.equal(log.filter((message) => /RTL canvas is read-only/.test(message)).length, 5);
   assert.equal(await readFile(dmaRtl, "utf8"), originalRtl);
+  assert.equal(await readFile(rootPath, "utf8"), rootText);
+});
+
+test("v2.0 edits and history commands leave read-only hierarchy files and the spec unchanged", async (t) => {
+  const { panel, calls, log, dmaRtl, rootPath, rootText } = await hierarchyWorkbench(t);
+  await panel.drillToPath(["u_dma"]);
+  const callCount = calls.length;
+  const rtl = await readFile(dmaRtl, "utf8");
+  for (const message of [
+    { type: "updateInstance", instanceName: "u_ctrl", newName: "u_control" },
+    { type: "removeInstance", instanceName: "u_ctrl" },
+    { type: "duplicateInstance", instanceName: "u_ctrl" },
+    { type: "renameNet", netId: "net-data", newName: "core_data" },
+    { type: "saveLayout", positions: { u_ctrl: { x: 1, y: 2 } } },
+    { type: "clearLayout" },
+    { type: "connectBus", sourceGroup: "TOP::bus:master", targetGroup: "u_ctrl::bus:slave" },
+    { type: "toggleInvert", connId: "conn-data", invert: true },
+    { type: "setConcat", target: "u_ctrl.data", sources: ["TOP:hi", "TOP:lo"] },
+    { type: "undo" },
+    { type: "redo" },
+  ]) {
+    await panel.handleMessage(message);
+  }
+  await panel.importTable();
+  assert.equal(calls.length, callCount);
+  assert.equal(log.filter((message) => /RTL canvas is read-only/.test(message)).length, 10);
+  assert.equal(await readFile(dmaRtl, "utf8"), rtl);
   assert.equal(await readFile(rootPath, "utf8"), rootText);
 });
 

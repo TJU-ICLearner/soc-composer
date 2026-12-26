@@ -1,14 +1,16 @@
 import { randomBytes } from "node:crypto";
 import * as vscode from "vscode";
-import type { CanvasMessage, HostMessage, SmartConnectResult } from "./types";
+import type { CanvasMessage, HostMessage } from "./types";
 
 export const CANVAS_VIEW_TYPE = "socComposer.canvas";
+
+type PendingMessage = Extract<CanvasMessage, { type: "smartConnectResult" | "requestExportDiagram" | "openSearch" }>;
 
 export class CanvasView implements vscode.Disposable {
   private panel?: vscode.WebviewPanel;
   private ready = false;
   private yamlPath?: string;
-  private readonly pendingSmartConnectResults: SmartConnectResult[] = [];
+  private readonly pendingMessages: PendingMessage[] = [];
   private title = "SoC Composer";
   private subscriptions: vscode.Disposable[] = [];
 
@@ -36,7 +38,7 @@ export class CanvasView implements vscode.Disposable {
       panel.onDidDispose(() => {
         this.panel = undefined;
         this.ready = false;
-        this.pendingSmartConnectResults.length = 0;
+        this.pendingMessages.length = 0;
         this.disposeListeners();
       }),
       panel.onDidChangeViewState(({ webviewPanel }) => {
@@ -49,7 +51,7 @@ export class CanvasView implements vscode.Disposable {
         if (isReadyMessage) this.ready = true;
         this.receive(message);
         if (isReadyMessage) {
-          for (const result of this.pendingSmartConnectResults.splice(0)) this.post(result);
+          for (const pending of this.pendingMessages.splice(0)) this.post(pending);
         }
       }),
     ];
@@ -69,13 +71,13 @@ export class CanvasView implements vscode.Disposable {
   post(message: CanvasMessage): void {
     if (message.type === "state" && message.state.yamlPath !== this.yamlPath) {
       this.yamlPath = message.state.yamlPath;
-      this.pendingSmartConnectResults.length = 0;
+      this.pendingMessages.length = 0;
     }
     if (!this.panel) return;
     if (this.ready) {
       void this.panel.webview.postMessage(message);
-    } else if (message.type === "smartConnectResult") {
-      this.pendingSmartConnectResults.push(message);
+    } else if (message.type === "smartConnectResult" || message.type === "requestExportDiagram" || message.type === "openSearch") {
+      this.pendingMessages.push(message);
     }
   }
 
