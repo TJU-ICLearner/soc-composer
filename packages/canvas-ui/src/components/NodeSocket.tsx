@@ -1,17 +1,19 @@
 import { Handle, Position } from '@xyflow/react';
 import type { BusGroup, PinPort } from '../types';
 
-export function NodeSocket({ id, side, label, folded = false, readOnly = false, onTrace }: {
+export function NodeSocket({ id, side, label, folded = false, readOnly = false, proxy = false, onTrace }: {
   id: string;
   side: BusGroup['side'];
   label: string;
   folded?: boolean;
   readOnly?: boolean;
+  proxy?: boolean;
   onTrace?: (endpoint: string) => void;
 }) {
   return <Handle id={id} type={side === 'left' ? 'target' : 'source'}
     position={side === 'left' ? Position.Left : Position.Right}
-    isConnectable={!folded && !readOnly} aria-hidden={folded || undefined} className={folded ? 'folded-socket' : undefined}
+    isConnectable={!folded && !readOnly && !proxy} aria-hidden={folded || proxy || undefined}
+    className={proxy ? 'proxy-socket' : folded ? 'folded-socket' : undefined}
     onMouseDownCapture={(event) => { if (event.altKey && onTrace) event.stopPropagation(); }}
     onClickCapture={(event) => {
       if (!event.altKey || !onTrace) return;

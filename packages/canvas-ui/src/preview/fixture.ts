@@ -9,9 +9,14 @@ const output = (name: string, width = 1, signalKind?: SignalKind, isFloating?: b
 const clock = (clk = 'clk', rst = 'rst_n'): GroupSpec => ['CLK/RST', 'CLOCK', 'left', [input(clk), input(rst)]];
 const leafPort = (pin: PinSpec, side: BusGroup['side']): GroupSpec => [pin[0], '', side, [pin]];
 
-function node(id: string, subtitle: string, groups: GroupSpec[], kind: CanvasNode['kind'] = 'ip', params = {}): CanvasNode {
+function node(id: string, subtitle: string, groups: GroupSpec[], kind: CanvasNode['kind'] = 'ip',
+  params: Record<string, string> = {}): CanvasNode {
+  const defaults: Record<string, string> = subtitle === 'fifo' ? { ADDR_WIDTH: '4', DATA_WIDTH: '32' } :
+    subtitle === 'apb_slave' ? { ADDR_WIDTH: '8' } : {};
   return {
     id, kind, title: kind === 'ip' ? id : id.replaceAll('_', ' ').toUpperCase(), subtitle, params,
+    parameters: kind === 'ip' ? Object.entries(defaults).map(([name, defaultExpr]) =>
+      ({ name, defaultExpr, effective: params[name] ?? defaultExpr, overridable: true })) : undefined,
     yamlLine: null, verilogLine: null, sourceFile: kind === 'ip' ? `rtl/${subtitle}.sv` : '',
     sourceLine: kind === 'ip' ? 1 : null, hasError: false, hasWarning: false,
     busGroups: groups.map(([label, protocol, side, pins], index) => ({
@@ -143,7 +148,7 @@ export function previewSubCanvas(module: string) {
   return { nodes, edges };
 }
 
-export function emptyRail(kind: Exclude<CanvasNode['kind'], 'ip'>) {
+export function emptyRail(kind: Exclude<CanvasNode['kind'], 'ip' | 'concat'>) {
   return node(kind, '0 ports', [], kind);
 }
 
@@ -167,8 +172,12 @@ function bundle(edges: CanvasEdge[], pins: ReturnType<typeof endpoints>) {
       ...first, id: `bundle:${first.id}`, isBus: true, busCount: members.length,
       label: `${group.protocol} · ${members.length}`, signals: members.flatMap((edge) => edge.signals),
       connIds: members.flatMap((edge) => edge.connIds),
-      members: members.map(({ yamlLine, verilogLine, widthMapping, mappingLabel, invert, netId, netName }) =>
-        ({ yamlLine, verilogLine, widthMapping, mappingLabel, invert, netId, netName })),
+      members: members.map((wire) => ({
+        connId: wire.connIds[0], netId: wire.netId, netName: wire.netName,
+        sourceEndpoint: wire.sourceEndpoint, targetEndpoint: wire.targetEndpoint, signalKind: wire.signalKind ?? 'signal',
+        sourceWidth: wire.sourceWidth ?? null, targetWidth: wire.targetWidth ?? null, invert: wire.invert ?? false,
+        yamlLine: wire.yamlLine, verilogLine: wire.verilogLine, widthMapping: wire.widthMapping, mappingLabel: wire.mappingLabel,
+      })),
     });
   }
   return edges.flatMap((edge) => {
@@ -268,10 +277,12 @@ export function acceptanceState(connections: CanvasEdge[], folded: boolean, sour
     assignLine('yaml', edge.yamlLine, ...refs);
     if (edge.verilogLine) assignLine('verilog', edge.verilogLine, ...refs);
   }
+  const concatEdges: NonNullable<CanvasState['concats']> = [];
   for (const [target, sources] of Object.entries(concats)) {
     const entry = pins.get(target);
     if (!entry) continue;
     if (entry.node.kind === 'top_outputs') wrapper.push(`  assign ${net(target)} = ${concat(sources)};`);
+    concatEdges.push({ target, sources, verilogLine: entry.node.kind === 'top_outputs' ? wrapper.length : entry.pin.verilogLine ?? undefined });
     entry.pin.connected = true;
     for (const source of sources) {
       const pin = pins.get(source)?.pin;
@@ -299,7 +310,7 @@ export function acceptanceState(connections: CanvasEdge[], folded: boolean, sour
     wrapperCode: wrapper.join('\n'), hierarchyContext,
     stats: { ips: ipNodes.length, modules: new Set(ipNodes.map((node) => node.subtitle)).size,
       connections: edges.length, topPorts: top.length, drcErrors: 0, drcWarnings: 0 },
-    ipTree: [], nodes, edges: visibleEdges, drcFindings: [], lineIndex,
+    ipTree: [], nodes, edges: visibleEdges, concats: concatEdges, issues: [], drcFindings: [], lineIndex,
   };
   return { state, yaml: yaml.join('\n') };
 }

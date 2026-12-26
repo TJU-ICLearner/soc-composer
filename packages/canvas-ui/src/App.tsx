@@ -6,36 +6,53 @@ import { BreadcrumbBar } from './components/BreadcrumbBar';
 import { BoundaryPortNode, type BoundaryFlowNode } from './components/BoundaryPortNode';
 import { BusEdge, SignalMarkers, type BusFlowEdge } from './components/BusEdge';
 import { CanvasSearch } from './components/CanvasSearch';
+import { CanvasMenu } from './components/CanvasMenu';
+import { ConcatNode, type ConcatFlowNode } from './components/ConcatNode';
 import { EdgeActionMenu } from './components/EdgeActionMenu';
 import { GlueConcatDialog } from './components/GlueConcatDialog';
 import { InstanceEditPopover } from './components/InstanceEditPopover';
 import { IpNode, type IpFlowNode } from './components/IpNode';
 import { SignalLegend } from './components/SignalLegend';
 import { SmartConnectBanner } from './components/SmartConnectBanner';
+import { SmartOpenBar } from './components/SmartOpenBar';
+import { StitchReview } from './components/StitchReview';
 import { TieOffPopover, type TieOffPrompt } from './components/TieOffPopover';
 import { TopToolbar } from './components/TopToolbar';
 import { WidthMappingPopover } from './components/WidthMappingPopover';
 import { buildStandaloneSvg, svgToPngDataUrl } from './export/exportDiagram';
-import { allGroups, classifyEdges, connectionEndpoints, expandBundles, presentationState, syncIds } from './graph';
+import { allGroups, classifyEdges, concatGraph, connectionEndpoints, expandBundles, presentationState,
+  structuredMembers, syncIds, type DisplayEdge } from './graph';
 import { strings } from './i18n';
 import { layoutCanvas, type CanvasLayout } from './layout/elkLayout';
-import { groupKey, isIndividualGroup, layoutGroups, nodeGeometry, visibleEdges, type Point } from './layout/geometry';
+import { defaultPinFilter, groupKey, hasPinFilter, isIndividualGroup, layoutGroups, nodeGeometry, PIN_PAGE_SIZE,
+  pinWindow, visibleEdges, type Point } from './layout/geometry';
 import { CodePreview } from './preview/CodePreview';
 import { traceFromEdge, traceFromEndpoint } from './trace/traceNet';
-import type { CanvasEdge, CanvasMessage, CanvasNode, CanvasNodeData, CanvasState, ConnectMessage, DiagramFormat, FileKind, Language, PinPort,
-  SignalKind, SourceLines, Theme, VerilatorResult, WidthMismatchPrompt } from './types';
+import type { CanvasContext, CanvasEdge, CanvasMessage, CanvasNode, CanvasNodeData, CanvasState, ConnectMessage, DiagramFormat,
+  EditMessage, FileKind, HostMessage, InstancePreview, Language, OpenProgress, OperationResult, PinFilterState, PinPort,
+  RequestContext, SessionMode, SignalKind, SourceLines, StitchPlan, StitchScope, Theme, VerilatorResult, WidthMismatchPrompt } from './types';
 
-const nodeTypes = { ipNode: IpNode, boundaryPort: BoundaryPortNode };
+const nodeTypes = { ipNode: IpNode, boundaryPort: BoundaryPortNode, concat: ConcatNode };
 const edgeTypes = { bus: BusEdge };
 const emptyLayout: CanvasLayout = { positions: {}, routes: {} };
 const minZoom = 0.05;
 const textEntry = 'input, textarea, select, [contenteditable]:not([contenteditable="false"])';
 
 type Cursor = { fileKind: FileKind; line: number };
-type FlowNode = IpFlowNode | BoundaryFlowNode;
+type FlowNode = IpFlowNode | BoundaryFlowNode | ConcatFlowNode;
 type PromotionDrag = { start: Point; source: Element; direction: 'INPUT' | 'OUTPUT'; endpoint: string };
 type SmartConnectResult = Extract<CanvasMessage, { type: 'smartConnectResult' }>;
-type SearchHit = { nodeId: string; endpoint?: string } | { edgeId: string };
+type PinHit = { nodeId: string; endpoint?: string };
+type SearchHit = PinHit | { edgeId: string } | { pins: PinHit[] };
+type Surface = 'open' | 'edge' | 'instance' | 'concat' | 'mapping' | 'tie' | 'review' | 'context' | 'layout' | 'canvas';
+type Command = EditMessage | { [K in Extract<HostMessage, RequestContext>['type']]:
+  Omit<Extract<HostMessage, { type: K }>, keyof RequestContext> }[Extract<HostMessage, RequestContext>['type']];
+type RequestFeedback = Partial<Record<Surface, { pending?: boolean; error?: string }>>;
+type PendingRequest = { ctx: CanvasContext; surface: Surface; type: Command['type'];
+  onSuccess?: () => void; onFailure?: (error: string) => void };
+
+const scopeKey = (ctx: CanvasContext) => JSON.stringify([ctx.sessionId, ctx.instancePath]);
+const sameScope = (left: CanvasContext | undefined, right: CanvasContext) => left && scopeKey(left) === scopeKey(right);
 
 function eventPoint(event: MouseEvent | TouchEvent): Point | undefined {
   const contact = 'changedTouches' in event ? event.changedTouches[0] : event;
@@ -70,10 +87,20 @@ export function App({ bridge }: { bridge: HostBridge }) {
 
 function Canvas({ bridge }: { bridge: HostBridge }) {
   const [state, setState] = useState<CanvasState>();
+  const [mode, setMode] = useState<SessionMode>();
+  const [context, setContext] = useState<CanvasContext>();
+  const [openProgress, setOpenProgress] = useState<OpenProgress>();
+  const [feedback, setFeedback] = useState<RequestFeedback>({});
+  const [instancePreview, setInstancePreview] = useState<InstancePreview>();
+  const [review, setReview] = useState<{ scope: StitchScope; plan?: StitchPlan }>();
+  const [canvasMenu, setCanvasMenu] = useState<{ anchor: Point; position?: Point; nodeId?: string }>();
+  const [batchDelete, setBatchDelete] = useState<CanvasEdge[]>();
+  const [pinFilters, setPinFilters] = useState<Record<string, PinFilterState>>({});
   const [language, setLanguage] = useState<Language>('en');
   const [theme, setTheme] = useState<Theme>(() => document.body.matches('.vscode-light, .vscode-high-contrast-light') ? 'light' : 'dark');
   const [folded, setFolded] = useState(true);
   const [open, setOpen] = useState<Set<string>>(new Set());
+  const [forcedMembers, setForcedMembers] = useState<Set<string>>(new Set());
   const [cursor, setCursor] = useState<Cursor>();
   const [prompt, setPrompt] = useState<WidthMismatchPrompt>();
   const [tiePrompt, setTiePrompt] = useState<TieOffPrompt>();
@@ -99,6 +126,13 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
   const root = useRef<HTMLElement>(null);
   const overlays = useRef<HTMLDivElement>(null);
   const project = useRef('');
+  const currentContext = useRef<CanvasContext | undefined>(undefined);
+  const stateVersion = useRef('');
+  const stateFingerprint = useRef<string | undefined>(undefined);
+  const lintVersion = useRef<string | undefined>(undefined);
+  const cancelledScan = useRef<string | undefined>(undefined);
+  const pendingRequests = useRef(new Map<string, PendingRequest>());
+  const requestSequence = useRef(0);
   const readOnlySnapshot = useRef(false);
   const requestedFit = useRef(true);
   const autoFrame = useRef(true);
@@ -111,9 +145,30 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
   const copy = strings(language);
   const markerPrefix = useId();
   const hierarchy = state?.hierarchyContext;
-  const readOnly = hierarchy?.mode === 'readonly_rtl';
+  const readOnly = mode === 'inspect' || hierarchy?.mode === 'readonly_rtl';
   const parentDepth = (hierarchy?.breadcrumb.length ?? 0) - 2;
   const hasSmartConnectBanner = !readOnly && Boolean(smartConnectResult?.widthMismatches.length);
+
+  const sendRequest = useCallback((surface: Surface, command: Command, onSuccess?: () => void,
+    onFailure?: (error: string) => void) => {
+    const ctx = currentContext.current;
+    if (!ctx) {
+      if (command.type === 'planStitch' || command.type === 'applyStitch' || command.type === 'previewInstance' ||
+        command.type === 'quickAdd' || command.type === 'saveDraft') {
+        setFeedback((previous) => ({ ...previous, [surface]: { error: language === 'zh'
+          ? '此操作需要 v2.1 宿主。' : 'This action requires a v2.1 host.' } }));
+        return;
+      }
+      bridge.post(command);
+      onSuccess?.();
+      return;
+    }
+    if ([...pendingRequests.current.values()].some((request) => request.surface === surface)) return;
+    const requestId = crypto.randomUUID?.() ?? `${markerPrefix}-${++requestSequence.current}`;
+    pendingRequests.current.set(requestId, { ctx, surface, type: command.type, onSuccess, onFailure });
+    setFeedback((previous) => ({ ...previous, [surface]: { pending: true } }));
+    bridge.post({ ...command, ctx, requestId });
+  }, [bridge, language, markerPrefix]);
 
   const closePopovers = useCallback(() => {
     setMenu(undefined);
@@ -122,6 +177,11 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
     setInstanceEditor(undefined);
     setConcatEndpoint(undefined);
     setSearchOpen(false);
+    setCanvasMenu(undefined);
+    setBatchDelete(undefined);
+    setInstancePreview(undefined);
+    setFeedback((previous) => Object.fromEntries(Object.entries(previous).filter(([surface, value]) =>
+      value.pending || ['open', 'review', 'layout', 'canvas'].includes(surface))));
   }, []);
 
   const openSearch = useCallback(() => {
@@ -139,11 +199,33 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
       switch (message.type) {
         case 'state': {
           const snapshot = presentationState(message.state);
-          const nextProject = projectKey(snapshot);
+          const nextProject = message.ctx ? scopeKey(message.ctx) : projectKey(snapshot);
           const changedProject = project.current !== nextProject;
-          readOnlySnapshot.current = snapshot.hierarchyContext?.mode === 'readonly_rtl';
+          const version = JSON.stringify([nextProject, message.ctx?.revision,
+            message.fingerprint ?? snapshot.fingerprint ?? (message.ctx ? '' : [snapshot.wrapperCode, snapshot.savedPositions])]);
+          const revisionChanged = stateVersion.current !== version;
+          stateVersion.current = version;
+          stateFingerprint.current = message.fingerprint ?? snapshot.fingerprint;
+          currentContext.current = message.ctx;
+          setContext(message.ctx);
+          setMode(message.mode);
+          setOpenProgress(undefined);
+          readOnlySnapshot.current = message.mode === 'inspect' || snapshot.hierarchyContext?.mode === 'readonly_rtl';
+          if (revisionChanged) {
+            setResult(undefined);
+            setRunning(false);
+            setInstancePreview(undefined);
+            setSmartConnectResult(undefined);
+            drops.current.clear();
+            promotionDrag.current = undefined;
+          }
           if (changedProject) {
             project.current = nextProject;
+            pendingRequests.current.clear();
+            setFeedback({});
+            setPinFilters({});
+            setForcedMembers(new Set());
+            setReview(undefined);
             setOpen(message.bundleBuses === false ? allGroups(snapshot.nodes) : new Set());
             setCursor(undefined);
             setResult(undefined);
@@ -159,7 +241,7 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
             requestedAnchor.current = undefined;
             requestedFit.current = true;
           }
-          if (changedProject || readOnlySnapshot.current) {
+          if (changedProject || readOnlySnapshot.current && revisionChanged) {
             closePopovers();
             setSmartConnectResult(undefined);
             drops.current.clear();
@@ -176,7 +258,37 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
         case 'themeChanged': setTheme(message.theme); break;
         case 'openSearch': openSearch(); break;
         case 'requestExportDiagram': setExportRequest({ format: message.format }); break;
-        case 'verilatorResult': setRunning(false); setResult(message); break;
+        case 'openProgress':
+          if (message.scanId !== cancelledScan.current) setOpenProgress(message);
+          break;
+        case 'stitchPlan':
+        case 'instancePreview':
+        case 'operationResult': {
+          const request = pendingRequests.current.get(message.requestId);
+          if (!request || !sameScope(currentContext.current, message.ctx) || !sameScope(request.ctx, message.ctx)) break;
+          const expected = request.type === 'planStitch' ? 'stitchPlan' : request.type === 'previewInstance' ?
+            'instancePreview' : 'operationResult';
+          if (message.type !== expected && !(message.type === 'operationResult' && !message.ok)) break;
+          pendingRequests.current.delete(message.requestId);
+          const outdated = message.type !== 'operationResult' && message.ctx.revision !== currentContext.current?.revision;
+          const error = outdated ? 'The canvas changed. Run the preview again.' :
+            message.type === 'operationResult' && !message.ok
+              ? message.issues.map((issue) => issue.message).join(' · ') || 'The host rejected the operation.' : undefined;
+          setFeedback((previous) => ({ ...previous, [request.surface]: { error } }));
+          if (error) request.onFailure?.(error);
+          else if (message.type === 'operationResult') request.onSuccess?.();
+          else if (message.type === 'stitchPlan') setReview((previous) => previous && { ...previous, plan: message.plan });
+          else setInstancePreview(message);
+          break;
+        }
+        case 'verilatorResult':
+          if (lintVersion.current && lintVersion.current !== stateVersion.current) break;
+          if (message.fingerprint && stateFingerprint.current && message.fingerprint !== stateFingerprint.current) break;
+          if (message.ctx && (!sameScope(currentContext.current, message.ctx) ||
+            message.ctx.revision !== currentContext.current?.revision)) break;
+          setRunning(false);
+          setResult(message);
+          break;
         case 'smartConnectResult':
           if (!readOnlySnapshot.current) setSmartConnectResult(message);
           break;
@@ -192,32 +304,39 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
       }
     };
     const unsubscribe = bridge.subscribe(receive);
-    bridge.post({ type: 'ready' });
+    bridge.post({ type: 'ready', api: 1 });
     return unsubscribe;
   }, [bridge, closePopovers, openMapping, openSearch]);
 
   useEffect(() => { document.documentElement.lang = language === 'zh' ? 'zh-Hans' : 'en'; }, [language]);
 
+  const concats = useMemo(() => state ? concatGraph(state) : { nodes: [], edges: [] }, [state]);
+  const graphNodes = useMemo(() => [...(state?.nodes ?? []).map((node) => pinFilters[node.id]
+    ? { ...node, pinFilter: pinFilters[node.id] } : node), ...concats.nodes], [state, pinFilters, concats.nodes]);
   const displayedEdges = useMemo(() => {
     if (!state) return [];
-    return classifyEdges(state.nodes, visibleEdges(state.nodes, expandBundles(state, state.edges, open), open));
-  }, [state, open]);
+    return classifyEdges(graphNodes, visibleEdges<DisplayEdge>(graphNodes,
+      [...expandBundles(state, state.edges, open, forcedMembers), ...concats.edges], open));
+  }, [state, graphNodes, open, forcedMembers, concats.edges]);
   const trace = useMemo(() => {
     if (!state || !traceStart) return;
     if (traceStart.edgeId && displayedEdges.some((edge) => edge.id === traceStart.edgeId)) {
-      return traceFromEdge(state.nodes, displayedEdges, traceStart.edgeId);
+      return traceFromEdge(graphNodes, displayedEdges, traceStart.edgeId);
     }
-    const result = traceFromEndpoint(state.nodes, displayedEdges, traceStart.endpoint);
+    const result = traceFromEndpoint(graphNodes, displayedEdges, traceStart.endpoint);
     return result.nodeIds.size ? result : undefined;
-  }, [state, displayedEdges, traceStart]);
+  }, [state, graphNodes, displayedEdges, traceStart]);
   const highlighted = useMemo(() => new Set([
     ...(trace?.nodeIds ?? []), ...(trace?.endpoints ?? []),
     ...(searchHit && 'nodeId' in searchHit ? [searchHit.nodeId, ...(searchHit.endpoint ? [searchHit.endpoint] : [])] : []),
+    ...(searchHit && 'pins' in searchHit ? searchHit.pins.flatMap(({ nodeId, endpoint }) => endpoint ? [nodeId, endpoint] : [nodeId]) : []),
   ]), [trace, searchHit]);
   const menuWire = displayedEdges.find((edge) => edge.id === menu?.edgeId);
   const editedInstance = state?.nodes.find((node) => node.kind === 'ip' && node.id === instanceEditor?.nodeId);
+  const contextNode = state?.nodes.find((node) => node.kind === 'ip' && node.id === canvasMenu?.nodeId);
+  const existingConcat = state?.concats?.find(({ target }) => target === concatEndpoint);
   const concatTarget = state?.nodes.flatMap((node) => node.busGroups.flatMap((group) => group.pins))
-    .find((pin) => pin.endpoint === concatEndpoint && !pin.connected && (pin.width ?? 0) > 1);
+    .find((pin) => pin.endpoint === concatEndpoint && (existingConcat || !pin.connected) && (pin.width ?? 0) > 1);
   const concatDrivers = useMemo(() => {
     if (!concatEndpoint || !state) return [];
     return state.nodes.flatMap((node) => node.busGroups.flatMap((group) => group.pins.flatMap((pin) =>
@@ -227,7 +346,13 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
   }, [state, concatEndpoint]);
   const signalCounts = useMemo(() => {
     const counts = new Map<SignalKind, number>();
-    for (const { signalKind } of displayedEdges) counts.set(signalKind, (counts.get(signalKind) ?? 0) + 1);
+    for (const edge of displayedEdges) {
+      if (edge.concatTarget && edge.targetEndpoint !== edge.concatTarget) continue;
+      const members = edge.isBus ? structuredMembers(edge) : [];
+      for (const kind of members.length ? members.map(({ signalKind }) => signalKind) : [edge.signalKind]) {
+        counts.set(kind, (counts.get(kind) ?? 0) + 1);
+      }
+    }
     return counts;
   }, [displayedEdges]);
   const hasLegend = signalCounts.size > 0;
@@ -237,18 +362,18 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
 
   const layoutInput = useMemo(() => JSON.stringify([
     state && projectKey(state),
-    state?.nodes.map((node) => [node.id, node.kind, nodeGeometry(node, open)]),
+    graphNodes.map((node) => [node.id, node.kind, nodeGeometry(node, open)]),
     displayedEdges.map((edge) => [edge.id, edge.sourceNode, edge.sourceHandle, edge.targetNode, edge.targetHandle]),
     Object.entries(state?.savedPositions ?? {}).sort(([a], [b]) => a.localeCompare(b)),
-  ]), [state, displayedEdges, open]);
-  const layoutSources = useRef({ state, displayedEdges, open, layout, moved });
-  layoutSources.current = { state, displayedEdges, open, layout, moved };
+  ]), [state, graphNodes, displayedEdges, open]);
+  const layoutSources = useRef({ state, graphNodes, displayedEdges, open, layout, moved });
+  layoutSources.current = { state, graphNodes, displayedEdges, open, layout, moved };
 
   useEffect(() => {
     const input = layoutSources.current;
     if (!input.state?.nodes.length) return;
     let current = true;
-    void layoutCanvas(input.state.nodes, input.displayedEdges, input.open, undefined, input.state.savedPositions).then((next) => {
+    void layoutCanvas(input.graphNodes, input.displayedEdges, input.open, undefined, input.state.savedPositions).then((next) => {
       if (!current) return;
       const anchor = requestedAnchor.current;
       const position = anchor && nodePosition(anchor.id, next);
@@ -268,8 +393,8 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
   const fitBounds = useCallback(() => {
     const container = root.current;
     if (!container?.clientWidth || !container.clientHeight) return false;
-    const { state, open, layout, moved, displayedEdges } = layoutSources.current;
-    const rectangles = (state?.nodes ?? []).flatMap((node) => {
+    const { graphNodes, open, layout, moved, displayedEdges } = layoutSources.current;
+    const rectangles = graphNodes.flatMap((node) => {
       const point = nodePosition(node.id, layout, moved);
       if (!point) return [];
       const { width, height, stubClearance } = nodeGeometry(node, open);
@@ -335,7 +460,23 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
     }
   }, [bridge]);
 
-  const promote = (endpoint: string) => bridge.post({ type: 'promoteToTop', endpoint });
+  const promote = (endpoint: string) => sendRequest('canvas', { type: 'promoteToTop', endpoint });
+
+  function editInstance(node: CanvasNode, anchor: Point) {
+    closePopovers();
+    setInstanceEditor({ nodeId: node.id, anchor });
+  }
+
+  function editConcat(endpoint: string) {
+    closePopovers();
+    setConcatEndpoint(endpoint);
+  }
+
+  function planStitch(scope: StitchScope) {
+    closePopovers();
+    setReview((previous) => ({ scope, plan: previous?.scope.mode === scope.mode ? previous.plan : undefined }));
+    sendRequest('review', { type: 'planStitch', scope });
+  }
 
   function editTieOff(pin: PinPort, x: number, y: number) {
     if (readOnly) return;
@@ -358,16 +499,13 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
   }
 
   const activeIds = useMemo(() => syncIds(state, cursor), [state, cursor]);
-  const nodes = (state?.nodes ?? []).flatMap<FlowNode>((card) => {
+  const nodes = graphNodes.flatMap<FlowNode>((card) => {
     const position = nodePosition(card.id, layout, moved);
     if (!position) return [];
     const node = { id: card.id, position, selectable: false, measured: Object.hasOwn(measured, card.id) ? measured[card.id] : undefined };
     const data: CanvasNodeData = {
       card, open, synced: activeIds, language, readOnly, onReveal: reveal, highlighted, onTracePin: tracePin,
-      onConcat: (pin) => {
-        closePopovers();
-        setConcatEndpoint(pin.endpoint);
-      },
+      onConcat: (pin) => editConcat(pin.endpoint),
       onToggle: (key, id) => {
         requestedAnchor.current = { id, point: position };
         setOpen((previous) => {
@@ -378,14 +516,21 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
         });
       },
     };
+    if (card.kind === 'concat') return [{
+      ...node, type: 'concat', draggable: false, data: {
+        ...data,
+        onActivate: (trace) => trace || readOnly ? tracePin(card.concatTarget!) : editConcat(card.concatTarget!),
+      },
+    }];
     if (card.kind === 'ip') return [{
       ...node, type: 'ipNode', dragHandle: '.ip-header', data: {
         ...data, onPromote: promote, onEditTieOff: editTieOff,
-        onEditInstance: (node, x, y) => {
-          closePopovers();
-          setInstanceEditor({ nodeId: node.id, anchor: { x, y } });
+        onEditInstance: (node, x, y) => editInstance(node, { x, y }),
+        onPinFilter: (filter) => {
+          requestedAnchor.current = { id: card.id, point: position };
+          setPinFilters((previous) => ({ ...previous, [card.id]: filter }));
         },
-        onSetFloating: (endpoint, floating) => bridge.post({ type: 'setFloating', endpoint, floating }),
+        onSetFloating: (endpoint, floating) => sendRequest('canvas', { type: 'setFloating', endpoint, floating }),
         onDrillDown: (instance, module) => {
           closePopovers();
           setSelected(new Set());
@@ -397,8 +542,10 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
     return [{
       ...node, type: 'boundaryPort', dragHandle: '.boundary-header', data: {
         ...data, card: { ...card, kind: card.kind },
-        onRename: (oldName, newName) => bridge.post({ type: 'renameTopPort', oldName, newName }),
-        onRemove: (portName) => bridge.post({ type: 'removeTopPort', portName }),
+        awaitResult: Boolean(context),
+        onRename: (oldName, newName, onResult) => sendRequest('canvas', { type: 'renameTopPort', oldName, newName },
+          () => onResult?.(), onResult),
+        onRemove: (portName, onResult) => sendRequest('canvas', { type: 'removeTopPort', portName }, () => onResult?.(), onResult),
       },
     }];
   });
@@ -464,7 +611,9 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
     if (!state || readOnly) return;
     const groups = busConnection(connection);
     if (groups) {
-      bridge.post({ type: 'connectBus', ...groups });
+      if (context) planStitch({ mode: 'bus', owners: [...new Set([connection.source, connection.target])],
+        groups: [groups.sourceGroup, groups.targetGroup] });
+      else sendRequest('canvas', { type: 'connectBus', ...groups });
       return;
     }
     const endpoints = connectionEndpoints(state.nodes, connection);
@@ -474,28 +623,28 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
       if (drops.current.size >= 16) drops.current.clear();
       drops.current.set(key, pointer.current);
     }
-    bridge.post({ type: 'connect', ...endpoints });
+    sendRequest('canvas', { type: 'connect', ...endpoints });
   }
 
   function applyMapping(fields: Pick<ConnectMessage, 'widthMapping' | 'msb' | 'lsb' | 'customPad' | 'replaceExisting'>) {
     if (!prompt || readOnly) return;
-    setPrompt(undefined);
-    setSmartConnectResult((previous) => previous && { ...previous, widthMismatches: previous.widthMismatches.filter(
-      ({ source, target }) => source !== prompt.source || target !== prompt.target,
-    ) });
-    bridge.post({ type: 'connect', source: prompt.source, target: prompt.target, ...fields });
+    sendRequest('mapping', { type: 'connect', source: prompt.source, target: prompt.target, ...fields }, () => {
+      setPrompt(undefined);
+      setSmartConnectResult((previous) => previous && { ...previous, widthMismatches: previous.widthMismatches.filter(
+        ({ source, target }) => source !== prompt.source || target !== prompt.target,
+      ) });
+    });
   }
 
   const disconnect = useCallback((wires: CanvasEdge[]) => {
     if (readOnly || !wires.length) return;
-    setMenu(undefined);
-    setSelected(new Set());
     const connIds = [...new Set(wires.flatMap((wire) => wire.connIds))];
-    if (connIds.length) bridge.post({ type: 'disconnect', connIds });
-    for (const endpoint of new Set(wires.filter((wire) => !wire.connIds.length).map((wire) => wire.targetEndpoint))) {
-      bridge.post({ type: 'disconnect', endpoint });
+    const finish = () => { setMenu(undefined); setSelected(new Set()); setBatchDelete(undefined); };
+    if (connIds.length) sendRequest('edge', { type: 'disconnect', connIds }, finish);
+    else if (wires.length === 1 && !wires[0].concatTarget) {
+      sendRequest('edge', { type: 'disconnect', endpoint: wires[0].targetEndpoint }, finish);
     }
-  }, [bridge, readOnly]);
+  }, [readOnly, sendRequest]);
 
   const showEdgeMenu = useCallback((wire: CanvasEdge, anchor: Point, extend = false) => {
     closePopovers();
@@ -509,6 +658,11 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
     if (event.altKey) {
       closePopovers();
       setTraceStart({ edgeId: wire.id, endpoint: wire.sourceEndpoint });
+      return;
+    }
+    if (wire.concatTarget) {
+      if (readOnly) reveal(wire);
+      else editConcat(wire.concatTarget);
       return;
     }
     showEdgeMenu(wire, { x: event.clientX, y: event.clientY }, event.metaKey || event.ctrlKey || event.shiftKey);
@@ -529,10 +683,12 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
         return;
       }
       if (typing || event.repeat) return;
-      const hasPopover = Boolean(menuWire || prompt || tiePrompt || editedInstance || concatTarget || searchOpen);
+      const hasPopover = Boolean(menuWire || prompt || tiePrompt || editedInstance || concatTarget || searchOpen ||
+        canvasMenu || review || batchDelete);
       if (event.key === 'Escape' && (hasPopover || trace || selected.size || searchHit)) {
         event.preventDefault();
         closePopovers();
+        setReview(undefined);
         setSelected(new Set());
         setTraceStart(undefined);
         setSearchHit(undefined);
@@ -546,72 +702,111 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
       const edgeElement = target?.closest('.react-flow__edge');
       if (edgeElement && (event.key === 'Enter' || event.key === ' ')) {
         const wire = displayedEdges.find((edge) => edge.id === edgeElement.getAttribute('data-id'));
-        if (wire) {
+        if (wire && !wire.concatTarget) {
           event.preventDefault();
           const bounds = edgeElement.getBoundingClientRect();
           showEdgeMenu(wire, { x: bounds.left + bounds.width / 2, y: bounds.top + bounds.height / 2 }, command);
         }
       }
       if (readOnly) return;
-      if (!prompt && !tiePrompt && !editedInstance && !concatTarget && !searchOpen &&
+      if (!prompt && !tiePrompt && !editedInstance && !concatTarget && !searchOpen && !canvasMenu && !review && !batchDelete &&
         (event.key === 'Delete' || event.key === 'Backspace')) {
-        const wires = displayedEdges.filter((edge) => selected.has(edge.id));
+        const wires = displayedEdges.filter((edge) => selected.has(edge.id) && !edge.concatTarget);
         if (wires.length) {
           event.preventDefault();
-          disconnect(wires);
+          if (wires.some((edge) => edge.isBus && edge.connIds.length > 1)) setBatchDelete(wires);
+          else disconnect(wires);
         }
       }
       if (!hasPopover && command && (key === 'z' || (event.ctrlKey && key === 'y'))) {
         event.preventDefault();
-        bridge.post({ type: key === 'y' || event.shiftKey ? 'redo' : 'undo' });
+        sendRequest('canvas', { type: key === 'y' || event.shiftKey ? 'redo' : 'undo' });
       }
     }
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [bridge, closePopovers, concatTarget, disconnect, displayedEdges, editedInstance, menuWire, navigateBreadcrumb,
-    openSearch, parentDepth, prompt, readOnly, searchHit, searchOpen, selected, showEdgeMenu, tiePrompt, trace]);
+  }, [batchDelete, canvasMenu, closePopovers, concatTarget, disconnect, displayedEdges, editedInstance, menuWire, navigateBreadcrumb,
+    openSearch, parentDepth, prompt, readOnly, review, searchHit, searchOpen, selected, sendRequest, showEdgeMenu, tiePrompt, trace]);
 
   function savePosition(node: FlowNode) {
     const { id, position } = node;
     const original = nodePosition(id, layout);
+    const clearMoved = () => setMoved(({ [id]: _, ...remaining }) => remaining);
     if (!readOnly && (original?.x !== position.x || original?.y !== position.y)) {
       const affected = new Set(displayedEdges.filter((edge) => edge.sourceNode === id || edge.targetNode === id).map((edge) => edge.id));
-      setLayout((current) => ({
-        positions: { ...current.positions, [id]: position },
-        routes: Object.fromEntries(Object.entries(current.routes).filter(([edgeId]) => !affected.has(edgeId))),
-      }));
-      setState((current) => current && { ...current, savedPositions: { ...current.savedPositions, [id]: position } });
-      bridge.post({ type: 'saveLayout', positions: { [id]: position } });
-    }
-    setMoved(({ [id]: _, ...remaining }) => remaining);
+      sendRequest('layout', { type: 'saveLayout', positions: { [id]: position } }, () => {
+        setLayout((current) => ({
+          positions: { ...current.positions, [id]: position },
+          routes: Object.fromEntries(Object.entries(current.routes).filter(([edgeId]) => !affected.has(edgeId))),
+        }));
+        if (!context) setState((current) => current && { ...current, savedPositions: { ...current.savedPositions, [id]: position } });
+        clearMoved();
+      }, clearMoved);
+    } else clearMoved();
   }
 
   function autoLayout() {
-    requestedAnchor.current = undefined;
-    requestedFit.current = true;
-    setMoved({});
-    setState((current) => current && { ...current, savedPositions: undefined });
-    setLayoutRequest((value) => value + 1);
-    if (!readOnly) bridge.post({ type: 'clearLayout' });
+    const reset = () => {
+      requestedAnchor.current = undefined;
+      requestedFit.current = true;
+      setMoved({});
+      if (readOnly || !context) setState((current) => current && { ...current, savedPositions: undefined });
+      setLayoutRequest((value) => value + 1);
+    };
+    if (readOnly) reset();
+    else sendRequest('layout', { type: 'clearLayout' }, reset);
+  }
+
+  function revealPins(pins: PinHit[]) {
+    const opened = new Set(open);
+    const filters: typeof pinFilters = {};
+    for (const { nodeId, endpoint } of pins) {
+      const card = graphNodes.find((node) => node.id === nodeId);
+      if (!card || !endpoint) continue;
+      const group = layoutGroups(card).find((item) => item.pins.some((pin) => pin.endpoint === endpoint));
+      if (group && !isIndividualGroup(group)) opened.add(groupKey(card, group));
+      if (hasPinFilter(card) && !pinWindow(card, opened).visible.has(endpoint)) {
+        const index = pinWindow({ ...card, pinFilter: defaultPinFilter }, opened).pins.findIndex((pin) => pin.endpoint === endpoint);
+        if (index >= 0) filters[card.id] = { ...defaultPinFilter, page: Math.floor(index / PIN_PAGE_SIZE) };
+      }
+    }
+    if (opened.size !== open.size) setOpen(opened);
+    if (Object.keys(filters).length) setPinFilters((previous) => ({ ...previous, ...filters }));
+    return opened.size !== open.size || Object.keys(filters).length > 0;
   }
 
   function selectSearchNode(nodeId: string, endpoint?: string) {
-    const card = state?.nodes.find((node) => node.id === nodeId);
-    if (!card) return;
-    const group = endpoint && layoutGroups(card).find((item) => item.pins.some((pin) => pin.endpoint === endpoint));
-    const key = group && !isIndividualGroup(group) && groupKey(card, group);
     const hit = { nodeId, endpoint };
-    focusRequest.current = { hit, waitFor: key && !open.has(key) ? layout : undefined };
-    if (focusRequest.current.waitFor && key) setOpen((previous) => new Set([...previous, key]));
+    focusRequest.current = { hit, waitFor: revealPins([hit]) ? layout : undefined };
     setSelected(new Set());
     setSearchHit(hit);
   }
 
-  function selectSearchEdge(edgeId: string) {
-    const hit = { edgeId };
-    focusRequest.current = { hit };
+  function selectSearchEdge(edgeId: string, connId?: string, anchor?: Point) {
+    const wire = displayedEdges.find((edge) => edge.id === edgeId);
+    const member = wire && structuredMembers(wire).find((member) => member.connId === connId);
+    if (member && wire?.isBus) {
+      revealPins([{ nodeId: wire.sourceNode, endpoint: member.sourceEndpoint },
+        { nodeId: wire.targetNode, endpoint: member.targetEndpoint }]);
+      setForcedMembers((previous) => new Set([...previous, member.connId]));
+    }
+    const hit = { edgeId: member && wire?.isBus ? `${edgeId}/${member.connId}` : edgeId };
+    focusRequest.current = { hit, waitFor: member && wire?.isBus ? layout : undefined };
     setSearchHit(hit);
-    setSelected(new Set([edgeId]));
+    setSelected(new Set([hit.edgeId]));
+    if (anchor) setMenu({ edgeId: hit.edgeId, anchor });
+  }
+
+  function highlightStitch(source: string, target: string) {
+    const pins = [source, target].flatMap((endpoint) => {
+      const owner = graphNodes.find((node) => node.busGroups.some((group) => group.pins.some((pin) => pin.endpoint === endpoint)));
+      return owner ? [{ nodeId: owner.id, endpoint }] : [];
+    });
+    if (!pins.length) return;
+    const hit = { pins };
+    focusRequest.current = { hit, waitFor: revealPins(pins) ? layout : undefined };
+    setSearchHit(hit);
+    setSelected(new Set());
   }
 
   useEffect(() => {
@@ -620,7 +815,7 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
     const { hit } = request;
     const pointFor = (id: string, endpoint?: string) => {
       const position = nodePosition(id, layout, moved);
-      const node = state?.nodes.find((node) => node.id === id);
+      const node = graphNodes.find((node) => node.id === id);
       if (!position || !node) return;
       const geometry = nodeGeometry(node, open);
       const port = geometry.ports.find((port) => port.id === endpoint);
@@ -629,6 +824,10 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
     };
     let point: Point | undefined;
     if ('nodeId' in hit) point = pointFor(hit.nodeId, hit.endpoint);
+    else if ('pins' in hit) {
+      const points = hit.pins.flatMap(({ nodeId, endpoint }) => pointFor(nodeId, endpoint) ?? []);
+      if (points.length) point = { x: (points[0].x + points.at(-1)!.x) / 2, y: (points[0].y + points.at(-1)!.y) / 2 };
+    }
     else {
       const wire = displayedEdges.find((edge) => edge.id === hit.edgeId);
       if (wire) {
@@ -642,11 +841,11 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
     focusRequest.current = undefined;
     requestedFit.current = false;
     autoFrame.current = false;
-    root.current?.focus({ preventScroll: true });
+    if (!('pins' in hit)) root.current?.focus({ preventScroll: true });
     void flow.setCenter(point.x, point.y, { zoom: Math.max(flow.getZoom(), 0.8), duration: 300 });
-  }, [displayedEdges, flow, layout, moved, open, searchHit, state]);
+  }, [displayedEdges, flow, graphNodes, layout, moved, open, searchHit]);
 
-  const readyToExport = Boolean(state && state.nodes.every((node) => positioned.has(node.id)));
+  const readyToExport = Boolean(state && graphNodes.every((node) => positioned.has(node.id)));
   useEffect(() => {
     if (!exportRequest || !readyToExport || !state) return;
     let current = true;
@@ -676,11 +875,24 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
     return () => { current = false; cancelAnimationFrame(frame); };
   }, [bridge, exportRequest, readyToExport, state, theme]);
 
+  const closeReview = () => {
+    setReview(undefined);
+    setSearchHit((previous) => previous && 'pins' in previous ? undefined : previous);
+  };
+  const batchCount = new Set(batchDelete?.flatMap((edge) => edge.connIds)).size;
+  const batchLabel = batchDelete?.length === 1 && batchDelete[0].isBus ? batchDelete[0].label.split(' · ')[0] : undefined;
+  const batchQuestion = language === 'zh'
+    ? `删除${batchLabel ? ` ${batchLabel} 中的` : ''} ${batchCount} 条信号？`
+    : `Delete ${batchCount} signals${batchLabel ? ` in ${batchLabel}` : ''}?`;
+
   return (
     <div className="stitch-workbench" data-theme={theme} data-preview={Boolean(bridge.preview)}>
       <main className="canvas-area" aria-label={copy.canvas} ref={root} tabIndex={-1}
         onPointerDownCapture={(event) => {
-          if (menu && event.target instanceof Element && !event.target.closest('.edge-action-menu')) setMenu(undefined);
+          if (event.target instanceof Element) {
+            if (menu && !feedback.edge?.pending && !event.target.closest('.edge-action-menu')) setMenu(undefined);
+            if (canvasMenu && !feedback.context?.pending && !event.target.closest('.canvas-menu')) setCanvasMenu(undefined);
+          }
         }}
         onPointerUpCapture={(event) => { pointer.current = { x: event.clientX, y: event.clientY }; }}>
         <ReactFlow nodes={nodes} edges={edges} nodeTypes={nodeTypes} edgeTypes={edgeTypes} colorMode={theme}
@@ -693,6 +905,18 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
           isValidConnection={(connection) => Boolean(!readOnly && state &&
             (busConnection(connection) || connectionEndpoints(state.nodes, connection)))}
           onPaneClick={() => { closePopovers(); setSelected(new Set()); setSearchHit(undefined); }}
+          onPaneContextMenu={context && !readOnly ? (event) => {
+            event.preventDefault();
+            const anchor = { x: event.clientX, y: event.clientY };
+            closePopovers();
+            setCanvasMenu({ anchor, position: flow.screenToFlowPosition(anchor, { snapToGrid: false }) });
+          } : undefined}
+          onNodeContextMenu={(event, node) => {
+            if (node.type !== 'ipNode') return;
+            event.preventDefault();
+            closePopovers();
+            setCanvasMenu({ nodeId: node.id, anchor: { x: event.clientX, y: event.clientY } });
+          }}
           onEdgeClick={clickEdge}
           onEdgeDoubleClick={(_, edge) => { if (edge.data) reveal(edge.data.wire); }}
           onEdgeContextMenu={(event, edge) => {
@@ -711,26 +935,45 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
             onSearch={() => searchOpen ? setSearchOpen(false) : openSearch()}
             onMinimap={() => setMinimapOpen((value) => !value)}
             onExport={(format) => setExportRequest({ format })}
-            onSmartConnect={readOnly ? undefined : () => bridge.post({ type: 'smartConnect' })}
+            onSmartConnect={readOnly ? undefined : () => context
+              ? planStitch({ mode: 'auto', owners: [] })
+              : bridge.post({ type: 'smartConnect' })}
             onFold={() => {
               if (!state) return;
               setFolded(!folded);
               setOpen(folded ? allGroups(state.nodes) : new Set());
+              setForcedMembers(new Set());
               requestedFit.current = true;
               setLayoutRequest((value) => value + 1);
               bridge.post({ type: 'toggleBundle', bundleBuses: !folded });
             }}
             onLayout={autoLayout}
-            onVerilator={readOnly ? undefined : () => { setRunning(true); setResult(undefined); bridge.post({ type: 'runVerilator' }); }}
+            onVerilator={readOnly ? undefined : () => {
+              lintVersion.current = stateVersion.current;
+              setRunning(true);
+              setResult(undefined);
+              bridge.post({ type: 'runVerilator' });
+            }}
             onTheme={(next) => { setTheme(next); bridge.post({ type: 'toggleTheme', theme: next }); }}
             onOpenYaml={readOnly ? undefined : () => bridge.post({ type: 'openYaml' })}
             onLanguage={(next) => { setLanguage(next); bridge.post({ type: 'toggleLanguage', language: next }); }}>
+            <SmartOpenBar progress={openProgress} mode={mode} issues={state?.issues} language={language}
+              pending={feedback.open?.pending} error={feedback.open?.error}
+              onCancel={(scanId) => {
+                cancelledScan.current = scanId;
+                setOpenProgress(undefined);
+                bridge.post({ type: 'cancelOpen', scanId });
+              }}
+              onSave={context ? () => sendRequest('open', { type: 'saveDraft' }) : undefined} />
             {hierarchy && <BreadcrumbBar context={hierarchy} language={language} onNavigate={navigateBreadcrumb}
-              onPromote={() => bridge.post({ type: 'promoteSubProject' })} />}
+              onPromote={() => sendRequest('canvas', { type: 'promoteSubProject' })} />}
             {trace && <button type="button" className="trace-chip" onClick={() => setTraceStart(undefined)}>
               <span aria-hidden="true">× </span>{copy.clearTrace}
             </button>}
             {exportFailed && <p className="sync-pill" role="status">{copy.exportFailed}</p>}
+            {(feedback.canvas?.error || feedback.layout?.error) && <p className="sync-pill mapping-error" role="alert">
+              {feedback.canvas?.error ?? feedback.layout?.error}
+            </p>}
             <CanvasSearch open={searchOpen} language={language} nodes={state?.nodes ?? []} edges={displayedEdges}
               onSelectNode={selectSearchNode} onSelectEdge={selectSearchEdge} onClose={() => setSearchOpen(false)} />
           </TopToolbar>
@@ -741,35 +984,82 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
         {menu && menuWire && <EdgeActionMenu wire={menuWire} language={language} readOnly={readOnly}
           x={canvasAnchor(root.current, menu.anchor).screenX} y={canvasAnchor(root.current, menu.anchor).screenY}
           tracing={trace?.edgeIds.has(menuWire.id) ?? false}
-          onRenameNet={(netId, newName) => bridge.post({ type: 'renameNet', netId, newName })}
+          {...feedback.edge} awaitResult={Boolean(context)}
+          onRenameNet={(netId, newName) => sendRequest('edge', { type: 'renameNet', netId, newName },
+            context ? () => setMenu(undefined) : undefined)}
           onDelete={() => disconnect([menuWire])}
+          onExpandMember={(connId) => selectSearchEdge(menuWire.id, connId, menu.anchor)}
           onEditMapping={menuWire.allowedMappings?.length && menuWire.sourceWidth != null && menuWire.targetWidth != null &&
             menuWire.sourceWidth !== menuWire.targetWidth && !menuWire.isBus
             ? () => editMapping(menuWire, menu.anchor.x, menu.anchor.y) : undefined}
-          onToggleInvert={(connId, invert) => bridge.post({ type: 'toggleInvert', connId, invert })}
+          onToggleInvert={(connId, invert) => sendRequest('edge', { type: 'toggleInvert', connId, invert })}
           onToggleTrace={() => {
             setTraceStart(trace?.edgeIds.has(menuWire.id) ? undefined : { edgeId: menuWire.id, endpoint: menuWire.sourceEndpoint });
             setMenu(undefined);
           }}
           onClose={() => setMenu(undefined)} />}
+        {batchDelete && <section role="dialog" aria-label={batchQuestion} className="mapping-popover batch-delete">
+          <header><h2>{batchQuestion}</h2>
+            <button type="button" className="popover-close" aria-label={copy.close} onClick={() => setBatchDelete(undefined)}>×</button>
+          </header>
+          {feedback.edge?.error && <p role="alert" className="mapping-error">{feedback.edge.error}</p>}
+          <button type="button" className="mapping-apply" disabled={feedback.edge?.pending}
+            onClick={() => disconnect(batchDelete)}>{copy.disconnect}</button>
+        </section>}
+        {canvasMenu && (contextNode || canvasMenu.position) && <CanvasMenu key={contextNode?.id ?? 'library'}
+          language={language} x={canvasAnchor(root.current, canvasMenu.anchor).screenX}
+          y={canvasAnchor(root.current, canvasMenu.anchor).screenY} packages={state?.ipTree ?? []}
+          node={contextNode} readOnly={readOnly} {...feedback.context}
+          onAdd={(packageId) => canvasMenu.position && sendRequest('context',
+            { type: 'quickAdd', packageId, position: canvasMenu.position }, () => setCanvasMenu(undefined))}
+          onEdit={() => { if (contextNode) editInstance(contextNode, canvasMenu.anchor); }}
+          onDuplicate={() => contextNode && sendRequest('context', { type: 'duplicateInstance', instanceName: contextNode.id },
+            () => setCanvasMenu(undefined))}
+          onDelete={() => contextNode && sendRequest('context', { type: 'removeInstance', instanceName: contextNode.id },
+            () => setCanvasMenu(undefined))}
+          onEnter={() => {
+            if (!contextNode) return;
+            closePopovers();
+            bridge.post({ type: 'drillDown', instance: contextNode.id, module: contextNode.subtitle });
+          }}
+          onOpenRtl={() => {
+            if (contextNode?.sourceFile) bridge.post({ type: 'revealSource', file: 'rtl',
+              path: contextNode.sourceFile, line: contextNode.sourceLine ?? 1 });
+          }}
+          onClose={() => setCanvasMenu(undefined)} />}
         {instanceEditor && editedInstance && !readOnly && <InstanceEditPopover node={editedInstance} language={language}
           x={canvasAnchor(root.current, instanceEditor.anchor).screenX} y={canvasAnchor(root.current, instanceEditor.anchor).screenY}
           existingNames={state?.nodes.filter((node) => node.kind === 'ip').map((node) => node.id) ?? []}
-          onSave={(payload) => { setInstanceEditor(undefined); bridge.post({ type: 'updateInstance', ...payload }); }}
-          onDuplicate={(instanceName) => { setInstanceEditor(undefined); bridge.post({ type: 'duplicateInstance', instanceName }); }}
-          onDelete={(instanceName) => { setInstanceEditor(undefined); bridge.post({ type: 'removeInstance', instanceName }); }}
+          {...feedback.instance} preview={instancePreview}
+          onPreview={context ? (payload) => {
+            setInstancePreview(undefined);
+            sendRequest('instance', { type: 'previewInstance', ...payload });
+          } : undefined}
+          onSave={(payload) => sendRequest('instance', { type: 'updateInstance', ...payload }, () => setInstanceEditor(undefined))}
+          onDuplicate={(instanceName) => sendRequest('instance', { type: 'duplicateInstance', instanceName }, () => setInstanceEditor(undefined))}
+          onDelete={(instanceName) => sendRequest('instance', { type: 'removeInstance', instanceName }, () => setInstanceEditor(undefined))}
           onClose={() => setInstanceEditor(undefined)} />}
         {concatTarget?.width && !readOnly && <GlueConcatDialog open language={language} targetEndpoint={concatTarget.endpoint}
-          targetWidth={concatTarget.width} candidateDrivers={concatDrivers}
+          targetWidth={concatTarget.width} candidateDrivers={concatDrivers} initialSources={existingConcat?.sources} {...feedback.concat}
           onClose={() => setConcatEndpoint(undefined)}
-          onApply={(target, sources) => { setConcatEndpoint(undefined); bridge.post({ type: 'setConcat', target, sources }); }} />}
+          onApply={(target, sources) => sendRequest('concat', { type: 'setConcat', target, sources }, () => setConcatEndpoint(undefined))} />}
+        {review && !readOnly && <StitchReview plan={review.plan} language={language} {...feedback.review}
+          owners={state?.nodes.filter((node) => node.kind === 'ip').map(({ id }) => id)}
+          onReplan={review.scope.mode === 'auto' ? (owners, domains) => planStitch({ mode: 'auto', owners, domains }) : undefined}
+          onHighlight={highlightStitch} onClose={closeReview}
+          onApply={(selected) => {
+            if (review.plan) sendRequest('review', { type: 'applyStitch', planId: review.plan.planId, selected }, closeReview);
+          }} />}
         {!readOnly && smartConnectResult && <SmartConnectBanner {...smartConnectResult} language={language}
           onClose={() => setSmartConnectResult(undefined)} onMapWidth={(mismatch, x, y) => openMapping(mismatch, { x, y })} />}
         {!readOnly && prompt && <WidthMappingPopover key={JSON.stringify([prompt.source, prompt.target, prompt.replaceExisting])}
           prompt={prompt} language={language}
+          pending={feedback.mapping?.pending} failure={feedback.mapping?.error}
           onClose={() => setPrompt(undefined)} onApply={applyMapping} />}
         {!readOnly && tiePrompt && <TieOffPopover key={tiePrompt.endpoint} prompt={tiePrompt} language={language}
-          onClose={() => setTiePrompt(undefined)} onApply={(message) => { setTiePrompt(undefined); bridge.post(message); }} />}
+          pending={feedback.tie?.pending} failure={feedback.tie?.error}
+          onClose={() => setTiePrompt(undefined)}
+          onApply={(message) => sendRequest('tie', message, () => setTiePrompt(undefined))} />}
       </main>
       {bridge.preview && state && <CodePreview host={bridge.preview} state={state} language={language}
         cursor={cursor} onCursor={(fileKind, line) => setCursor({ fileKind, line })} />}

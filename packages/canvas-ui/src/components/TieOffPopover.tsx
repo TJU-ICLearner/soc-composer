@@ -6,11 +6,13 @@ import { useCanvasPopover } from './useCanvasPopover';
 export type TieOffPrompt = Pick<PinPort, 'endpoint' | 'portName' | 'width' | 'tieOff'> & { screenX: number; screenY: number };
 export type TieOffMessage = Extract<HostMessage, { type: 'setTieOff' }>;
 
-const literalPattern = /^(?:\d+'[bBdDhHoO][0-9a-fA-F_xXzZ?]+|'[01xzXZ]|\d+)$/;
+const literalPattern = /^(?:\d+'(?:b[01xz?_]+|o[0-7xz?_]+|d(?:[0-9_]+|[xz?])|h[0-9a-fxz?_]+)|'[01xz]|\d+)$/i;
 
-export function TieOffPopover({ prompt, language, onClose, onApply }: {
+export function TieOffPopover({ prompt, language, pending, failure, onClose, onApply }: {
   prompt: TieOffPrompt;
   language: Language;
+  pending?: boolean;
+  failure?: string;
   onClose: () => void;
   onApply: (message: TieOffMessage) => void;
 }) {
@@ -50,9 +52,10 @@ export function TieOffPopover({ prompt, language, onClose, onApply }: {
           onChange={(event) => setValue(event.target.value)} />
       </label>
       {error && <p id={`${titleId}-error`} className="mapping-error" role="status">{copy.badLiteral}</p>}
+      {failure && <p className="mapping-error" role="alert">{failure}</p>}
       <div className="tie-footer">
-        {prompt.tieOff && <button type="button" className="tie-clear" onClick={() => apply('')}>{copy.clearTieOff}</button>}
-        <button type="submit" className="mapping-apply" disabled={!valid}>{copy.applyTieOff}</button>
+        {prompt.tieOff && <button type="button" className="tie-clear" disabled={pending} onClick={() => apply('')}>{copy.clearTieOff}</button>}
+        <button type="submit" className="mapping-apply" disabled={!valid || pending}>{copy.applyTieOff}</button>
       </div>
     </form>
   );

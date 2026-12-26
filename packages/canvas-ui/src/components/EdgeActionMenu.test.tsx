@@ -74,14 +74,31 @@ it('shows only applicable actions for read-only wires, buses, and inouts', () =>
   for (const name of ['重命名信号', '~ 取反', '位宽映射', '删除']) {
     expect(screen.queryByRole('button', { name })).toBeNull();
   }
-  rerender(<EdgeActionMenu {...options} wire={{ ...options.wire, isBus: true, label: 'APB · 5', connIds: ['a', 'b'] }} />);
+  const onExpandMember = vi.fn();
+  rerender(<EdgeActionMenu {...options} onExpandMember={onExpandMember} wire={{
+    ...options.wire, isBus: true, label: 'APB · 5', connIds: ['a', 'b'],
+    members: [
+      { connId: 'a', netId: 'net:paddr', netName: 'paddr', sourceEndpoint: 'TOP:paddr', targetEndpoint: 'u_apb.paddr',
+        signalKind: 'bus_ctrl', sourceWidth: 8, targetWidth: 8, invert: false, yamlLine: null, verilogLine: null,
+        widthMapping: 'FULL', mappingLabel: '' },
+      { connId: 'b', netId: 'net:pwrite', netName: 'pwrite', sourceEndpoint: 'TOP:pwrite', targetEndpoint: 'u_apb.pwrite',
+        signalKind: 'bus_ctrl', sourceWidth: 1, targetWidth: 1, invert: false, yamlLine: null, verilogLine: null,
+        widthMapping: 'FULL', mappingLabel: '' },
+    ],
+  }} />);
   expect(screen.getByRole('dialog', { name: 'APB · 5' })).toBeTruthy();
   expect(screen.queryByRole('button', { name: 'Rename Net' })).toBeNull();
   expect(screen.queryByRole('button', { name: '~ Invert' })).toBeNull();
+  fireEvent.change(screen.getByRole('combobox', { name: 'Open signal' }), { target: { value: 'b' } });
+  expect(onExpandMember).toHaveBeenCalledExactlyOnceWith('b');
   fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+  expect(options.onDelete).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole('button', { name: 'Delete 2 signals in APB?' }));
   expect(options.onDelete).toHaveBeenCalledExactlyOnceWith(['a', 'b']);
-  rerender(<EdgeActionMenu {...options} onEditMapping={undefined} wire={{ ...options.wire, isInout: true }} />);
+  rerender(<EdgeActionMenu {...options} onEditMapping={undefined} awaitResult error="Net name already exists"
+    wire={{ ...options.wire, isInout: true }} />);
   expect(screen.getByRole('button', { name: 'Rename Net' })).toBeTruthy();
   expect(screen.queryByRole('button', { name: '~ Invert' })).toBeNull();
   expect(screen.queryByRole('button', { name: 'Map Width' })).toBeNull();
+  expect(screen.getByRole('alert').textContent).toBe('Net name already exists');
 });

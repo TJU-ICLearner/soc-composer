@@ -16,6 +16,9 @@ it('localizes actions and retains RTL terminology', () => {
   expect(strings('zh').top_outputs).toBe('TOP OUTPUTS');
   expect(strings('zh').top_inouts).toBe('TOP INOUTS');
   expect(strings('zh').verilatorRunning).toContain('Verilator');
+  expect(busToggleLabel('en', false)).toBe('Fold Buses');
+  expect(busToggleLabel('en', true)).toBe('Unfold Buses');
+  expect(busToggleLabel('zh', false)).toBe('折叠总线');
   expect(busToggleLabel('zh', true)).toBe('总线已折叠');
 });
 

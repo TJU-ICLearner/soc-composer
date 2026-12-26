@@ -3,6 +3,26 @@ export type Theme = 'light' | 'dark';
 export type FileKind = 'yaml' | 'verilog';
 export type DiagramFormat = 'svg' | 'png';
 export type SignalKind = 'clock' | 'reset' | 'bus_ctrl' | 'bus_data' | 'irq' | 'inout' | 'signal';
+export type SessionMode = 'existing' | 'draft' | 'inspect';
+export type CanvasContext = { sessionId: string; revision: number; instancePath: string[] };
+export type Issue = { code: string; severity: 'info' | 'warning' | 'error'; message: string;
+  path?: string; line?: number; expression?: string };
+export type ParameterMeta = { name: string; defaultExpr: string; effective: string; overridable: boolean; sourceLine?: number };
+export type ConcatEdge = { target: string; sources: string[]; verilogLine?: number };
+export type StitchScope = { mode: 'auto' | 'exact' | 'clk-rst' | 'bus'; owners: string[];
+  groups?: [string, string]; domains?: Record<string, string> };
+export type StitchRow = { id: string; source: string; target: string; rule: string; reason: string;
+  status: 'ready' | 'review' | 'blocked' | 'width' | 'already'; confidence: 'high' | 'medium' | 'low';
+  checked: boolean; sourceWidth: number | null; targetWidth: number | null; allowedMappings: string[] };
+export type StitchChoice = { id: string; widthMapping?: string; msb?: number; lsb?: number; customPad?: string };
+export type StitchPlan = { planId: string; fingerprint: string; rows: StitchRow[]; unmatched: string[];
+  planned: number; skipped: number; issues: Issue[] };
+export type ScanPhase = 'walk' | 'parse' | 'elaborate';
+export type OpenProgress = { type: 'openProgress'; scanId: string; phase: ScanPhase; done: number; total?: number };
+export type RequestContext = { ctx: CanvasContext; requestId: string };
+export type InstancePreview = RequestContext & { type: 'instancePreview'; parameters: ParameterMeta[];
+  affectedConnIds: string[]; issues: Issue[] };
+export type OperationResult = RequestContext & { type: 'operationResult'; ok: boolean; issues: Issue[]; applied?: number };
 
 export interface PinPort {
   signalKind?: SignalKind;
@@ -22,6 +42,7 @@ export interface PinPort {
 }
 
 export interface BusGroup {
+  interfaceId?: string;
   id: string;
   label: string;
   protocol: string;
@@ -35,10 +56,11 @@ export interface CanvasNode {
   childCount?: number;
   subSpecPath?: string;
   id: string;
-  kind: 'top_inputs' | 'top_inouts' | 'top_outputs' | 'ip';
+  kind: 'top_inputs' | 'top_inouts' | 'top_outputs' | 'ip' | 'concat';
   title: string;
   subtitle: string;
   params: Record<string, string>;
+  parameters?: ParameterMeta[];
   yamlLine: number | null;
   verilogLine: number | null;
   sourceFile: string;
@@ -46,7 +68,11 @@ export interface CanvasNode {
   hasError: boolean;
   hasWarning: boolean;
   busGroups: BusGroup[];
+  pinFilter?: PinFilterState;
+  concatTarget?: string;
 }
+
+export type PinFilterState = { mode: 'all' | 'unconnected' | 'issues' | 'input' | 'output'; query: string; page: number };
 
 export type SourceLines = Pick<PinPort, 'yamlLine' | 'verilogLine'>;
 
@@ -59,12 +85,14 @@ export interface CanvasNodeData extends Record<string, unknown> {
   highlighted?: ReadonlySet<string>;
   onTracePin?: (endpoint: string) => void;
   onConcat?: (pin: PinPort) => void;
+  onPinFilter?: (filter: PinFilterState) => void;
   onToggle: (key: string, nodeId: string) => void;
   onReveal: (source: SourceLines) => void;
 }
 
 export interface CanvasEdge {
   signalKind?: SignalKind;
+  concatTarget?: string;
   id: string;
   netId: string;
   netName: string;
@@ -79,9 +107,7 @@ export interface CanvasEdge {
   label: string;
   signals: string[];
   connIds: string[];
-  members?: (Pick<CanvasEdge, 'yamlLine' | 'verilogLine' | 'widthMapping' | 'mappingLabel' |
-    'sourceWidth' | 'targetWidth' | 'mappingMsb' | 'mappingLsb' | 'mappingCustom' | 'allowedMappings' | 'invert'> &
-    Partial<Pick<CanvasEdge, 'netId' | 'netName'>>)[];
+  members?: (CanvasEdgeMember | LegacyCanvasEdgeMember)[];
   widthMapping: string;
   mappingLabel: string;
   sourceWidth?: number | null;
@@ -98,6 +124,15 @@ export interface CanvasEdge {
   yamlLine: number | null;
   verilogLine: number | null;
 }
+
+type LegacyCanvasEdgeMember = Pick<CanvasEdge, 'yamlLine' | 'verilogLine' | 'widthMapping' | 'mappingLabel' |
+  'sourceWidth' | 'targetWidth' | 'mappingMsb' | 'mappingLsb' | 'mappingCustom' | 'allowedMappings' | 'invert'> &
+  Partial<Pick<CanvasEdge, 'netId' | 'netName'>>;
+
+export type CanvasEdgeMember = LegacyCanvasEdgeMember & {
+  connId: string; netId: string; netName: string; sourceEndpoint: string; targetEndpoint: string;
+  signalKind: SignalKind; sourceWidth: number | null; targetWidth: number | null; invert: boolean;
+};
 
 export interface BreadcrumbEntry {
   instance: string;
@@ -134,6 +169,9 @@ export interface CanvasState {
   hierarchyContext?: HierarchyContext;
   nodes: CanvasNode[];
   edges: CanvasEdge[];
+  issues?: Issue[];
+  concats?: ConcatEdge[];
+  fingerprint?: string;
   savedPositions?: Record<string, { x: number; y: number }>;
   drcFindings: DrcFinding[];
   lineIndex: { yaml: Record<string, string[]>; verilog: Record<string, string[]> };
@@ -241,8 +279,8 @@ export type ConnectMessage = {
   replaceExisting?: boolean;
 };
 
-export type HostMessage =
-  | { type: 'ready' }
+type LegacyHostMessage =
+  | { type: 'ready'; api?: 1 }
   | { type: 'revealSource'; file: FileKind | 'rtl'; path?: string; line: number }
   | ConnectMessage
   | { type: 'disconnect'; connIds?: string[]; endpoint?: string }
@@ -274,10 +312,34 @@ export type HostMessage =
   | { type: 'undo' }
   | { type: 'redo' };
 
-export type VerilatorResult = { type: 'verilatorResult'; passed: boolean; walltimeMs?: number; message: string };
+export type EditMessage = Extract<LegacyHostMessage, { type: 'connect' | 'disconnect' | 'setTieOff' |
+  'setFloating' | 'applyQuickFix' | 'promoteSubProject' | 'promoteToTop' | 'renameTopPort' | 'removeTopPort' |
+  'updateInstance' | 'removeInstance' | 'duplicateInstance' | 'renameNet' | 'saveLayout' | 'clearLayout' |
+  'connectBus' | 'toggleInvert' | 'setConcat' | 'undo' | 'redo' }>;
+
+export type HostMessage =
+  | Exclude<LegacyHostMessage, EditMessage>
+  | (EditMessage & Partial<RequestContext>)
+  | { type: 'cancelOpen'; scanId: string }
+  | (RequestContext & (
+    { type: 'saveDraft' } |
+    { type: 'quickAdd'; packageId: string; position: { x: number; y: number } } |
+    { type: 'planStitch'; scope: StitchScope } |
+    { type: 'applyStitch'; planId: string; selected: StitchChoice[] } |
+    { type: 'previewInstance'; instanceName: string; newName?: string; params: Record<string, string> }
+  ));
+
+export type VerilatorResult = { type: 'verilatorResult'; passed: boolean; walltimeMs?: number; message: string;
+  ctx?: CanvasContext; fingerprint?: string };
 
 export type CanvasMessage =
-  | { type: 'state'; state: HostCanvasState; language?: Language; bundleBuses?: boolean; theme?: Theme }
+  | { type: 'state'; state: HostCanvasState; language?: Language; bundleBuses?: boolean; theme?: Theme;
+    ctx?: CanvasContext; mode?: SessionMode; dirty?: boolean; lossless?: boolean; canUndo?: boolean; canRedo?: boolean;
+    fingerprint?: string }
+  | OpenProgress
+  | (RequestContext & { type: 'stitchPlan'; plan: StitchPlan })
+  | InstancePreview
+  | OperationResult
   | { type: 'cursorChanged'; fileKind: FileKind; line: number }
   | { type: 'widthMismatch'; prompt: WidthMismatchPrompt }
   | { type: 'smartConnectResult'; applied: number; skipped: number; widthMismatches: SmartConnectMismatch[] }

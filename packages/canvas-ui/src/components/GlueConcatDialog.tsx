@@ -7,6 +7,9 @@ interface Props {
   language: Language;
   targetEndpoint: string;
   targetWidth: number;
+  initialSources?: string[];
+  pending?: boolean;
+  error?: string;
   candidateDrivers: { endpoint: string; label: string; width: number }[];
   onApply: (target: string, sourcesMsbToLsb: string[]) => void;
   onClose: () => void;
@@ -15,21 +18,22 @@ interface Props {
 const labels = {
   en: { title: 'Concatenate Signals', source: 'Source Signal', choose: 'Choose a source', add: 'Add',
     order: 'MSB → LSB', bits: 'bits', up: 'Move Up', down: 'Move Down', remove: 'Remove',
-    preview: 'Verilog Preview', apply: 'Apply' },
+    preview: 'Verilog Preview', apply: 'Apply', clear: 'Clear Concat' },
   zh: { title: '信号拼接', source: '源信号', choose: '选择源信号', add: '添加',
     order: '最高位 → 最低位', bits: '位', up: '上移', down: '下移', remove: '移除',
-    preview: 'Verilog 预览', apply: '应用' },
+    preview: 'Verilog 预览', apply: '应用', clear: '清除拼接' },
 };
 
 export function GlueConcatDialog({ open, ...props }: Props) {
   return open ? <ConcatBuilder key={props.targetEndpoint} {...props} /> : null;
 }
 
-function ConcatBuilder({ language, targetEndpoint, targetWidth, candidateDrivers, onApply, onClose }: Omit<Props, 'open'>) {
+function ConcatBuilder({ language, targetEndpoint, targetWidth, candidateDrivers, initialSources, pending, error,
+  onApply, onClose }: Omit<Props, 'open'>) {
   const copy = labels[language];
   const titleId = useId();
   const [choice, setChoice] = useState('');
-  const [order, setOrder] = useState<string[]>([]);
+  const [order, setOrder] = useState<string[]>(() => [...(initialSources ?? [])]);
   const drivers = new Map(candidateDrivers
     .filter(({ endpoint, width }) => endpoint && endpoint !== targetEndpoint && Number.isInteger(width) && width > 0)
     .map((driver) => [driver.endpoint, driver]));
@@ -86,7 +90,7 @@ function ConcatBuilder({ language, targetEndpoint, targetWidth, candidateDrivers
       </div>
       <ol aria-labelledby={`${titleId}-order`} style={{ margin: 0, paddingInlineStart: 24 }}>
         {order.map((endpoint, index) => (
-          <li key={endpoint}>
+          <li key={`${index}:${endpoint}`}>
             <div className="tie-presets" style={{ alignItems: 'center' }}>
               <code style={{ flexGrow: 1, overflowWrap: 'anywhere' }}>{drivers.get(endpoint)?.label || endpoint}</code>
               <button type="button" aria-label={`${copy.up} ${endpoint}`} disabled={index === 0}
@@ -94,7 +98,7 @@ function ConcatBuilder({ language, targetEndpoint, targetWidth, candidateDrivers
               <button type="button" aria-label={`${copy.down} ${endpoint}`} disabled={index === order.length - 1}
                 onClick={() => move(index, 1)}>↓</button>
               <button type="button" aria-label={`${copy.remove} ${endpoint}`}
-                onClick={() => setOrder((previous) => previous.filter((source) => source !== endpoint))}>×</button>
+                onClick={() => setOrder((previous) => previous.filter((_, position) => position !== index))}>×</button>
             </div>
           </li>
         ))}
@@ -102,7 +106,12 @@ function ConcatBuilder({ language, targetEndpoint, targetWidth, candidateDrivers
       <output aria-label={copy.preview} className="mapping-preview" style={{ overflowWrap: 'anywhere' }}>
         {`{${order.join(', ')}}`}
       </output>
-      <button type="submit" className="mapping-apply" disabled={!valid}>{copy.apply}</button>
+      {error && <p className="mapping-error" role="alert">{error}</p>}
+      <div className="tie-presets">
+        {!!initialSources?.length && <button type="button" className="menu-delete" disabled={pending}
+          onClick={() => onApply(targetEndpoint, [])}>{copy.clear}</button>}
+        <button type="submit" className="mapping-apply" disabled={!valid || pending}>{copy.apply}</button>
+      </div>
     </form>
   );
 }

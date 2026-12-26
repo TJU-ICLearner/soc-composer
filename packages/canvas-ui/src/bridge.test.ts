@@ -100,4 +100,37 @@ describe('host bridge', () => {
     bridge.post({ type: 'smartConnect' });
     expect(receive).toHaveBeenLastCalledWith({ type: 'smartConnectResult', applied: 0, skipped: 0, widthMismatches: [] });
   });
+
+  it('forwards v2.1 inbound protocol messages and supports preview planStitch, previewInstance, and quickAdd', () => {
+    const host = new EventTarget();
+    const postMessage = vi.fn();
+    const bridge = new HostBridge(Object.assign(host, { acquireVsCodeApi: () => ({ postMessage }) }) as unknown as Window);
+    const receive = vi.fn();
+    bridge.subscribe(receive);
+    const ctx = { sessionId: 's1', revision: 1, instancePath: [] };
+    const messages: CanvasMessage[] = [
+      { type: 'openProgress', scanId: 'scan-1', phase: 'walk', done: 1, total: 3 },
+      { type: 'stitchPlan', ctx, requestId: 'r1', plan: { planId: 'p1', fingerprint: '1', rows: [], unmatched: [], planned: 0, skipped: 0, issues: [] } },
+      { type: 'instancePreview', ctx, requestId: 'r2', parameters: [], affectedConnIds: [], issues: [] },
+      { type: 'operationResult', ctx, requestId: 'r3', ok: true, issues: [], applied: 1 },
+    ];
+    for (const data of messages) host.dispatchEvent(new MessageEvent('message', { data }));
+    expect(receive.mock.calls.map(([msg]) => msg)).toEqual(messages);
+
+    const preview = new HostBridge(new EventTarget() as unknown as Window);
+    const previewEvents: CanvasMessage[] = [];
+    preview.subscribe((msg) => previewEvents.push(msg));
+    preview.post({ type: 'ready', api: 1 });
+    const latestCtx = () => {
+      const stateMsg = [...previewEvents].reverse().find((msg) => msg.type === 'state');
+      return stateMsg && stateMsg.type === 'state' ? stateMsg.ctx! : ctx;
+    };
+    preview.post({ type: 'planStitch', ctx: latestCtx(), requestId: 'req-plan', scope: { mode: 'auto', owners: [] } });
+    expect(previewEvents.at(-1)).toMatchObject({ type: 'stitchPlan', requestId: 'req-plan' });
+    preview.post({ type: 'quickAdd', ctx: latestCtx(), requestId: 'req-add', packageId: 'apb_slave', position: { x: 120, y: 80 } });
+    expect(previewEvents.at(-1)).toMatchObject({ type: 'operationResult', requestId: 'req-add', ok: true });
+    preview.post({ type: 'previewInstance', ctx: latestCtx(), requestId: 'req-prev', instanceName: 'u_apb', newName: 'u_apb',
+      params: { ADDR_WIDTH: '16' } });
+    expect(previewEvents.at(-1)).toMatchObject({ type: 'instancePreview', requestId: 'req-prev', issues: [] });
+  });
 });

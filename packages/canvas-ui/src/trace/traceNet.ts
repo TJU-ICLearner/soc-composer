@@ -1,4 +1,5 @@
 import type { DisplayEdge } from '../graph';
+import { structuredMembers } from '../graph';
 import type { CanvasEdge, CanvasNode } from '../types';
 
 export interface TraceResult {
@@ -16,8 +17,11 @@ interface Connection {
 
 function edgeConnections(edge: DisplayEdge): Connection[] {
   const primary = { edge, source: edge.sourceEndpoint, target: edge.targetEndpoint,
-    netId: edge.originId ? undefined : edge.netId || undefined };
+    netId: edge.originId && !structuredMembers(edge).length ? undefined : edge.netId || undefined };
   if (!edge.isBus) return [primary];
+  const structured = structuredMembers(edge);
+  if (structured.length) return structured.map(({ sourceEndpoint: source, targetEndpoint: target, netId }) =>
+    ({ edge, source, target, netId }));
 
   // Bundles are visual groups. Their net ID belongs to the primary connection only.
   const members = edge.signals.flatMap((signal) => {

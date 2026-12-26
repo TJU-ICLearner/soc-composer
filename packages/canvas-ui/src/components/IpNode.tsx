@@ -1,9 +1,11 @@
-import { useLayoutEffect, useRef, type CSSProperties, type MouseEvent } from 'react';
+import { useLayoutEffect, useRef, useState, type CSSProperties, type MouseEvent } from 'react';
 import { useUpdateNodeInternals, type Node, type NodeProps } from '@xyflow/react';
 import { strings } from '../i18n';
-import { groupKey, isIndividualGroup, pinSide, pinStub, PORT_STUB_LENGTH, PORT_STUB_WIDTH, sockets } from '../layout/geometry';
+import { defaultPinFilter, groupKey, hasPinFilter, isIndividualGroup, pinSide, pinStub, pinWindow,
+  PORT_STUB_LENGTH, PORT_STUB_WIDTH, sockets } from '../layout/geometry';
 import type { BusGroup, CanvasNodeData, PinPort } from '../types';
 import { NodeSocket, pinRange } from './NodeSocket';
+import { hiddenPinsLabel, PinFilter } from './PinFilter';
 
 export type IpFlowNode = Node<CanvasNodeData & {
   onRevealRtl: (path: string, line: number) => void;
@@ -52,7 +54,7 @@ function PinRow({ pin, group, data }: { pin: PinPort; group: BusGroup; data: IpF
         {...(!data.readOnly && { type: 'button', onClick: stub === 'tie' ? editTieOff : () => data.onSetFloating(pin.endpoint, false) })}>
         <span>{stub === 'tie' ? `⊥ ${pin.tieOff}` : copy.floatPin}</span>
       </Stub>}
-      {!data.readOnly && !pin.connected && <>
+      {!data.readOnly && !pin.connected && <div className="pin-actions">
         <button type="button" className="pin-action promote-pin nodrag nopan" data-direction={pin.direction}
           title={copy.promotePin(pin.portName)} aria-label={copy.promotePin(pin.portName)}
           onClick={() => data.onPromote(pin.endpoint)}>{copy.promoteTop}</button>
@@ -64,7 +66,7 @@ function PinRow({ pin, group, data }: { pin: PinPort; group: BusGroup; data: IpF
         {disconnected && pin.direction === 'OUTPUT' &&
           <button type="button" className="pin-action float-pin nodrag nopan" title={copy.floating}
             onClick={() => data.onSetFloating(pin.endpoint, true)}>{copy.floatPin}</button>}
-      </>}
+      </div>}
       <NodeSocket id={pin.endpoint} side={side} label={pin.endpoint} readOnly={data.readOnly} onTrace={data.onTracePin} />
     </div>
   );
@@ -73,8 +75,14 @@ function PinRow({ pin, group, data }: { pin: PinPort; group: BusGroup; data: IpF
 export function IpNode({ id, data }: NodeProps<IpFlowNode>) {
   const { card, open, synced, language } = data;
   const copy = strings(language);
+  const [localFilter, setLocalFilter] = useState(defaultPinFilter);
+  const filter = card.pinFilter ?? (data.onPinFilter ? defaultPinFilter : localFilter);
+  const window = hasPinFilter(card) ? pinWindow({ ...card, pinFilter: filter }, open) : undefined;
+  const visible = (pin: PinPort) => !window || window.visible.has(pin.endpoint);
+  const hidden = card.busGroups.filter((group) => isIndividualGroup(group) && !visible(group.pins[0]));
   const updateNodeInternals = useUpdateNodeInternals();
-  const visibleGroups = card.busGroups.map((group) => open.has(groupKey(card, group)) ? group.id : '').join('|');
+  const visibleGroups = JSON.stringify([card.busGroups.filter((group) => open.has(groupKey(card, group))).map(({ id }) => id),
+    window && [...window.visible]]);
   useLayoutEffect(() => updateNodeInternals(id), [id, card.busGroups, visibleGroups, updateNodeInternals]);
   const isSynced = synced.has(id) || card.busGroups.some((group) =>
     synced.has(group.id) || group.pins.some((pin) => synced.has(pin.endpoint)),
@@ -87,6 +95,8 @@ export function IpNode({ id, data }: NodeProps<IpFlowNode>) {
     clearTimeout(revealTimer.current);
     data.onDrillDown?.(card.id, card.subtitle);
   };
+  const proxy = (pin: PinPort, group: BusGroup) => <NodeSocket key={pin.endpoint}
+    id={pin.endpoint} side={pinSide(card, group, pin)} label={pin.endpoint} readOnly proxy />;
   return (
     <article className="ip-card" data-kind={card.kind} data-synced={isSynced} data-highlighted={data.highlighted?.has(id)}
       data-health={health(card.hasError, card.hasWarning)}>
@@ -123,8 +133,11 @@ export function IpNode({ id, data }: NodeProps<IpFlowNode>) {
               data.onEditInstance?.(card, event.clientX || left + width / 2, event.clientY || top + height / 2);
             }}>⚙</button>}
       </div>
+      {window && <PinFilter language={language} filter={filter} page={window.page} lastPage={window.lastPage}
+        count={window.pins.length} onChange={data.onPinFilter ?? setLocalFilter} />}
       {card.busGroups.map((group) => {
-        if (isIndividualGroup(group)) return <PinRow key={group.id} pin={group.pins[0]} group={group} data={data} />;
+        if (isIndividualGroup(group)) return visible(group.pins[0])
+          ? <PinRow key={group.id} pin={group.pins[0]} group={group} data={data} /> : null;
         const key = groupKey(card, group);
         const expanded = open.has(key);
         const source = group.pins.find((pin) => pin.verilogLine) ?? group.pins.find((pin) => pin.yamlLine) ?? card;
@@ -144,11 +157,17 @@ export function IpNode({ id, data }: NodeProps<IpFlowNode>) {
                 onClick={() => data.onToggle(key, id)}>{expanded ? '▾' : '▸'}</button>
               {sockets(card, group).map((socket) =>
                 <NodeSocket key={socket.id} {...socket} label={group.label} readOnly={data.readOnly} onTrace={data.onTracePin} />)}
+              {expanded && group.pins.filter((pin) => !visible(pin)).map((pin) => proxy(pin, group))}
             </div>
-            {expanded && group.pins.map((pin) => <PinRow key={pin.endpoint} pin={pin} group={group} data={data} />)}
+            {expanded && group.pins.filter(visible).map((pin) => <PinRow key={pin.endpoint} pin={pin} group={group} data={data} />)}
           </div>
         );
       })}
+      {hidden.length > 0 && <div className="group-row hidden-pins"
+        data-highlighted={hidden.some(({ pins }) => data.highlighted?.has(pins[0].endpoint))}>
+        <span>{hiddenPinsLabel(language)} ({hidden.length})</span>
+        {hidden.map((group) => proxy(group.pins[0], group))}
+      </div>}
     </article>
   );
 }

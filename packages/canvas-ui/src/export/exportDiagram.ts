@@ -150,7 +150,7 @@ export function buildStandaloneSvg(canvasRoot: HTMLElement, options: { theme: Th
   }
 
   const containers = [...canvasRoot.querySelectorAll(nodeSelector),
-    ...[...canvasRoot.querySelectorAll('.react-flow__node')].filter((node) => !node.querySelector(nodeSelector))];
+    ...[...canvasRoot.querySelectorAll('.react-flow__node')].filter((node) => !node.querySelector(`${nodeSelector}, .concat-junction`))];
   for (const card of containers.filter(hasBox)) {
     const box = boxOf(card);
     const rail = card.classList.contains('boundary-rail');

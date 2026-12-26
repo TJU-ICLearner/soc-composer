@@ -18,7 +18,7 @@ const fixedLayer = (node: CanvasNode) => {
 
 function fallbackLayout(nodes: CanvasNode[], open: OpenGroups): CanvasLayout {
   const first = nodes.filter((node) => node.kind === 'top_inputs');
-  const middle = nodes.filter((node) => node.kind === 'ip' || node.kind === 'top_inouts');
+  const middle = nodes.filter((node) => node.kind === 'ip' || node.kind === 'top_inouts' || node.kind === 'concat');
   const last = nodes.filter((node) => node.kind === 'top_outputs');
   const columns = [first];
   for (let offset = 0; offset < middle.length; offset += 3) columns.push(middle.slice(offset, offset + 3));

@@ -94,7 +94,8 @@ export function BusEdge(props: EdgeProps<BusFlowEdge>) {
   return (
     <>
       <BaseEdge id={props.id} path={path} interactionWidth={18} {...signalMarkerProps(kind, markerPrefix)}
-        className={['bus-edge', `signal-${kind}`, health, filterClass, (active || selected) && 'active'].filter(Boolean).join(' ')} />
+        className={['bus-edge', `signal-${kind}`, wire.concatTarget && 'concat-wire', health, filterClass,
+          (active || selected) && 'active'].filter(Boolean).join(' ')} />
       {(label || wire.invert) && <EdgeLabelRenderer>
         {editable ? <button type="button" className={`edge-badge mapping-editable nodrag nopan ${colorClass}`} {...badge}
           title={strings(data.language ?? 'en').editMapping}

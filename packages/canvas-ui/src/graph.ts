@@ -1,6 +1,6 @@
 import type { Connection } from '@xyflow/react';
 import { groupKey, isIndividualGroup, layoutGroups, sockets, type OpenGroups } from './layout/geometry';
-import type { BusGroup, CanvasEdge, CanvasNode, CanvasState, FileKind, HostCanvasState, PinPort, SignalKind } from './types';
+import type { BusGroup, CanvasEdge, CanvasEdgeMember, CanvasNode, CanvasState, FileKind, HostCanvasState, PinPort, SignalKind } from './types';
 
 export type DisplayEdge = CanvasEdge & { originId?: string };
 
@@ -38,7 +38,7 @@ export function classifyEdges<Edge extends CanvasEdge & { protocol: string }>(no
 
 const nodeKinds = {
   top_input: 'top_inputs', top_inout: 'top_inouts', top_output: 'top_outputs',
-  top_inputs: 'top_inputs', top_inouts: 'top_inouts', top_outputs: 'top_outputs', ip: 'ip',
+  top_inputs: 'top_inputs', top_inouts: 'top_inouts', top_outputs: 'top_outputs', ip: 'ip', concat: 'concat',
 } satisfies Record<HostCanvasState['nodes'][number]['kind'], CanvasNode['kind']>;
 
 function interfaceLabel(node: CanvasNode, group: BusGroup) {
@@ -107,7 +107,12 @@ export function connectionEndpoints(nodes: CanvasNode[], connection: Pick<Connec
   }
 }
 
-export function expandBundles(state: CanvasState, edges: CanvasEdge[], open: OpenGroups): DisplayEdge[] {
+export const structuredMembers = (edge: CanvasEdge) => edge.members?.filter(
+  (member): member is CanvasEdgeMember => 'connId' in member,
+) ?? [];
+
+export function expandBundles(state: CanvasState, edges: CanvasEdge[], open: OpenGroups,
+  forcedMembers: ReadonlySet<string> = new Set()): DisplayEdge[] {
   const assignments = new Map<string, number>();
   state.wrapperCode.split('\n').forEach((line, index) => {
     const assignment = /^\s*assign\s+(\S+)\s*=/.exec(line);
@@ -117,48 +122,85 @@ export function expandBundles(state: CanvasState, edges: CanvasEdge[], open: Ope
     group.pins.map((pin) => [pin.endpoint, { pin, key: groupKey(node, group), protocol: group.protocol }] as const),
   )));
   return edges.flatMap((edge) => {
-    if (!edge.isBus || edge.signals.length !== edge.connIds.length) return [edge];
-    const members = edge.signals.flatMap((signal, index) => {
-      const [from, to] = signal.split(' -> ');
+    if (!edge.isBus) return [edge];
+    const structured = structuredMembers(edge);
+    const details: (Partial<CanvasEdgeMember> & Pick<CanvasEdgeMember, 'sourceEndpoint' | 'targetEndpoint' | 'connId'>)[] =
+      structured.length ? structured : edge.signals.length === edge.connIds.length
+      ? edge.signals.map((signal, index) => {
+        const [sourceEndpoint, targetEndpoint] = signal.split(' -> ');
+        return { ...edge.members?.[index], sourceEndpoint, targetEndpoint, connId: edge.connIds[index], signalKind: undefined };
+      }) : [];
+    const members = details.flatMap((member) => {
+      const { sourceEndpoint: from, targetEndpoint: to } = member;
       const source = pins.get(from);
       const target = pins.get(to);
       if (!source || !target) return [];
       const signalKind = inferSignalKind({
-        signalKind: source.pin.signalKind ?? target.pin.signalKind ?? edge.signalKind,
+        signalKind: member.signalKind ?? source.pin.signalKind ?? target.pin.signalKind ?? edge.signalKind,
         isInout: source.pin.direction === 'INOUT' || target.pin.direction === 'INOUT',
         isBus: false, netName: source.pin.portName, sourceEndpoint: from, targetEndpoint: to,
       }, source.protocol || target.protocol);
-      return [{ signal, index, source, target, signalKind }];
+      return [{ member, source, target, signalKind }];
     });
-    if (members.length !== edge.signals.length) return [edge];
+    if (!members.length || members.length !== details.length) return [edge];
     const kinds = new Set(members.map(({ signalKind }) => signalKind));
     const mixedClockReset = kinds.has('clock') && kinds.has('reset');
-    if (!mixedClockReset && !members.some(({ source, target }) => open.has(source.key) || open.has(target.key))) return [edge];
-    return members.map(({ signal, index, source, target, signalKind }) => {
+    if (!mixedClockReset && !members.some(({ member, source, target }) =>
+      forcedMembers.has(member.connId) || open.has(source.key) || open.has(target.key))) return [edge];
+    return members.map(({ member, source, target, signalKind }, index) => {
       const from = source.pin;
       const to = target.pin;
-      const lines = edge.members?.[index];
       return {
-        ...edge, id: `${edge.id}/${edge.connIds[index]}`, originId: edge.id, label: from.portName,
-        isBus: false, busCount: 1, signals: [signal], connIds: [edge.connIds[index]],
-        netId: lines?.netId ?? (index === 0 ? edge.netId : ''),
-        netName: lines?.netName ?? (index === 0 ? edge.netName : from.portName),
+        ...edge, id: `${edge.id}/${member.connId}`, originId: edge.id, label: from.portName,
+        isBus: false, busCount: 1, signals: [`${from.endpoint} -> ${to.endpoint}`], connIds: [member.connId],
+        members: structured.length ? [structured[index]] : undefined,
+        netId: member.netId ?? (index === 0 ? edge.netId : ''),
+        netName: member.netName ?? (index === 0 ? edge.netName : from.portName),
         signalKind,
-        widthMapping: lines?.widthMapping ?? edge.widthMapping,
-        mappingLabel: lines?.mappingLabel ?? edge.mappingLabel,
-        sourceWidth: lines?.sourceWidth ?? from.width,
-        targetWidth: lines?.targetWidth ?? to.width,
-        mappingMsb: lines?.mappingMsb,
-        mappingLsb: lines?.mappingLsb,
-        mappingCustom: lines?.mappingCustom,
-        allowedMappings: lines?.allowedMappings,
-        invert: lines?.invert ?? (index === 0 ? edge.invert : undefined),
+        widthMapping: member.widthMapping ?? edge.widthMapping,
+        mappingLabel: member.mappingLabel ?? edge.mappingLabel,
+        sourceWidth: member.sourceWidth === undefined ? from.width : member.sourceWidth,
+        targetWidth: member.targetWidth === undefined ? to.width : member.targetWidth,
+        mappingMsb: member.mappingMsb,
+        mappingLsb: member.mappingLsb,
+        mappingCustom: member.mappingCustom,
+        allowedMappings: member.allowedMappings,
+        invert: member.invert ?? (index === 0 ? edge.invert : undefined),
         sourceHandle: from.endpoint, targetHandle: to.endpoint, sourceEndpoint: from.endpoint, targetEndpoint: to.endpoint,
-        yamlLine: lines?.yamlLine ?? (to.yamlLine || from.yamlLine || edge.yamlLine),
-        verilogLine: lines?.verilogLine ?? (assignments.get(to.endpoint) || to.verilogLine || from.verilogLine || edge.verilogLine),
+        yamlLine: member.yamlLine ?? (to.yamlLine || from.yamlLine || edge.yamlLine),
+        verilogLine: member.verilogLine ?? (assignments.get(to.endpoint) || to.verilogLine || from.verilogLine || edge.verilogLine),
       };
     });
   });
+}
+
+export function concatGraph(state: CanvasState) {
+  const nodes: CanvasNode[] = [];
+  const edges: CanvasEdge[] = [];
+  if (!state.concats?.length) return { nodes, edges };
+  const owners = new Map(state.nodes.flatMap((node) => node.busGroups.flatMap((group) =>
+    group.pins.map((pin) => [pin.endpoint, node.id] as const),
+  )));
+  for (const { target, sources, verilogLine } of state.concats) {
+    const id = `::concat:${target}`;
+    const sink = owners.get(target);
+    if (!sink) continue;
+    nodes.push({ id, kind: 'concat', concatTarget: target, title: '{}', subtitle: target, params: {}, busGroups: [],
+      yamlLine: null, verilogLine: verilogLine ?? null, sourceFile: '', sourceLine: null, hasError: false, hasWarning: false });
+    const wire = {
+      concatTarget: target, netId: '', netName: '', label: '', isBus: false, busCount: 1,
+      signals: [], connIds: [], widthMapping: 'FULL', mappingLabel: '', isInout: false, isStale: false,
+      hasError: false, hasWarning: false, yamlLine: null, verilogLine: verilogLine ?? null,
+    };
+    sources.forEach((source, index) => {
+      const owner = owners.get(source);
+      if (owner) edges.push({ ...wire, id: `${id}/${index}`, sourceNode: owner, sourceHandle: source,
+        sourceEndpoint: source, targetNode: id, targetHandle: 'in', targetEndpoint: id });
+    });
+    edges.push({ ...wire, id: `${id}/out`, sourceNode: id, sourceHandle: 'out',
+      sourceEndpoint: id, targetNode: sink, targetHandle: target, targetEndpoint: target });
+  }
+  return { nodes, edges };
 }
 
 export function syncIds(state: CanvasState | undefined, cursor?: { fileKind: FileKind; line: number }) {

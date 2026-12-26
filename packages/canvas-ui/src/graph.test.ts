@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { classifyEdges, connectionEndpoints, expandBundles, inferSignalKind, presentationState } from './graph';
+import { classifyEdges, concatGraph, connectionEndpoints, expandBundles, inferSignalKind, presentationState } from './graph';
 import { nodeGeometry, visibleEdges } from './layout/geometry';
 import { acceptanceEdges, acceptanceState } from './preview/fixture';
 import type { CanvasState } from './types';
@@ -39,4 +39,27 @@ it('preserves explicit types and classifies legacy fixtures, including a folded 
   expect(expanded.map((edge) => edge.netId)).toEqual([clock.netId, '']);
   const edges = classifyEdges(state.nodes, visibleEdges(state.nodes, state.edges, open));
   expect(new Set(edges.map((edge) => edge.signalKind))).toEqual(new Set(['clock', 'reset', 'bus_ctrl', 'bus_data', 'irq', 'inout', 'signal']));
+});
+
+it('unfolds structured bundle members with real per-member netId/netName and builds visible concat graphs', () => {
+  const { state } = acceptanceState(
+    acceptanceEdges().filter((edge) => edge.targetEndpoint !== 'TOP:debug_status'),
+    true, undefined, undefined, { 'TOP:debug_status': ['TOP:pwrite', 'u_gpio.gpio_irq'] },
+  );
+  const apbBundle = state.edges.find((edge) => edge.isBus && edge.label.startsWith('APB'))!;
+  const secondMember = apbBundle.members![1];
+  expect('connId' in secondMember && secondMember.netId).toBeTruthy();
+  const expanded = expandBundles(state, [apbBundle], new Set(), new Set(['connId' in secondMember ? secondMember.connId : '']));
+  expect(expanded).toHaveLength(apbBundle.connIds.length);
+  expect(expanded[1].netId).toBe('connId' in secondMember ? secondMember.netId : '');
+  expect(expanded[1].netName).toBe('connId' in secondMember ? secondMember.netName : '');
+
+  const concat = concatGraph(state);
+  expect(concat.nodes).toEqual([expect.objectContaining({ id: '::concat:TOP:debug_status', kind: 'concat', title: '{}' })]);
+  expect(concat.edges).toHaveLength(3);
+  expect(concat.edges.map((edge) => [edge.sourceEndpoint, edge.targetEndpoint])).toEqual([
+    ['TOP:pwrite', '::concat:TOP:debug_status'],
+    ['u_gpio.gpio_irq', '::concat:TOP:debug_status'],
+    ['::concat:TOP:debug_status', 'TOP:debug_status'],
+  ]);
 });
