@@ -2,7 +2,7 @@ export type Language = 'en' | 'zh';
 export type Theme = 'light' | 'dark';
 export type FileKind = 'yaml' | 'verilog';
 export type DiagramFormat = 'svg' | 'png';
-export type SignalKind = 'clock' | 'reset' | 'bus_ctrl' | 'bus_data' | 'irq' | 'inout' | 'signal';
+export type SignalKind = 'clock' | 'reset' | 'bus_ctrl' | 'bus_data' | 'irq' | 'inout' | 'sv_interface' | 'signal';
 export type SessionMode = 'existing' | 'draft' | 'inspect';
 export type CanvasContext = { sessionId: string; revision: number; instancePath: string[] };
 export type Issue = { code: string; severity: 'info' | 'warning' | 'error'; message: string;
@@ -23,6 +23,23 @@ export type RequestContext = { ctx: CanvasContext; requestId: string };
 export type InstancePreview = RequestContext & { type: 'instancePreview'; parameters: ParameterMeta[];
   affectedConnIds: string[]; issues: Issue[] };
 export type OperationResult = RequestContext & { type: 'operationResult'; ok: boolean; issues: Issue[]; applied?: number };
+
+export type CanvasRegion = { id: string; label: string; nodeIds: string[]; color?: string };
+type SyncPort = Pick<PinPort, 'portName' | 'direction' | 'width' | 'range'>;
+export type SyncRename = { oldPort: string; newPort: string; confidence?: number };
+export type IpSyncDiffPayload = {
+  hasChanges: boolean;
+  modules: {
+    module: string;
+    addedPorts: SyncPort[];
+    removedPorts: SyncPort[];
+    widthChangedPorts: { portName: string; oldWidth: number | null; newWidth: number | null; oldRange?: string; newRange?: string }[];
+    directionChangedPorts?: { portName: string; oldDirection: string; newDirection: string }[];
+  }[];
+  affectedConnections: { source: string; destination: string; connId?: string; netName?: string; reason?: string }[];
+  suggestedRenames: (SyncRename | [string, string])[];
+  diagnostics?: string[];
+};
 
 export interface PinPort {
   signalKind?: SignalKind;
@@ -52,6 +69,8 @@ export interface BusGroup {
 }
 
 export interface CanvasNode {
+  clockDomains?: string[];
+  regionId?: string;
   hasChildren?: boolean;
   childCount?: number;
   subSpecPath?: string;
@@ -92,6 +111,8 @@ export interface CanvasNodeData extends Record<string, unknown> {
 
 export interface CanvasEdge {
   signalKind?: SignalKind;
+  cdcCrossing?: { sourceDomain: string; targetDomain: string; suggestion?: string };
+  interfaceType?: string;
   concatTarget?: string;
   id: string;
   netId: string;
@@ -173,6 +194,8 @@ export interface CanvasState {
   concats?: ConcatEdge[];
   fingerprint?: string;
   savedPositions?: Record<string, { x: number; y: number }>;
+  regions?: CanvasRegion[];
+  syncDiff?: IpSyncDiffPayload;
   drcFindings: DrcFinding[];
   lineIndex: { yaml: Record<string, string[]>; verilog: Record<string, string[]> };
 }
@@ -321,6 +344,9 @@ export type HostMessage =
   | Exclude<LegacyHostMessage, EditMessage>
   | (EditMessage & Partial<RequestContext>)
   | { type: 'cancelOpen'; scanId: string }
+  | ({ type: 'requestSyncDiff' } & Partial<RequestContext>)
+  | ({ type: 'applySyncDiff'; acceptRenames?: [string, string][] } & Partial<RequestContext>)
+  | ({ type: 'saveRegions'; regions: Pick<CanvasRegion, 'id' | 'label' | 'nodeIds'>[] } & Partial<RequestContext>)
   | (RequestContext & (
     { type: 'saveDraft' } |
     { type: 'quickAdd'; packageId: string; position: { x: number; y: number } } |
@@ -337,6 +363,7 @@ export type CanvasMessage =
     ctx?: CanvasContext; mode?: SessionMode; dirty?: boolean; lossless?: boolean; canUndo?: boolean; canRedo?: boolean;
     fingerprint?: string }
   | OpenProgress
+  | ({ type: 'syncDiffResult'; diff: IpSyncDiffPayload } & Partial<RequestContext>)
   | (RequestContext & { type: 'stitchPlan'; plan: StitchPlan })
   | InstancePreview
   | OperationResult

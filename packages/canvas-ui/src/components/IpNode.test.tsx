@@ -1,5 +1,5 @@
-import { ReactFlowProvider, Position, type NodeProps } from '@xyflow/react';
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { ReactFlowProvider, Position, useStoreApi, type NodeProps } from '@xyflow/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { useState } from 'react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { groupKey } from '../layout/geometry';
@@ -7,6 +7,46 @@ import { acceptanceNodes } from '../preview/fixture';
 import { IpNode, type IpFlowNode } from './IpNode';
 
 afterEach(cleanup);
+
+it('uses summary LOD strictly below 0.55 with the same socket IDs and both external stubs', () => {
+  const card = acceptanceNodes().find(({ id }) => id === 'u_fifo')!;
+  const group = card.busGroups.find(({ label }) => label === 'FIFO_IF')!;
+  card.clockDomains = ['clk_a', 'clk_b'];
+  card.hasError = true;
+  card.hasWarning = true;
+  const props: NodeProps<IpFlowNode> = { id: card.id, type: 'ipNode', selected: false, dragging: false,
+    zIndex: 0, selectable: true, deletable: false, draggable: true, isConnectable: true, positionAbsoluteX: 0, positionAbsoluteY: 0,
+    data: { card, open: new Set([groupKey(card, group)]), synced: new Set(), language: 'zh', showClockDomains: true, cdcCount: 2,
+      onReveal: vi.fn(), onPromote: vi.fn(), onToggle: vi.fn(), onRevealRtl: vi.fn(), onEditTieOff: vi.fn(), onSetFloating: vi.fn() } };
+  let setZoom: (zoom: number) => void;
+  function Harness() {
+    const store = useStoreApi();
+    setZoom = (zoom) => store.setState({ transform: [0, 0, zoom] });
+    return <IpNode {...props} />;
+  }
+  const { container } = render(<ReactFlowProvider><Harness /></ReactFlowProvider>);
+  const handles = () => [...container.querySelectorAll('[data-handleid]')].map((handle) => handle.getAttribute('data-handleid'));
+  const detail = handles();
+  act(() => setZoom(0.55));
+  expect(container.querySelector('.pin-row')).toBeTruthy();
+  expect(screen.getByText('clk_a · clk_b')).toBeTruthy();
+  act(() => setZoom(0.549));
+  expect(container.querySelector('[data-lod="summary"]')).toBeTruthy();
+  expect(container.querySelector('.pin-row, .group-row')).toBeNull();
+  expect(screen.getByText(/^IF [1-9]/)).toBeTruthy();
+  expect(screen.getByLabelText('1 个错误 · 1 个警告 · 2 个 CDC')).toBeTruthy();
+  expect(screen.getByText('clk_a · clk_b')).toBeTruthy();
+  expect(handles()).toEqual(expect.arrayContaining(detail));
+  const tie = container.querySelector('.port-stub-tie[data-side="left"]');
+  expect(tie?.getAttribute('title')).toContain('Tie 值');
+  expect(tie?.textContent).toBe("⊥ 1'b0");
+  expect(container.querySelector('.port-stub-float[data-side="right"]')?.textContent).toBe('⊘ NC');
+  act(() => setZoom(0.55));
+  expect(handles()).toEqual(detail);
+  const singleDomain = render(<ReactFlowProvider><IpNode {...props}
+    data={{ ...props.data, showClockDomains: false, card: { ...card, clockDomains: ['clk_sys'] } }} /></ReactFlowProvider>);
+  expect(singleDomain.container.querySelector('.clock-domain-pill')).toBeNull();
+});
 
 it('unfolds pins in place with individual handles and reveals the selected source', () => {
   const card = acceptanceNodes().find((node) => node.id === 'u_apb')!;

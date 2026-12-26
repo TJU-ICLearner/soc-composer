@@ -4,11 +4,12 @@ import type { BusGroup, CanvasEdge, CanvasEdgeMember, CanvasNode, CanvasState, F
 
 export type DisplayEdge = CanvasEdge & { originId?: string };
 
-export const signalKinds = ['clock', 'reset', 'bus_ctrl', 'bus_data', 'irq', 'inout', 'signal'] as const satisfies readonly SignalKind[];
+export const signalKinds = ['clock', 'reset', 'bus_ctrl', 'bus_data', 'irq', 'inout', 'sv_interface', 'signal'] as const satisfies readonly SignalKind[];
 
-type SignalWire = Pick<CanvasEdge, 'signalKind' | 'isInout' | 'isBus' | 'netName' | 'sourceEndpoint' | 'targetEndpoint'>;
+type SignalWire = Pick<CanvasEdge, 'signalKind' | 'interfaceType' | 'isInout' | 'isBus' | 'netName' | 'sourceEndpoint' | 'targetEndpoint'>;
 
 export function inferSignalKind(wire: SignalWire, protocol: string): SignalKind {
+  if (wire.interfaceType) return 'sv_interface';
   if (wire.signalKind) return wire.signalKind;
   if (wire.isInout) return 'inout';
   const iface = protocol.toLowerCase().split(/[_:]/)[0];
@@ -122,7 +123,7 @@ export function expandBundles(state: CanvasState, edges: CanvasEdge[], open: Ope
     group.pins.map((pin) => [pin.endpoint, { pin, key: groupKey(node, group), protocol: group.protocol }] as const),
   )));
   return edges.flatMap((edge) => {
-    if (!edge.isBus) return [edge];
+    if (!edge.isBus || edge.signalKind === 'sv_interface' || edge.interfaceType) return [edge];
     const structured = structuredMembers(edge);
     const details: (Partial<CanvasEdgeMember> & Pick<CanvasEdgeMember, 'sourceEndpoint' | 'targetEndpoint' | 'connId'>)[] =
       structured.length ? structured : edge.signals.length === edge.connIds.length

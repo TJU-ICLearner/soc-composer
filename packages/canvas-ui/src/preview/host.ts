@@ -18,6 +18,7 @@ interface PreviewProject {
   connections: CanvasEdge[];
   baseline: CanvasEdge[];
   savedPositions?: CanvasState['savedPositions'];
+  regions?: CanvasState['regions'];
   concats?: Record<string, string[]>;
 }
 
@@ -25,7 +26,7 @@ const identifier = /^[a-zA-Z_][\w$]*$/;
 const busStem = (name: string) => name.toLowerCase().replace(/^(?:(?:m\d+|s\d*|apb|axi|sram|mem|fifo\d*)_)+/, '').replaceAll('_', '');
 const edits = new Set<HostMessage['type']>(['promoteToTop', 'renameTopPort', 'removeTopPort', 'setTieOff', 'setFloating',
   'smartConnect', 'connect', 'disconnect', 'updateInstance', 'duplicateInstance', 'removeInstance', 'renameNet',
-  'connectBus', 'toggleInvert', 'setConcat', 'saveLayout', 'clearLayout', 'applyStitch', 'quickAdd']);
+  'connectBus', 'toggleInvert', 'setConcat', 'saveLayout', 'clearLayout', 'saveRegions', 'applyStitch', 'quickAdd']);
 
 export function createPreviewHost(send: (message: CanvasMessage) => void): PreviewHost {
   const connections = acceptanceEdges();
@@ -64,6 +65,7 @@ export function createPreviewHost(send: (message: CanvasMessage) => void): Previ
       rtlFile: entry.sourceFile, specPath: entry.specPath, breadcrumb: trail.map((item) => ({ ...item.entry })),
     }, project.concats);
     snapshot.state.savedPositions = structuredClone(project.savedPositions);
+    snapshot.state.regions = structuredClone(project.regions);
     snapshot.state.ipTree = library.map((item) => {
       const instances = nodes.filter((node) => node.kind === 'ip' && node.subtitle === item.subtitle).map(({ id }) => id);
       return { kind: 'ip_package', id: item.subtitle, label: item.subtitle, topModule: item.subtitle, sourcePath: item.sourceFile,
@@ -309,6 +311,8 @@ export function createPreviewHost(send: (message: CanvasMessage) => void): Previ
       project.baseline = project.baseline.filter((edge) => !belongs(edge.sourceEndpoint) && !belongs(edge.targetEndpoint));
       removeConcats(belongs);
       if (project.savedPositions) delete project.savedPositions[name];
+      project.regions = project.regions?.map((region) => ({ ...region, nodeIds: region.nodeIds.filter((id) => id !== name) }))
+        .filter(({ nodeIds }) => nodeIds.length);
     } else {
       const taken = (id: string) => project.nodes.some((node) => node.id === id);
       let next = message.newName ?? name;
@@ -342,6 +346,7 @@ export function createPreviewHost(send: (message: CanvasMessage) => void): Previ
         }
         if (next !== name) {
           retitle(node);
+          project.regions = project.regions?.map((region) => ({ ...region, nodeIds: region.nodeIds.map((id) => id === name ? next : id) }));
           remapEndpoints((endpoint) => belongs(endpoint) ? next + endpoint.slice(name.length) : endpoint);
           const position = project.savedPositions && Object.hasOwn(project.savedPositions, name) ? project.savedPositions[name] : undefined;
           if (position && project.savedPositions) {
@@ -524,6 +529,16 @@ export function createPreviewHost(send: (message: CanvasMessage) => void): Previ
         case 'clearLayout':
           if (editable) { project.savedPositions = undefined; publish(); }
           break;
+        case 'saveRegions':
+          if (editable) { project.regions = structuredClone(message.regions); publish(); }
+          break;
+        case 'requestSyncDiff':
+          send({ type: 'syncDiffResult', ...(versioned && { ctx: context(), requestId: message.requestId }),
+            diff: { hasChanges: false, modules: [], affectedConnections: [], suggestedRenames: [] } });
+          return;
+        case 'applySyncDiff':
+          respond([problem('The standalone preview has no IP changes to apply.')]);
+          return;
         case 'undo':
         case 'redo': {
           const history = editable ? histories.get(project) : undefined;
@@ -531,7 +546,7 @@ export function createPreviewHost(send: (message: CanvasMessage) => void): Previ
           if (history && snapshot) {
             history[message.type === 'undo' ? 'redo' : 'undo'].push(structuredClone(project));
             // Assign optional fields as well when an older snapshot predates their creation.
-            Object.assign(project, { savedPositions: undefined, concats: undefined }, snapshot);
+            Object.assign(project, { savedPositions: undefined, concats: undefined, regions: undefined }, snapshot);
             publish();
           }
           break;

@@ -113,6 +113,7 @@ describe('host bridge', () => {
       { type: 'stitchPlan', ctx, requestId: 'r1', plan: { planId: 'p1', fingerprint: '1', rows: [], unmatched: [], planned: 0, skipped: 0, issues: [] } },
       { type: 'instancePreview', ctx, requestId: 'r2', parameters: [], affectedConnIds: [], issues: [] },
       { type: 'operationResult', ctx, requestId: 'r3', ok: true, issues: [], applied: 1 },
+      { type: 'syncDiffResult', ctx, requestId: 'r4', diff: { hasChanges: false, modules: [], affectedConnections: [], suggestedRenames: [] } },
     ];
     for (const data of messages) host.dispatchEvent(new MessageEvent('message', { data }));
     expect(receive.mock.calls.map(([msg]) => msg)).toEqual(messages);
@@ -132,5 +133,10 @@ describe('host bridge', () => {
     preview.post({ type: 'previewInstance', ctx: latestCtx(), requestId: 'req-prev', instanceName: 'u_apb', newName: 'u_apb',
       params: { ADDR_WIDTH: '16' } });
     expect(previewEvents.at(-1)).toMatchObject({ type: 'instancePreview', requestId: 'req-prev', issues: [] });
+    preview.post({ type: 'saveRegions', ctx: latestCtx(), requestId: 'req-reg',
+      regions: [{ id: 'mem', label: 'Memory', nodeIds: ['u_fifo', 'u_sram_ctrl'] }] });
+    expect(previewEvents.at(-1)).toMatchObject({ type: 'operationResult', requestId: 'req-reg', ok: true });
+    preview.post({ type: 'requestSyncDiff', ctx: latestCtx(), requestId: 'req-diff' });
+    expect(previewEvents.at(-1)).toMatchObject({ type: 'syncDiffResult', requestId: 'req-diff', diff: { hasChanges: false } });
   });
 });

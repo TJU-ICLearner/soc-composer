@@ -33,6 +33,7 @@
   --signal-bus-data: #8B5CF6;
   --signal-irq: #F59E0B;
   --signal-inout: #EC4899;
+  --signal-sv-interface: #818CF8;
   --signal-general: #64748B;
   --action-text: #061522;
   --input-rail: #10b981;
@@ -73,6 +74,7 @@
   --signal-bus-data: #7C3AED;
   --signal-irq: #D97706;
   --signal-inout: #DB2777;
+  --signal-sv-interface: #4F46E5;
   --signal-general: #475569;
   --action-text: #fff;
   --input-rail: #059669;
@@ -212,6 +214,7 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--cyan); outl
 .ip-card[data-health='warning'] { box-shadow: inset 0 0 0 1px var(--amber), 0 0 12px color-mix(in srgb, var(--amber) 18%, transparent); }
 .ip-card[data-health='error'] { box-shadow: inset 0 0 0 1px var(--red), 0 0 12px color-mix(in srgb, var(--red) 20%, transparent); }
 .ip-card[data-synced='true'] { box-shadow: inset 0 0 0 1.5px var(--cyan), 0 0 19px color-mix(in srgb, var(--cyan) 40%, transparent); }
+.ip-card[data-selected='true'] { outline: 2px solid var(--ip-accent); outline-offset: 2px; }
 .ip-header {
   display: flex; align-items: center; height: 59px; gap: 4px; padding: 0 9px; border-radius: 11px 11px 0 0;
   background: var(--ip-header); border: 1px solid var(--border); border-bottom-color: var(--line);
@@ -230,6 +233,27 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--cyan); outl
 .ip-heading-text strong { font-size: 13px; letter-spacing: 0.01em; }
 .ip-module { font: 11px var(--mono); color: var(--muted); }
 .ip-params { font: 10px/1.2 var(--mono); color: var(--faint); }
+.ip-header-meta { display: flex; align-items: center; gap: 4px; }
+.ip-header-meta :is(.ip-params, .clock-domain-pill) { overflow: hidden; text-overflow: ellipsis; }
+.clock-domain-pill, .ip-interface-pill, .ip-issue-pill {
+  display: inline-block; width: fit-content; max-width: 100%; overflow: hidden; text-overflow: ellipsis;
+  padding: 1px 5px; border-radius: 8px; font: 600 10px/1.2 var(--mono); white-space: nowrap;
+  color: var(--cyan); background: color-mix(in srgb, currentColor 12%, var(--surface));
+}
+.ip-interface-pill { color: var(--signal-sv-interface); }
+.ip-issue-pill { color: var(--amber); }
+.ip-summary .ip-header {
+  position: relative; flex-direction: column; justify-content: center; align-items: stretch; gap: 8px;
+  padding: 10px 14px; border-bottom: 0;
+}
+.ip-summary .ip-heading { flex: 0 0 auto; }
+.ip-summary .ip-heading-text strong { font-size: 23px; }
+.ip-summary .ip-module { font-size: 15px; }
+.ip-summary-badges { display: flex; align-items: center; gap: 5px; min-height: 19px; }
+.ip-summary-badges span { font-size: 12px; }
+.ip-summary-badges :is(.ip-interface-pill, .ip-issue-pill) { flex: 0 0 auto; }
+.ip-summary .lod-stub-anchor { position: absolute; inset-inline: -1px; height: 0; pointer-events: none; }
+.ip-summary .lod-stub-anchor :is(.port-stub, .react-flow__handle) { pointer-events: auto; }
 :is(.rtl-link, .ip-edit) { flex: 0 0 auto; padding: 1px 3px; border: 0; border-radius: 4px; background: transparent; color: var(--faint); }
 :is(.rtl-link, .ip-edit):hover, .ip-heading:hover .ip-heading-text strong { color: var(--cyan); }
 .ip-enter {
@@ -325,6 +349,7 @@ button.port-stub:hover { border-color: currentColor; }
 }
 .react-flow__handle.proxy-socket { opacity: 0; pointer-events: none; }
 .ip-card .react-flow__handle { width: 10px; height: 10px; background: var(--surface); border: 1.6px solid var(--protocol, var(--muted)); }
+.ip-summary .ip-header .react-flow__handle { width: 6px; height: 6px; border-width: 1px; }
 .ip-card .react-flow__handle:hover, .ip-card .react-flow__handle.valid { background: var(--cyan); border-color: var(--cyan); }
 .pin-row .react-flow__handle { width: 8px; height: 8px; }
 .concat-junction { display: grid; place-items: center; }
@@ -470,6 +495,7 @@ button.port-stub:hover { border-color: currentColor; }
 .signal-bus_data { --signal-color: var(--signal-bus-data); --signal-weight: 2.8px; }
 .signal-irq { --signal-color: var(--signal-irq); --signal-weight: 2px; }
 .signal-inout { --signal-color: var(--signal-inout); --signal-weight: 2.2px; }
+.signal-sv_interface { --signal-color: var(--signal-sv-interface); --signal-weight: 3.2px; }
 .signal-signal { --signal-color: var(--signal-general); --signal-weight: 1.5px; }
 .signal-markers { position: absolute; pointer-events: none; }
 .signal-markers marker { fill: var(--signal-color); }
@@ -477,6 +503,7 @@ button.port-stub:hover { border-color: currentColor; }
   stroke: var(--signal-color); stroke-width: calc(var(--signal-weight) + var(--wire-boost, 0px));
   stroke-dasharray: none; fill: none;
 }
+.canvas-area .react-flow .bus-edge.signal-sv_interface { stroke-width: var(--signal-weight); }
 .bus-edge.warning { --wire-alert: var(--amber); }
 .bus-edge.error { --wire-alert: var(--red); }
 .bus-edge:is(.warning, .error) {
@@ -487,12 +514,16 @@ button.port-stub:hover { border-color: currentColor; }
   --wire-boost: 0.5px;
   filter: drop-shadow(0 0 3px color-mix(in srgb, var(--wire-alert, var(--signal-color)) 75%, transparent));
 }
-.bus-edge.dimmed, .edge-badge.dimmed { opacity: 0.14; }
+.bus-edge.dimmed, .edge-badge.dimmed, .cdc-halo.dimmed { opacity: 0.14; }
 .bus-edge.filtered-match, .edge-badge.filtered-match { opacity: 1; }
+.cdc-halo { pointer-events: none; stroke: var(--amber); stroke-width: calc(var(--signal-weight) + 4px); opacity: 0.54; }
+.edge-label-stack { position: absolute; display: flex; align-items: center; gap: 4px; white-space: nowrap; }
 .edge-badge {
-  position: absolute; padding: 3px 6px; border: 1px solid color-mix(in srgb, currentColor 50%, var(--surface));
+  padding: 3px 6px; border: 1px solid color-mix(in srgb, currentColor 50%, var(--surface));
   border-radius: 12px; color: var(--signal-color); background: var(--surface); font: 600 10px var(--mono); white-space: nowrap;
 }
+.edge-badge.interface-badge { border-color: color-mix(in srgb, var(--cyan) 45%, var(--signal-color)); }
+.edge-badge.cdc-badge { color: var(--amber); }
 .edge-badge[data-mapping='true'] { font-size: 12px; }
 .edge-badge[data-mapping='true'], .edge-badge[data-health='warning'] { color: var(--amber); }
 .edge-badge[data-health='error'] { color: var(--red); }
@@ -502,6 +533,52 @@ button.port-stub:hover { border-color: currentColor; }
 }
 
 .edge-invert { color: var(--signal-color); font: 800 13px/0.8 var(--mono); }
+
+.region-node {
+  width: 100%; height: 100%; border-radius: 14px; overflow: visible;
+  border: 1px solid color-mix(in srgb, var(--region-accent, var(--ip-accent)) 42%, var(--border));
+  background: color-mix(in srgb, var(--region-accent, var(--ip-accent)) 9%, transparent);
+  box-shadow: inset 0 0 0 3px color-mix(in srgb, var(--region-accent, var(--ip-accent)) 8%, transparent);
+}
+.region-header {
+  pointer-events: auto; display: flex; align-items: center; gap: 7px; height: 36px; padding: 0 10px 0 13px;
+  background: color-mix(in srgb, var(--region-accent, var(--ip-accent)) 13%, var(--surface));
+  color: var(--text); border-bottom: 1px solid var(--border); border-radius: 13px 13px 0 0;
+}
+.region-header strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; }
+.region-header span { color: var(--muted); white-space: nowrap; font: 600 11px var(--mono); }
+.region-header button {
+  flex: 0 0 auto; margin-left: auto; min-width: 27px; height: 27px; padding: 0; border: 1px solid transparent;
+  border-radius: 6px; background: transparent; color: var(--muted); font-size: 16px;
+}
+.region-header button:hover { border-color: var(--border); color: var(--cyan); }
+.region-node[data-collapsed='true'] {
+  background: color-mix(in srgb, var(--region-accent, var(--ip-accent)) 13%, var(--surface)); box-shadow: var(--card-shadow);
+}
+.region-node[data-collapsed='true'] .region-header {
+  height: 100%; padding: 0 13px; border: 0; border-radius: inherit; background: transparent;
+}
+.region-node[data-collapsed='true'] .region-header strong { font-size: 18px; }
+.region-node .react-flow__handle { width: 9px; height: 9px; background: var(--surface); border: 1.6px solid var(--ip-accent); }
+
+.mapping-popover.sync-diff-panel {
+  right: 16px; bottom: 16px; width: min(410px, calc(100% - 32px)); max-height: min(70%, 620px);
+  display: flex; flex-direction: column; gap: 10px; z-index: 32;
+}
+.sync-diff-body { overflow: auto; min-height: 0; }
+.sync-diff-body :is(h3, h4, ul, p) { margin: 0; }
+.sync-diff-body ul { list-style: none; padding: 0; font: 12px/1.6 var(--mono); overflow-wrap: anywhere; }
+.sync-diff-module, .sync-diff-nets { padding: 8px 0; border-bottom: 1px solid var(--border); }
+.sync-diff-body h3 { font-size: 13px; padding-bottom: 4px; }
+.sync-diff-changes { display: grid; grid-template-columns: minmax(108px, 0.8fr) 1.2fr; gap: 8px; margin: 4px 0; }
+.sync-diff-changes h4 { font-size: 11px; line-height: 1.7; color: var(--amber); }
+.sync-diff-changes[data-kind='added'] h4 { color: var(--green); }
+.sync-diff-changes[data-kind='removed'] h4 { color: var(--red); }
+.sync-diff-body fieldset { margin: 8px 0 0; padding: 6px 8px; border: 1px solid var(--border); border-radius: 7px; }
+.sync-diff-body legend { font-size: 12px; font-weight: 700; }
+.sync-diff-body fieldset label { display: flex; align-items: center; gap: 7px; font: 12px/1.5 var(--mono); overflow-wrap: anywhere; }
+.sync-diff-body input[type='checkbox'] { width: auto; padding: 0; flex: 0 0 auto; accent-color: var(--signal-sv-interface); }
+.sync-diff-panel > .mapping-apply { margin: 0; }
 .canvas-area .react-flow__minimap {
   --minimap-node: color-mix(in srgb, var(--ip-accent) 55%, var(--surface));
   --xy-minimap-background-color: var(--surface);
