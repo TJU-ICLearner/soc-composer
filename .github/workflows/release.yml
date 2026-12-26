@@ -23,13 +23,24 @@ jobs:
           cache-dependency-path: |
             packages/canvas-ui/package-lock.json
             vscode-ext/package-lock.json
-      - name: Verify extension version matches the tag
+      - name: Verify extension and canvas versions match the tag
         run: |
-          version="$(node -p 'require("./vscode-ext/package.json").version')"
-          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
-            echo "Release tag $GITHUB_REF_NAME does not match extension version $version" >&2
+          extension_version="$(node -p 'require("./vscode-ext/package.json").version')"
+          canvas_version="$(node -p 'require("./packages/canvas-ui/package.json").version')"
+          if [[ "$GITHUB_REF_NAME" != "v$extension_version" || "$extension_version" != "$canvas_version" ]]; then
+            echo "Release tag $GITHUB_REF_NAME disagrees with extension $extension_version or canvas $canvas_version" >&2
             exit 1
           fi
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: '3.12'
+          enable-cache: true
+      - name: Install Verilator
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y verilator
+      - name: Verify reference designs and bit-accurate simulation
+        run: uv run python scripts/verify_v21.py --strict
       - name: Build canvas and package extension
         run: ./scripts/build_vsix.sh
       - name: Verify VSIX archive
@@ -50,6 +61,7 @@ jobs:
                   raise SystemExit(f"Unexpected extension name or version in {path.name}")
               for member in (
                   "extension.vsixmanifest",
+                  "extension/package.nls.json",
                   "extension/out/extension.js",
                   "extension/media/canvas-ui/assets/index.js",
                   "extension/media/canvas-ui/assets/index.css",
