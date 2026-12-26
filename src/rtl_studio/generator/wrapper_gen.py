@@ -7,7 +7,9 @@ from datetime import datetime
 from itertools import count
 from pathlib import Path
 
+from rtl_studio import __version__
 from rtl_studio.checker.drc import DrcChecker, DrcReport
+from rtl_studio.core.bus_templates import NamingConvention, render_header, resolve_naming_convention
 from rtl_studio.core.models import NetType, PortDirection, WidthMapping, make_inst_ref, make_top_ref, parse_endpoint_ref
 from rtl_studio.core.naming import is_valid_identifier, sanitize_identifier
 from rtl_studio.core.sv_interface import parse_interface_port
@@ -23,6 +25,7 @@ class GenerationOptions:
     include_drc_status: bool = True
     force: bool = False
     project_label: str = ""
+    naming: NamingConvention | None = None
 
     @classmethod
     def from_project(cls, project):
@@ -33,6 +36,7 @@ class GenerationOptions:
             ansi_style=settings.ansi_style,
             emit_header=settings.generator_options.get("emit_header", True),
             include_drc_status=settings.generator_options.get("include_drc_status", True),
+            naming=resolve_naming_convention(project),
         )
 
 
@@ -117,7 +121,25 @@ def _header(project, options, report, top, language):
     return result + [""]
 
 
-def _port_lines(ports, language, interface_ports):
+def _team_header(naming: NamingConvention | None, top: str, language: str) -> list[str]:
+    if naming is None or not naming.header_template or not naming.header_template.strip():
+        return []
+    language_label = "Verilog-2001" if language == "verilog" else "SystemVerilog"
+    rendered = render_header(
+        naming,
+        {
+            "top_name": top,
+            "hdl_lang": language_label,
+            "tool_version": __version__,
+            "author": naming.author,
+            "company": naming.company,
+            "date": datetime.now().strftime("%Y-%m-%d"),
+        },
+    )
+    return [*rendered.splitlines(), ""] if rendered else []
+
+
+def _port_lines(ports, language, interface_ports, *, port_align=True):
     rows = []
     for port in ports:
         metadata = parse_interface_port(port) if language == "sv" else None
@@ -134,6 +156,12 @@ def _port_lines(ports, language, interface_ports):
             _port_range(port),
             port.port_name,
         ))
+    if not port_align:
+        return [
+            " ".join(value for value in row if value)
+            if row[0] else f"{row[1]} {row[-1]}"
+            for row in rows
+        ]
     widths = [max(map(len, column)) for column in zip(*rows)] if rows else []
     return [
         " ".join(value.ljust(width) for value, width in zip(row[:-1], widths) if width) + " " + row[-1]
@@ -151,10 +179,12 @@ def has_intentional_float_waiver(project, instance, port):
     return waiver is not None and isinstance(waiver.reason, str) and bool(waiver.reason.strip())
 
 
-def _named_lines(items, *, floating=()):
-    max_width = max((len(name) for name, _ in items), default=0)
+def _named_lines(items, *, floating=(), indent="    ", port_align=True):
+    double_indent = indent * 2
+    max_width = max((len(name) for name, _ in items), default=0) if port_align else 0
     return ",\n".join(
-        f"        .{name} () /* NC */" if name in floating else f"        .{name:<{max_width}} ({expr})"
+        f"{double_indent}.{name} () /* NC */" if name in floating
+        else (f"{double_indent}.{name:<{max_width}} ({expr})" if port_align else f"{double_indent}.{name} ({expr})")
         for name, expr in items
     )
 
@@ -164,7 +194,7 @@ _LEGACY_INTERFACE_FINDINGS = {
 }
 
 
-def _interface_wiring(project):
+def _interface_wiring(project, *, indent="    ", port_align=True):
     declarations = []
     expressions = {}
     for binding in project.interface_bindings.values():
@@ -183,21 +213,32 @@ def _interface_wiring(project):
             if binding.params:
                 raise ValueError(f"Cannot override parameters on top-level interface {binding.instance_name!r}")
             continue
-        declaration = f"    {binding.interface_type} "
+        declaration = f"{indent}{binding.interface_type} "
         if binding.params:
-            declaration += f"#(\n{_named_lines(binding.params.items())}\n    ) "
+            declaration += f"#(\n{_named_lines(binding.params.items(), indent=indent, port_align=port_align)}\n{indent}) "
         declarations.append(f"{declaration}{binding.instance_name} ();")
     return declarations, expressions
 
 
 class WrapperGenerator:
     @staticmethod
-    def generate(project, options=None, drc_report=None, *, allow_blocked_preview=False) -> str:
+    def generate(
+        project, options=None, drc_report=None, *, allow_blocked_preview=False,
+        naming: NamingConvention | None = None,
+    ) -> str:
         options = options if options is not None else GenerationOptions.from_project(project)
+        effective_naming = (
+            naming if naming is not None
+            else (options.naming if options.naming is not None else resolve_naming_convention(project))
+        )
+        indent = " " * max(1, int(effective_naming.indent_spaces)) if effective_naming is not None else "    "
+        port_align = bool(effective_naming.port_align) if effective_naming is not None else True
+        signal_prefix = (effective_naming.signal_prefix or "") if effective_naming is not None else ""
+
         language = _normalize_language(options.language)
         if project.interface_bindings and language == "verilog":
             raise ValueError("SystemVerilog interface bindings require SystemVerilog (.sv) wrapper language")
-        interface_declarations, interface_ports = _interface_wiring(project)
+        interface_declarations, interface_ports = _interface_wiring(project, indent=indent, port_align=port_align)
         report = (drc_report if drc_report is not None and language == _normalize_language(project.settings.wrapper_language)
                   else DrcChecker.run(project, language=language))
         if interface_ports:
@@ -209,29 +250,31 @@ class WrapperGenerator:
         if not report.passed and not (options.force or allow_blocked_preview):
             raise DrcBlockedError(report)
         top = _top_name(project, options.top_module_name)
-        layout = _WrapperLayout(project, language)
-        lines = _header(project, options, report, top, language)
+        layout = _WrapperLayout(
+            project, language, indent=indent, port_align=port_align, signal_prefix=signal_prefix,
+        )
+        lines = [*_team_header(effective_naming, top, language), *_header(project, options, report, top, language)]
         top_ports = sorted(project.top_ports.values(), key=lambda port: port.order)
-        declarations = _port_lines(top_ports, language, interface_ports)
+        declarations = _port_lines(top_ports, language, interface_ports, port_align=port_align)
         parameters = []
         for parameter in project.top_parameters:
             if not parameter.overridable:
                 continue
             value = f" = {parameter.default_value}" if parameter.has_default else ""
-            parameters.append(f"    parameter {parameter.declaration or parameter.name}{value}")
+            parameters.append(f"{indent}parameter {parameter.declaration or parameter.name}{value}")
         header = f"module {top}"
         if parameters:
             header += " #(\n" + ",\n".join(parameters) + "\n)"
         if not top_ports:
             lines.append(f"{header} ();")
         elif options.ansi_style:
-            lines.extend([f"{header} (", ",\n".join(f"    {line}" for line in declarations), ");"])
+            lines.extend([f"{header} (", ",\n".join(f"{indent}{line}" for line in declarations), ");"])
         else:
             lines.extend([
                 f"{header} (",
-                ",\n".join(f"    {port.port_name}" for port in top_ports),
+                ",\n".join(f"{indent}{port.port_name}" for port in top_ports),
                 ");",
-                *(f"    {line};" for line in declarations),
+                *(f"{indent}{line};" for line in declarations),
             ])
         for section in (layout.declarations, interface_declarations, layout.assignments(), layout.instances(interface_ports)):
             if section:
@@ -239,13 +282,13 @@ class WrapperGenerator:
         return "\n".join([*lines, "", "endmodule", ""])
 
     @classmethod
-    def preview(cls, project, options=None, drc_report=None) -> str:
-        return cls.generate(project, options, drc_report, allow_blocked_preview=True)
+    def preview(cls, project, options=None, drc_report=None, *, naming: NamingConvention | None = None) -> str:
+        return cls.generate(project, options, drc_report, allow_blocked_preview=True, naming=naming)
 
     @classmethod
-    def save(cls, project, path, options=None, drc_report=None) -> Path:
+    def save(cls, project, path, options=None, drc_report=None, *, naming: NamingConvention | None = None) -> Path:
         options = options if options is not None else GenerationOptions.from_project(project)
-        code = cls.generate(project, options, drc_report)
+        code = cls.generate(project, options, drc_report, naming=naming)
         target = normalize_output_path(path, options.language)
         imported = {
             *(Path(file).resolve() for file in project.ordered_rtl_files()),
@@ -269,9 +312,12 @@ class WrapperGenerator:
 
 
 class _WrapperLayout:
-    def __init__(self, project, language):
+    def __init__(self, project, language, *, indent="    ", port_align=True, signal_prefix=""):
         self.project = project
         self.language = language
+        self.indent = indent
+        self.port_align = port_align
+        self.signal_prefix = signal_prefix
         self.net_names = {}
         self.net_ranges = {}
         self.declarations = []
@@ -323,7 +369,10 @@ class _WrapperLayout:
             self.concat_expressions[target] = "{" + ", ".join(names) + "}"
 
     def _declare_signal(self, suggested_name, width, signed, kind, used):
-        base = sanitize_identifier(suggested_name)
+        raw = suggested_name
+        if self.signal_prefix and not raw.startswith(self.signal_prefix):
+            raw = f"{self.signal_prefix}{raw}"
+        base = sanitize_identifier(raw)
         name = base
         for number in count(2):
             if name not in used:
@@ -331,7 +380,7 @@ class _WrapperLayout:
             name = f"{base}_{number}"
         used.add(name)
         parts = [kind, "signed" if signed else "", _range(width), name]
-        self.declarations.append("    " + " ".join(part for part in parts if part) + ";")
+        self.declarations.append(self.indent + " ".join(part for part in parts if part) + ";")
         return name
 
     def _existing_port(self, net, connections):
@@ -392,7 +441,7 @@ class _WrapperLayout:
             if not expression and conn is not None:
                 expression = self._expression(conn, port)
             if expression and expression != name:
-                lines.append(f"    assign {name} = {expression};")
+                lines.append(f"{self.indent}assign {name} = {expression};")
         for name, primary in sorted(self.top_aliases):
             port, peer = self.project.top_ports[name], self.project.top_ports[primary]
             for offset in range(min(port.width, peer.width)):
@@ -401,7 +450,7 @@ class _WrapperLayout:
                     index = right + offset if left >= right else right - offset
                     return f"{signal.port_name}[{index}]" if _port_range(signal) else signal.port_name
 
-                lines.append(f"    tran ({bit(port)}, {bit(peer)});")
+                lines.append(f"{self.indent}tran ({bit(port)}, {bit(peer)});")
         return lines
 
     def instances(self, interface_ports=None):
@@ -438,10 +487,16 @@ class _WrapperLayout:
             param_names = [
                 param.name for param in module.parameters if param.overridable and param.name in params
             ] if module else []
-            declaration = f"    {instance.module_name} "
+            declaration = f"{self.indent}{instance.module_name} "
             if param_names:
-                declaration += f"#(\n{_named_lines([(name, params[name]) for name in param_names])}\n    ) "
+                declaration += (
+                    f"#(\n{_named_lines([(name, params[name]) for name in param_names], indent=self.indent, port_align=self.port_align)}"
+                    f"\n{self.indent}) "
+                )
             declaration += f"{instance.instance_name} "
-            declaration += f"(\n{_named_lines(ports, floating=floating)}\n    );" if ports else "();"
+            declaration += (
+                f"(\n{_named_lines(ports, floating=floating, indent=self.indent, port_align=self.port_align)}\n{self.indent});"
+                if ports else "();"
+            )
             blocks.append(declaration)
         return ["\n\n".join(blocks)] if blocks else []

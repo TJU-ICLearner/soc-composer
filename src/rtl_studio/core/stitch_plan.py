@@ -2,15 +2,25 @@
 
 from base64 import urlsafe_b64decode, urlsafe_b64encode
 from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass
 from hashlib import sha256
 import json
 from pathlib import Path
 
+from .bus_templates import (
+    BusProtocolTemplate,
+    NamingConvention,
+    apply_custom_net_name,
+    recognize_interfaces_with_templates,
+    resolve_bus_templates,
+    resolve_naming_convention,
+    suggest_custom_net_name,
+)
 from .connection_engine import ConnectionIndex, validate_literal
 from .models import WidthMapping
 from .naming import (
-    classify_timing, endpoint_drives, endpoint_receives, explicit_signal_stem, recognize_interfaces, signal_name,
+    classify_timing, endpoint_drives, endpoint_receives, explicit_signal_stem, signal_name,
 )
 from .project import Project
 from .width_mapping import allowed_width_mappings
@@ -265,7 +275,12 @@ def _decision(project, index, candidate, timing, domains, replace_existing):
     if verdict.error_code == "ALREADY_CONNECTED":
         status, reason, selectable = "already", verdict.message, False
     elif not verdict.ok and not mappings:
-        status, reason, confidence, selectable = "blocked", verdict.message, "low", False
+        blocked_reason = (
+            f"{candidate.review}: {verdict.message}"
+            if verdict.error_code == "DIRECTION_MISMATCH" and candidate.review.startswith("Interface role conflict")
+            else verdict.message
+        )
+        status, reason, confidence, selectable = "blocked", blocked_reason, "low", False
     else:
         concern, hard_block = _timing_problem(
             source, target, timing.get(source), timing.get(target), domains, explicit=candidate.explicit_timing,
@@ -318,11 +333,15 @@ def evaluate_candidates(project, index, candidates, *, domains=None, timing=None
                   key=lambda decision: (decision.row["target"], decision.row["source"]))
 
 
-def bus_decisions(project, index, left, right, *, prefixes=None, replace_existing=False, recognized_only=False):
+def bus_decisions(
+    project, index, left, right, *, prefixes=None, replace_existing=False, recognized_only=False,
+    custom_templates: Sequence[BusProtocolTemplate] | None = None,
+):
     sides = {ref: 0 for ref in left}
     sides.update((ref, 1) for ref in right)
     ports = {ref: port for ref, port in index.ports.items() if ref in sides}
-    interfaces = recognize_interfaces(index.ports)
+    templates = resolve_bus_templates(project, custom_templates)
+    interfaces = recognize_interfaces_with_templates(index.ports, templates)
     drivers = {ref for ref, port in ports.items() if endpoint_drives(ref, port)}
     sinks = {ref for ref, port in ports.items() if endpoint_receives(ref, port)}
     candidates = _bus_candidates(
@@ -352,7 +371,8 @@ def _group_refs(handle, interfaces, ports, timing):
 
 
 def _build(project, scope, *, include_top=True, target_owners=None, timing_override=None,
-           explicit_timing=None, replace_existing=False):
+           explicit_timing=None, replace_existing=False,
+           custom_templates: Sequence[BusProtocolTemplate] | None = None):
     index = ConnectionIndex(project)
     owners = set(scope["owners"])
     ports = {
@@ -363,7 +383,8 @@ def _build(project, scope, *, include_top=True, target_owners=None, timing_overr
     if timing_override:
         timing.update(timing_override(ports))
     mode, domains = scope["mode"], scope["domains"]
-    interfaces = recognize_interfaces(ports) if mode in {"auto", "bus"} else []
+    templates = resolve_bus_templates(project, custom_templates)
+    interfaces = recognize_interfaces_with_templates(ports, templates) if mode in {"auto", "bus"} else []
     sides = None
     if scope["groups"]:
         left, right = [_group_refs(handle, interfaces, ports, timing) for handle in scope["groups"]]
@@ -397,12 +418,26 @@ def _build(project, scope, *, include_top=True, target_owners=None, timing_overr
     return index, decisions, sorted(unmatched)
 
 
-def plan_stitch(project: Project, scope: dict) -> dict:
+def plan_stitch(
+    project: Project,
+    scope: dict,
+    *,
+    custom_templates: Sequence[BusProtocolTemplate] | None = None,
+    naming: NamingConvention | None = None,
+) -> dict:
     """Return a deterministic, read-only wiring preview for the requested scope."""
     scope = _scope(project, scope)
     fingerprint = _fingerprint(project)
-    _, decisions, unmatched = _build(project, scope)
+    index, decisions, unmatched = _build(project, scope, custom_templates=custom_templates)
     rows = [decision.row for decision in decisions]
+    effective_naming = resolve_naming_convention(project, naming)
+    if effective_naming is not None:
+        templates = resolve_bus_templates(project, custom_templates)
+        interfaces = recognize_interfaces_with_templates(index.ports, templates)
+        for row in rows:
+            row["netName"] = suggest_custom_net_name(
+                project, effective_naming, row["source"], row["target"], interfaces=interfaces,
+            )
     planned = sum(row["checked"] for row in rows)
     return {
         "planId": _plan_id(fingerprint, scope), "fingerprint": fingerprint, "rows": rows,
@@ -416,7 +451,14 @@ def plan_stitch(project: Project, scope: dict) -> dict:
     }
 
 
-def apply_stitch(project: Project, plan: dict, selected: list[dict]) -> dict:
+def apply_stitch(
+    project: Project,
+    plan: dict,
+    selected: list[dict],
+    *,
+    custom_templates: Sequence[BusProtocolTemplate] | None = None,
+    naming: NamingConvention | None = None,
+) -> dict:
     """Recompute the plan and commit the selected legal rows as one undoable edit."""
     if not isinstance(selected, list):
         raise StitchPlanError("Stitch selection must be an array")
@@ -430,7 +472,7 @@ def apply_stitch(project: Project, plan: dict, selected: list[dict]) -> dict:
     scope = _scope(project, _scope_from_id(plan.get("planId")))
     if plan["planId"] != _plan_id(fingerprint, scope):
         raise StitchPlanError("Stitch plan ID does not match the current design and scope", code=-32010)
-    index, decisions, _ = _build(project, scope)
+    index, decisions, _ = _build(project, scope, custom_templates=custom_templates)
     by_id = {decision.row["id"]: decision for decision in decisions}
     targets = set()
     bindings = []
@@ -464,7 +506,14 @@ def apply_stitch(project: Project, plan: dict, selected: list[dict]) -> dict:
             raise StitchPlanError(verdict.message, code=-32012)
         bindings.append((source, target, mapping, msb, lsb, pad))
 
+    effective_naming = resolve_naming_convention(project, naming)
+    interfaces = (
+        recognize_interfaces_with_templates(index.ports, resolve_bus_templates(project, custom_templates))
+        if effective_naming is not None else None
+    )
     with project.transaction("Apply stitch plan"):
         for binding in bindings:
-            project.connection_engine.connect(*binding, index=index)
+            before_nets = set(project.nets)
+            conn = project.connection_engine.connect(*binding, index=index)
+            apply_custom_net_name(project, conn, before_nets, effective_naming, interfaces=interfaces)
     return {"applied": len(bindings)}

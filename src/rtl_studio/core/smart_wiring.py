@@ -2,13 +2,21 @@
 
 import re
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Iterable
 
+from .bus_templates import (
+    BusProtocolTemplate,
+    NamingConvention,
+    apply_custom_net_name,
+    recognize_interfaces_with_templates,
+    resolve_bus_templates,
+    resolve_naming_convention,
+)
 from .connection_engine import ConnectionIndex, type_compatibility
 from .models import WidthMapping, parse_endpoint_ref
-from .naming import (CLOCK_PATTERNS, RESET_PATTERNS, TimingSignal, endpoint_drives,
-                     endpoint_receives, recognize_interfaces)
+from .naming import CLOCK_PATTERNS, RESET_PATTERNS, TimingSignal, endpoint_drives, endpoint_receives
 from .project import Project
 from .stitch_plan import (_build, _scope, bus_decisions, evaluate_candidates, indexed_candidates)
 from .width_mapping import allowed_width_mappings as _allowed_width_mappings
@@ -145,31 +153,46 @@ def plan_clock_reset_broadcast(
     return plan
 
 
-def detect_bus_groups(project: Project) -> list[dict]:
+def detect_bus_groups(
+    project: Project,
+    *,
+    custom_templates: Sequence[BusProtocolTemplate] | None = None,
+) -> list[dict]:
     """Return stable interface IDs and structured member metadata for each bundle."""
-    return [
-        {
+    templates = resolve_bus_templates(project, custom_templates)
+    by_name = {tpl.name: tpl for tpl in templates}
+    groups = []
+    for group in recognize_interfaces_with_templates(ConnectionIndex(project).ports, templates):
+        entry = {
             "interfaceId": group.interface_id, "owner": group.owner, "protocol": group.protocol,
             "role": group.role, "prefix": group.prefix,
             "ports": [member.endpoint for member in group.members],
             "members": [asdict(member) for member in group.members],
             "missing": list(group.missing), "duplicates": list(group.duplicates),
         }
-        for group in recognize_interfaces(ConnectionIndex(project).ports)
-    ]
+        tpl = by_name.get(group.protocol)
+        if tpl is not None:
+            entry["displayName"] = tpl.display_name or tpl.name
+            entry["signalClass"] = tpl.signal_class
+            if tpl.color_hex is not None:
+                entry["colorHex"] = tpl.color_hex
+            entry["custom"] = True
+        groups.append(entry)
+    return groups
 
 
 def plan_bus_bundle_match(
     project: Project, *, source_owner: str, target_owner: str,
     source_prefix: str = "", target_prefix: str = "", replace_existing: bool = False,
+    custom_templates: Sequence[BusProtocolTemplate] | None = None,
 ) -> BatchWiringPlan:
     """Match interface members and explicitly selected prefix bundles bidirectionally."""
     if source_owner == target_owner:
         return BatchWiringPlan(replace_existing=replace_existing)
     index = ConnectionIndex(project)
     prefixes = {0: source_prefix.lower().rstrip("_"), 1: target_prefix.lower().rstrip("_")}
-
-    interfaces = recognize_interfaces(index.ports)
+    templates = resolve_bus_templates(project, custom_templates)
+    interfaces = recognize_interfaces_with_templates(index.ports, templates)
 
     def refs(owner, prefix):
         bundles = [group for group in interfaces if group.owner == owner]
@@ -188,12 +211,15 @@ def plan_bus_bundle_match(
     decisions = bus_decisions(
         project, index, refs(source_owner, prefixes[0]), refs(target_owner, prefixes[1]),
         prefixes=prefixes, replace_existing=replace_existing, recognized_only=not any(prefixes.values()),
+        custom_templates=templates,
     )
     return _adapt(decisions, replace_existing)
 
 
 def apply_wiring_plan(
     project: Project, plan: BatchWiringPlan, *, label: str = "Smart batch connect",
+    naming: NamingConvention | None = None,
+    custom_templates: Sequence[BusProtocolTemplate] | None = None,
 ) -> tuple[int, list[str]]:
     """Revalidate desktop selections while preserving the legacy per-row error report."""
     selected = [proposal for proposal in plan.proposals if proposal.valid]
@@ -201,6 +227,14 @@ def apply_wiring_plan(
         return 0, []
     engine = project.connection_engine
     index = None if plan.replace_existing else ConnectionIndex(project)
+    effective_naming = resolve_naming_convention(project, naming)
+    interfaces = (
+        recognize_interfaces_with_templates(
+            (index or ConnectionIndex(project)).ports,
+            resolve_bus_templates(project, custom_templates),
+        )
+        if effective_naming is not None else None
+    )
     occurrences = Counter(proposal.destination for proposal in selected)
     connected = 0
     errors = []
@@ -219,6 +253,8 @@ def apply_wiring_plan(
                 continue
             if plan.replace_existing and sink in project.tie_offs:
                 engine.clear_tie_off(sink)
-            engine.connect(source, sink, proposal.width_mapping, replace_existing=plan.replace_existing, index=index)
+            before_nets = set(project.nets)
+            conn = engine.connect(source, sink, proposal.width_mapping, replace_existing=plan.replace_existing, index=index)
+            apply_custom_net_name(project, conn, before_nets, effective_naming, interfaces=interfaces)
             connected += 1
     return connected, errors

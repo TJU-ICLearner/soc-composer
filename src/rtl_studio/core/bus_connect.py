@@ -3,6 +3,14 @@
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
+from .bus_templates import (
+    BusProtocolTemplate,
+    NamingConvention,
+    apply_custom_net_name,
+    recognize_interfaces_with_templates,
+    resolve_bus_templates,
+    resolve_naming_convention,
+)
 from .connection_engine import ConnectionIndex
 from .models import Connection, WidthMapping
 from .project import Project
@@ -44,7 +52,9 @@ class BusConnectionPlan:
 
 
 def plan_bus_connection(
-    project: Project, source_endpoints: Sequence[str], target_endpoints: Sequence[str], *, replace_existing: bool = False,
+    project: Project, source_endpoints: Sequence[str], target_endpoints: Sequence[str], *,
+    replace_existing: bool = False,
+    custom_templates: Sequence[BusProtocolTemplate] | None = None,
 ) -> BusConnectionPlan:
     """Match the same protocol members used by Smart Connect."""
     plan = BusConnectionPlan()
@@ -55,7 +65,9 @@ def plan_bus_connection(
         plan.conflicts = [BusConflict(ref, ref, "Endpoint appears in both bundles") for ref in sorted(left & right)]
         plan.unmatched = sorted(unused)
         return plan
-    decisions = bus_decisions(project, index, left, right, replace_existing=replace_existing)
+    decisions = bus_decisions(
+        project, index, left, right, replace_existing=replace_existing, custom_templates=custom_templates,
+    )
     for decision in sorted(decisions, key=lambda item: (item.row["source"], item.row["target"])):
         row = decision.row
         pair = (row["source"], row["target"])
@@ -88,7 +100,12 @@ def plan_bus_connection(
 
 
 def apply_bus_connection(
-    project: Project, plan: BusConnectionPlan, *, replace_existing: bool = False,
+    project: Project,
+    plan: BusConnectionPlan,
+    *,
+    replace_existing: bool = False,
+    naming: NamingConvention | None = None,
+    custom_templates: Sequence[BusProtocolTemplate] | None = None,
 ) -> list[Connection]:
     """Revalidate against the current project and apply the entire batch."""
     if not plan.matched:
@@ -97,11 +114,22 @@ def apply_bus_connection(
     targets = {match.target for match in plan.matched}
     if len(targets) != len(plan.matched):
         raise ValueError("Ambiguous multiple drivers in bus plan")
+    effective_naming = resolve_naming_convention(project, naming)
+    interfaces = (
+        recognize_interfaces_with_templates(
+            (index or ConnectionIndex(project)).ports,
+            resolve_bus_templates(project, custom_templates),
+        )
+        if effective_naming is not None else None
+    )
     engine = project.connection_engine
     with project.transaction("Connect bus bundles"):
         applied = []
         for match in plan.matched:
             if replace_existing and match.target in project.tie_offs:
                 engine.clear_tie_off(match.target)
-            applied.append(engine.connect(match.source, match.target, replace_existing=replace_existing, index=index))
+            before_nets = set(project.nets)
+            conn = engine.connect(match.source, match.target, replace_existing=replace_existing, index=index)
+            apply_custom_net_name(project, conn, before_nets, effective_naming, interfaces=interfaces)
+            applied.append(conn)
     return applied
