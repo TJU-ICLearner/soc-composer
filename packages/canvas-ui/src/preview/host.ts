@@ -1,4 +1,4 @@
-import type { BreadcrumbEntry, CanvasEdge, CanvasMessage, CanvasNode, ConnectMessage, HostMessage, Language,
+import type { BreadcrumbEntry, CanvasEdge, CanvasMessage, CanvasNode, CanvasState, ConnectMessage, HostMessage, Language,
   SmartConnectMismatch, Theme } from '../types';
 import { acceptanceEdges, acceptanceNodes, acceptanceSmartConnectEdges, acceptanceState, emptyRail, endpoints,
   fixtureEdge, previewSubCanvas } from './fixture';
@@ -17,7 +17,15 @@ interface PreviewProject {
   nodes: CanvasNode[];
   connections: CanvasEdge[];
   baseline: CanvasEdge[];
+  savedPositions?: CanvasState['savedPositions'];
+  concats?: Record<string, string[]>;
 }
+
+const identifier = /^[a-zA-Z_][\w$]*$/;
+const busStem = (name: string) => name.toLowerCase().replace(/^(?:(?:m\d+|s\d*|apb|axi|sram|mem|fifo\d*)_)+/, '').replaceAll('_', '');
+const edits = new Set<HostMessage['type']>(['promoteToTop', 'renameTopPort', 'removeTopPort', 'setTieOff', 'setFloating',
+  'smartConnect', 'connect', 'disconnect', 'updateInstance', 'duplicateInstance', 'removeInstance', 'renameNet',
+  'connectBus', 'toggleInvert', 'setConcat', 'saveLayout', 'clearLayout']);
 
 export function createPreviewHost(send: (message: CanvasMessage) => void): PreviewHost {
   const connections = acceptanceEdges();
@@ -26,6 +34,7 @@ export function createPreviewHost(send: (message: CanvasMessage) => void): Previ
     nodes: acceptanceNodes(), connections, baseline: acceptanceSmartConnectEdges(connections),
   };
   const projects = new Map<string, PreviewProject>([['', root]]);
+  const histories = new WeakMap<PreviewProject, { undo: PreviewProject[]; redo: PreviewProject[] }>();
   let trail = [root];
   let project = root;
   let folded = true;
@@ -40,7 +49,8 @@ export function createPreviewHost(send: (message: CanvasMessage) => void): Previ
     const snapshot = acceptanceState(connections, folded, nodes, {
       mode: entry.specPath ? 'editable' : 'readonly_rtl', canPromoteEditable: !entry.specPath,
       rtlFile: entry.sourceFile, specPath: entry.specPath, breadcrumb: trail.map((item) => ({ ...item.entry })),
-    });
+    }, project.concats);
+    snapshot.state.savedPositions = structuredClone(project.savedPositions);
     yaml = snapshot.yaml;
     send({ type: 'state', state: snapshot.state, language, bundleBuses: folded, theme });
   }
@@ -65,19 +75,10 @@ export function createPreviewHost(send: (message: CanvasMessage) => void): Previ
     publish();
   }
 
-  function connect(message: ConnectMessage) {
+  function connect(message: ConnectMessage, mismatches?: SmartConnectMismatch[]) {
     const { nodes, connections } = project;
     if (message.isBus) {
-      const groups = nodes.flatMap((node) => node.busGroups);
-      const source = groups.find((group) => group.id === message.source);
-      const target = groups.find((group) => group.id === message.target);
-      if (!source || !target) return;
-      for (const pin of source.pins) {
-        const match = target.pins.find((candidate) => candidate.width === pin.width &&
-          (candidate.portName === pin.portName || pin.portName.endsWith(`_${candidate.portName}`) ||
-            candidate.portName.endsWith(`_${pin.portName}`)));
-        if (match) connect({ type: 'connect', source: pin.endpoint, target: match.endpoint });
-      }
+      connectBus(message.source, message.target, message.replaceExisting);
       return;
     }
     const pins = endpoints(nodes);
@@ -86,13 +87,18 @@ export function createPreviewHost(send: (message: CanvasMessage) => void): Previ
     if (!source || !target || source.pin.endpoint === target.pin.endpoint) return;
     const outgoing = source.node.kind === 'top_inputs' || source.pin.direction !== 'INPUT';
     const incoming = target.node.kind === 'top_outputs' || target.pin.direction !== 'OUTPUT';
-    if (!outgoing || !incoming) return;
+    if (!outgoing || !incoming || project.concats?.[message.target]) return;
     const existing = connections.find((edge) => edge.targetEndpoint === message.target);
     const id = existing?.sourceEndpoint === message.source ? existing.id : `conn_${sequence}`;
     const edge = fixtureEdge(id, message.source, message.target, message.widthMapping, message, pins);
+    if (existing?.sourceEndpoint === message.source) Object.assign(edge, {
+      invert: existing.invert, netName: existing.netName, label: existing.label,
+    });
     const { sourceWidth, targetWidth, allowedMappings } = edge;
     if (!message.widthMapping && sourceWidth != null && targetWidth != null && allowedMappings?.length) {
-      send({ type: 'widthMismatch', prompt: {
+      if (mismatches) mismatches.push({ source: message.source, target: message.target, sourceWidth, targetWidth, allowedMappings,
+        rule: 'Bus / interface bundle', reason: `Width mismatch: ${sourceWidth} → ${targetWidth}` });
+      else send({ type: 'widthMismatch', prompt: {
         source: message.source, target: message.target, sourceWidth, targetWidth, allowedMappings, screenX: 0, screenY: 0,
       } });
       return;
@@ -103,7 +109,34 @@ export function createPreviewHost(send: (message: CanvasMessage) => void): Previ
     target.pin.tieOff = '';
     source.pin.isFloating = false;
     project.connections = existing ? connections.map((prior) => prior === existing ? edge : prior) : [...connections, edge];
+    if (!mismatches) publish();
+    return true;
+  }
+
+  function connectBus(sourceGroup: string, targetGroup: string, replaceExisting = false) {
+    const groups = project.nodes.flatMap((node) => node.busGroups);
+    const source = groups.find((group) => group.id === sourceGroup.replace(/::opposite$/, ''));
+    const target = groups.find((group) => group.id === targetGroup.replace(/::opposite$/, ''));
+    if (!source || !target || source === target) return;
+    const pins = endpoints(project.nodes);
+    const role = (endpoint: string) => {
+      const { node, pin } = pins.get(endpoint)!;
+      if (node.kind === 'top_inputs' || (node.kind === 'ip' && pin.direction === 'OUTPUT')) return 'driver';
+      if (node.kind === 'top_outputs' || (node.kind === 'ip' && pin.direction === 'INPUT')) return 'sink';
+    };
+    const widthMismatches: SmartConnectMismatch[] = [];
+    let applied = 0;
+    for (const pin of source.pins) {
+      const match = target.pins.filter((candidate) => busStem(candidate.portName) === busStem(pin.portName));
+      if (match.length !== 1) continue;
+      const from = pin.endpoint;
+      const to = match[0].endpoint;
+      const pair = role(from) === 'driver' && role(to) === 'sink' ? [from, to] :
+        role(to) === 'driver' && role(from) === 'sink' ? [to, from] : undefined;
+      if (pair && connect({ type: 'connect', source: pair[0], target: pair[1], replaceExisting }, widthMismatches)) applied++;
+    }
     publish();
+    if (widthMismatches.length) send({ type: 'smartConnectResult', applied, skipped: widthMismatches.length, widthMismatches });
   }
 
   function smartConnect() {
@@ -114,7 +147,7 @@ export function createPreviewHost(send: (message: CanvasMessage) => void): Previ
     let applied = 0;
     for (const edge of baseline) {
       const { sourceEndpoint: source, targetEndpoint: target, sourceWidth, targetWidth, allowedMappings } = edge;
-      if (driven.has(target) || pins.get(source)?.pin.isFloating || pins.get(target)?.pin.tieOff) continue;
+      if (driven.has(target) || project.concats?.[target] || pins.get(source)?.pin.isFloating || pins.get(target)?.pin.tieOff) continue;
       if (sourceWidth !== targetWidth) {
         if (sourceWidth != null && targetWidth != null && allowedMappings?.length) widthMismatches.push({
           source, target, sourceWidth, targetWidth, allowedMappings, rule: 'WIDTH_MISMATCH', reason: 'The endpoints have different widths.',
@@ -133,7 +166,8 @@ export function createPreviewHost(send: (message: CanvasMessage) => void): Previ
     const { nodes, connections } = project;
     const pins = endpoints(nodes);
     const source = pins.get(endpoint);
-    if (!source || source.node.kind !== 'ip' || connections.some((edge) => touches(edge, endpoint))) return;
+    if (!source || source.node.kind !== 'ip' || connections.some((edge) => touches(edge, endpoint)) ||
+      Object.entries(project.concats ?? {}).some(([target, sources]) => target === endpoint || sources.includes(endpoint))) return;
     const { direction, portName } = source.pin;
     const kind = direction === 'INPUT' ? 'top_inputs' : direction === 'OUTPUT' ? 'top_outputs' : 'top_inouts';
     let name = preferredName ?? portName;
@@ -168,17 +202,7 @@ export function createPreviewHost(send: (message: CanvasMessage) => void): Previ
       item.group.id = newEndpoint;
       item.group.label = name;
     }
-    const updated = endpoints(nodes);
-    const remap = (edge: CanvasEdge) => {
-      if (!touches(edge, oldEndpoint)) return edge;
-      const source = edge.sourceEndpoint === oldEndpoint ? newEndpoint : edge.sourceEndpoint;
-      const target = edge.targetEndpoint === oldEndpoint ? newEndpoint : edge.targetEndpoint;
-      return fixtureEdge(edge.id, source, target, edge.widthMapping, {
-        msb: edge.mappingMsb, lsb: edge.mappingLsb, customPad: edge.mappingCustom,
-      }, updated);
-    };
-    project.connections = project.connections.map(remap);
-    project.baseline = project.baseline.map(remap);
+    remapEndpoints((endpoint) => endpoint === oldEndpoint ? newEndpoint : endpoint);
     publish();
   }
 
@@ -191,12 +215,106 @@ export function createPreviewHost(send: (message: CanvasMessage) => void): Previ
     if (!item.group.count) item.node.busGroups = item.node.busGroups.filter((group) => group !== item.group);
     project.connections = project.connections.filter((edge) => !touches(edge, endpoint));
     project.baseline = project.baseline.filter((edge) => !touches(edge, endpoint));
+    removeConcats((ref) => ref === endpoint);
+    publish();
+  }
+
+  function remapEndpoints(remap: (endpoint: string) => string) {
+    const pins = endpoints(project.nodes);
+    const remapEdge = (edge: CanvasEdge) => {
+      const source = remap(edge.sourceEndpoint);
+      const target = remap(edge.targetEndpoint);
+      if (source === edge.sourceEndpoint && target === edge.targetEndpoint) return edge;
+      const next = fixtureEdge(edge.id, source, target, edge.widthMapping, {
+        msb: edge.mappingMsb, lsb: edge.mappingLsb, customPad: edge.mappingCustom,
+      }, pins);
+      const oldPortName = edge.sourceEndpoint.startsWith('TOP:') ? edge.sourceEndpoint.slice(4) : edge.sourceEndpoint.split('.').at(-1);
+      return { ...next, invert: edge.invert,
+        ...(edge.netName !== oldPortName ? { netName: edge.netName, label: edge.label } : {}) };
+    };
+    project.connections = project.connections.map(remapEdge);
+    project.baseline = project.baseline.map(remapEdge);
+    if (project.concats) project.concats = Object.fromEntries(Object.entries(project.concats)
+      .map(([target, sources]) => [remap(target), sources.map(remap)]));
+  }
+
+  function removeConcats(matches: (endpoint: string) => boolean) {
+    if (project.concats) project.concats = Object.fromEntries(Object.entries(project.concats)
+      .filter(([target, sources]) => !matches(target) && !sources.some(matches)));
+  }
+
+  function editInstance(message: Extract<HostMessage, { type: 'updateInstance' | 'duplicateInstance' | 'removeInstance' }>) {
+    const name = message.instanceName;
+    const node = project.nodes.find((node) => node.id === name && node.kind === 'ip');
+    if (!node) return;
+    const belongs = (endpoint: string) => endpoint.startsWith(`${name}.`);
+    if (message.type === 'removeInstance') {
+      project.nodes = project.nodes.filter((node) => node.id !== name);
+      project.connections = project.connections.filter((edge) => !belongs(edge.sourceEndpoint) && !belongs(edge.targetEndpoint));
+      project.baseline = project.baseline.filter((edge) => !belongs(edge.sourceEndpoint) && !belongs(edge.targetEndpoint));
+      removeConcats(belongs);
+      if (project.savedPositions) delete project.savedPositions[name];
+    } else {
+      const taken = (id: string) => project.nodes.some((node) => node.id === id);
+      let next = message.newName ?? name;
+      if (message.type === 'duplicateInstance' && !message.newName) {
+        let index = 1;
+        while (taken(`${name}_${index}`)) index++;
+        next = `${name}_${index}`;
+      }
+      if (!identifier.test(next) || (next !== name && taken(next)) ||
+        (message.type === 'duplicateInstance' && next === name)) return;
+      const retitle = (instance: CanvasNode) => {
+        instance.id = instance.title = next;
+        for (const group of instance.busGroups) {
+          group.id = next + group.id.slice(name.length);
+          for (const pin of group.pins) pin.endpoint = next + pin.endpoint.slice(name.length);
+        }
+      };
+      if (message.type === 'duplicateInstance') {
+        const duplicate = structuredClone(node);
+        retitle(duplicate);
+        for (const { pins } of duplicate.busGroups) {
+          for (const pin of pins) { pin.tieOff = ''; pin.isFloating = false; }
+        }
+        project.nodes = [...project.nodes, duplicate];
+      } else {
+        if (message.params) node.params = { ...message.params };
+        if (next !== name) {
+          retitle(node);
+          remapEndpoints((endpoint) => belongs(endpoint) ? next + endpoint.slice(name.length) : endpoint);
+          const position = project.savedPositions && Object.hasOwn(project.savedPositions, name) ? project.savedPositions[name] : undefined;
+          if (position && project.savedPositions) {
+            delete project.savedPositions[name];
+            project.savedPositions = { ...project.savedPositions, [next]: position };
+          }
+        }
+      }
+    }
+    publish();
+  }
+
+  function setConcat(target: string, sources: string[]) {
+    const pins = endpoints(project.nodes);
+    const sink = pins.get(target);
+    if (!sources.length || !sink || sink.pin.tieOff ||
+      !(sink.node.kind === 'top_outputs' || (sink.node.kind === 'ip' && sink.pin.direction === 'INPUT')) ||
+      project.connections.some((edge) => edge.targetEndpoint === target)) return;
+    const widths = sources.map((endpoint) => {
+      const entry = pins.get(endpoint);
+      if (entry?.node.kind === 'top_inputs' || (entry?.node.kind === 'ip' && entry.pin.direction === 'OUTPUT')) return entry.pin.width;
+      return null;
+    });
+    if (widths.some((width) => !width) || widths.reduce<number>((sum, width) => sum + (width ?? 0), 0) !== sink.pin.width) return;
+    project.concats = { ...project.concats, [target]: [...sources] };
+    for (const endpoint of sources) pins.get(endpoint)!.pin.isFloating = false;
     publish();
   }
 
   return {
     receive(message) {
       const editable = Boolean(project.entry.specPath);
+      const before = editable && edits.has(message.type) ? structuredClone(project) : undefined;
       switch (message.type) {
         case 'ready': publish(); break;
         case 'toggleBundle': folded = message.bundleBuses; publish(); break;
@@ -231,7 +349,9 @@ export function createPreviewHost(send: (message: CanvasMessage) => void): Previ
         case 'setFloating': {
           if (!editable) break;
           const item = endpoints(project.nodes).get(message.endpoint);
-          if (item?.node.kind !== 'ip' || project.connections.some((edge) => touches(edge, message.endpoint))) break;
+          if (item?.node.kind !== 'ip' || project.connections.some((edge) => touches(edge, message.endpoint)) ||
+            Object.entries(project.concats ?? {}).some(([target, sources]) =>
+              target === message.endpoint || sources.includes(message.endpoint))) break;
           if (message.type === 'setTieOff' && item.pin.direction === 'INPUT') item.pin.tieOff = message.value;
           else if (message.type === 'setFloating' && item.pin.direction === 'OUTPUT') item.pin.isFloating = message.floating;
           else break;
@@ -240,10 +360,48 @@ export function createPreviewHost(send: (message: CanvasMessage) => void): Previ
         }
         case 'smartConnect': if (editable) smartConnect(); break;
         case 'connect': if (editable) connect(message); break;
+        case 'connectBus': if (editable) connectBus(message.sourceGroup, message.targetGroup, message.replaceExisting); break;
+        case 'updateInstance':
+        case 'duplicateInstance':
+        case 'removeInstance': if (editable) editInstance(message); break;
+        case 'renameNet':
+          if (editable && identifier.test(message.newName)) {
+            project.connections = project.connections.map((edge) => edge.netId === message.netId
+              ? { ...edge, netName: message.newName, label: message.newName } : edge);
+            publish();
+          }
+          break;
+        case 'toggleInvert':
+          if (editable) {
+            project.connections = project.connections.map((edge) => !edge.isInout && edge.connIds.includes(message.connId)
+              ? { ...edge, invert: message.invert } : edge);
+            publish();
+          }
+          break;
+        case 'setConcat': if (editable) setConcat(message.target, message.sources); break;
+        case 'saveLayout':
+          if (editable) { project.savedPositions = { ...project.savedPositions, ...message.positions }; publish(); }
+          break;
+        case 'clearLayout':
+          if (editable) { project.savedPositions = undefined; publish(); }
+          break;
+        case 'undo':
+        case 'redo': {
+          const history = editable ? histories.get(project) : undefined;
+          const snapshot = history?.[message.type].pop();
+          if (history && snapshot) {
+            history[message.type === 'undo' ? 'redo' : 'undo'].push(structuredClone(project));
+            // Assign optional fields as well when an older snapshot predates their creation.
+            Object.assign(project, { savedPositions: undefined, concats: undefined }, snapshot);
+            publish();
+          }
+          break;
+        }
         case 'disconnect':
           if (!editable) break;
           project.connections = project.connections.filter((edge) => !message.connIds?.includes(edge.id) &&
             (!message.endpoint || !touches(edge, message.endpoint)));
+          if (message.endpoint) removeConcats((ref) => ref === message.endpoint);
           publish();
           break;
         case 'runVerilator':
@@ -251,7 +409,14 @@ export function createPreviewHost(send: (message: CanvasMessage) => void): Previ
             type: 'verilatorResult', passed: true, walltimeMs: 8, message: 'Simulated Verilator result for the standalone preview.',
           }), 160);
           break;
-        case 'applyQuickFix': break;
+        case 'applyQuickFix':
+        case 'exportDiagram': break;
+      }
+      if (before && JSON.stringify(before) !== JSON.stringify(project)) {
+        const history = histories.get(project) ?? { undo: [], redo: [] };
+        history.undo.push(before);
+        history.redo = [];
+        histories.set(project, history);
       }
     },
     readYaml: () => yaml,

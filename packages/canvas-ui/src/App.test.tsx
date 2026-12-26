@@ -30,11 +30,21 @@ function connectedCanvas() {
   vi.stubGlobal('DOMMatrixReadOnly', class { m22 = 1; });
   vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(200);
   vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(100);
+  const getRect = HTMLElement.prototype.getBoundingClientRect;
+  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+    return this.matches('.react-flow, .react-flow__renderer') ? new DOMRect(0, 0, 1000, 700) : getRect.call(this);
+  });
   const windowHost = new EventTarget();
   const postMessage = vi.fn();
   const bridge = new HostBridge(Object.assign(windowHost, { acquireVsCodeApi: () => ({ postMessage }) }) as unknown as Window);
   const push = (data: CanvasMessage) => act(() => windowHost.dispatchEvent(new MessageEvent('message', { data })));
   return { ...render(<App bridge={bridge} />), postMessage, push };
+}
+
+function mouse(target: Element | Document | Window, type: string, init: MouseEventInit) {
+  const event = new MouseEvent(type, { bubbles: true, cancelable: true, ...init });
+  Object.defineProperty(event, 'view', { value: document.defaultView });
+  fireEvent(target, event);
 }
 
 it('initializes and updates the theme through the bridge and sends toolbar actions in both languages', () => {
@@ -115,6 +125,179 @@ it('filters the rendered preview wires by legend kind and restores the full set'
   expect(container.querySelector('.bus-edge.dimmed, .bus-edge.filtered-match')).toBeNull();
 });
 
+it('connects two bus group sockets in a single drag', async () => {
+  const { container, push, postMessage } = connectedCanvas();
+  const { state } = acceptanceState([], true);
+  push({ type: 'state', state, bundleBuses: true });
+  const sourceGroup = state.nodes.find((node) => node.id === 'top_inputs')!.busGroups.find((group) => group.protocol === 'APB')!;
+  const targetGroup = state.nodes.find((node) => node.id === 'u_apb')!.busGroups.find((group) => group.protocol === 'APB')!;
+  const socket = (id: string) => container.querySelector<HTMLElement>(`[data-handleid="${id}"]`)!;
+  await waitFor(() => expect(socket(targetGroup.id)).toBeTruthy());
+  await waitFor(() => expect(socket(sourceGroup.id).closest('.react-flow__node')?.getAttribute('style')).not.toContain('visibility: hidden'));
+  const elementFromPoint = vi.fn(() => socket(targetGroup.id));
+  Object.defineProperty(document, 'elementFromPoint', { configurable: true, value: elementFromPoint });
+  try {
+    mouse(socket(sourceGroup.id), 'mousedown', { clientX: 100, clientY: 100, buttons: 1 });
+    mouse(document, 'mousemove', { clientX: 300, clientY: 100, buttons: 1 });
+    mouse(document, 'mouseup', { clientX: 300, clientY: 100 });
+    expect(postMessage).toHaveBeenLastCalledWith({ type: 'connectBus', sourceGroup: sourceGroup.id, targetGroup: targetGroup.id });
+    expect(postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'connect' }));
+  } finally {
+    Reflect.deleteProperty(document, 'elementFromPoint');
+  }
+});
+
+it('opens wire actions, traces fanout and deletes a multi-selection with one message', async () => {
+  const { container, push, postMessage } = connectedCanvas();
+  const { state } = acceptanceState(acceptanceEdges(), false);
+  push({ type: 'state', state, bundleBuses: false });
+  const wire = state.edges.find((edge) => edge.sourceEndpoint === 'u_clk_gen.clk_out')!;
+  const other = state.edges.find((edge) => edge.sourceEndpoint === 'TOP:paddr')!;
+  const path = (id: string) => container.querySelector(`[data-testid="rf__edge-${id}"] .bus-edge`)!;
+  await waitFor(() => expect(path(wire.id)).toBeTruthy());
+  fireEvent.click(path(wire.id), { clientX: 330, clientY: 245 });
+  const menu = screen.getByRole('dialog', { name: wire.netName });
+  fireEvent.click(within(menu).getByRole('button', { name: '~ Invert' }));
+  expect(postMessage).toHaveBeenLastCalledWith({ type: 'toggleInvert', connId: wire.connIds[0], invert: true });
+  fireEvent.click(within(menu).getByRole('button', { name: 'Rename Net' }));
+  const name = within(menu).getByRole('textbox');
+  fireEvent.change(name, { target: { value: 'core_clock' } });
+  fireEvent.keyDown(name, { key: 'Backspace' });
+  expect(postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'disconnect' }));
+  fireEvent.click(within(menu).getByRole('button', { name: 'Apply' }));
+  expect(postMessage).toHaveBeenLastCalledWith({ type: 'renameNet', netId: wire.netId, newName: 'core_clock' });
+  fireEvent.click(within(menu).getByRole('button', { name: 'Trace Path' }));
+  const fanout = state.edges.filter((edge) => edge.sourceEndpoint === wire.sourceEndpoint);
+  expect(fanout.every((edge) => path(edge.id).classList.contains('filtered-match'))).toBe(true);
+  expect(path(other.id).classList.contains('dimmed')).toBe(true);
+  expect(container.querySelectorAll('.ip-card[data-highlighted="true"]').length).toBeGreaterThan(1);
+  expect(container.querySelector('.pin-row[data-highlighted="true"]')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Clear Trace' }));
+  expect(path(other.id).classList.contains('dimmed')).toBe(false);
+
+  fireEvent.click(path(other.id), { metaKey: true });
+  fireEvent.keyDown(window, { key: 'Delete' });
+  expect(postMessage).toHaveBeenLastCalledWith({ type: 'disconnect', connIds: [...wire.connIds, ...other.connIds] });
+  fireEvent.click(path(other.id), { altKey: true });
+  expect(screen.getByRole('button', { name: 'Clear Trace' })).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Clear Trace' }));
+  fireEvent.click(container.querySelector('button.pin-reveal[title="u_apb.paddr"]')!, { altKey: true });
+  expect(path(other.id).classList.contains('filtered-match')).toBe(true);
+  expect(path(wire.id).classList.contains('dimmed')).toBe(true);
+});
+
+it('opens search from keyboard and host commands, reveals a folded pin, and toggles the minimap', async () => {
+  const { container, push } = connectedCanvas();
+  const { state } = acceptanceState(acceptanceEdges(), true);
+  push({ type: 'state', state, bundleBuses: true, theme: 'dark' });
+  expect(fireEvent.keyDown(window, { key: 'f', metaKey: true })).toBe(false);
+  const input = screen.getByRole('combobox');
+  fireEvent.change(input, { target: { value: 'u_apb.paddr' } });
+  fireEvent.keyDown(input, { key: 'Enter' });
+  await waitFor(() => expect(container.querySelector('button.pin-reveal[title="u_apb.paddr"]')
+    ?.closest('.pin-row')?.getAttribute('data-highlighted')).toBe('true'));
+  expect(screen.queryByRole('combobox')).toBeNull();
+  expect(container.querySelector('.react-flow__minimap')).toBeNull();
+  const minimap = screen.getByRole('button', { name: 'Minimap' });
+  fireEvent.click(minimap);
+  expect(container.querySelector('.react-flow__minimap')).toBeTruthy();
+  expect(minimap.getAttribute('aria-pressed')).toBe('true');
+  fireEvent.click(minimap);
+  expect(container.querySelector('.react-flow__minimap')).toBeNull();
+
+  push({ type: 'languageChanged', language: 'zh' });
+  push({ type: 'openSearch' });
+  const chineseInput = screen.getByRole('combobox', { name: '搜索 IP、端口或信号名…' });
+  const wire = state.edges.find((edge) => !edge.isBus && edge.netName === 'clk_out')!;
+  fireEvent.change(chineseInput, { target: { value: wire.netName } });
+  fireEvent.click(screen.getAllByRole('option').find((option) => option.textContent?.startsWith('NET'))!);
+  await waitFor(() => expect(container.querySelector(`[data-testid="rf__edge-${wire.id}"] .bus-edge.active`)).toBeTruthy());
+  expect(screen.getByRole('button', { name: '缩略图' })).toBeTruthy();
+});
+
+it('edits, duplicates and removes instances through the editor and submits ordered concat drivers', async () => {
+  const { container, push, postMessage } = connectedCanvas();
+  const { state } = acceptanceState(acceptanceEdges().filter((edge) => edge.targetEndpoint !== 'TOP:debug_status'), false);
+  push({ type: 'state', state, bundleBuses: false });
+  const apb = () => within(container.querySelector<HTMLElement>('.react-flow__node[data-id="u_apb"]')!);
+  const edit = () => {
+    fireEvent.click(apb().getByRole('button', { name: 'Edit Instance' }));
+    return within(screen.getByRole('dialog', { name: 'Edit Instance apb_slave' }));
+  };
+  await waitFor(() => expect(apb().getByRole('button', { name: 'Edit Instance' })).toBeTruthy());
+  let editor = edit();
+  fireEvent.change(editor.getByRole('textbox', { name: 'Instance Name' }), { target: { value: 'u_peripheral' } });
+  fireEvent.change(editor.getByRole('textbox', { name: 'Value 1' }), { target: { value: '16' } });
+  fireEvent.click(editor.getByRole('button', { name: 'Apply' }));
+  expect(postMessage).toHaveBeenLastCalledWith({ type: 'updateInstance', instanceName: 'u_apb', newName: 'u_peripheral',
+    params: { ADDR_WIDTH: '16' } });
+  editor = edit();
+  fireEvent.click(editor.getByRole('button', { name: 'Duplicate' }));
+  expect(postMessage).toHaveBeenLastCalledWith({ type: 'duplicateInstance', instanceName: 'u_apb' });
+  editor = edit();
+  fireEvent.click(editor.getByRole('button', { name: 'Delete' }));
+  fireEvent.click(editor.getByRole('button', { name: 'Confirm Delete?' }));
+  expect(postMessage).toHaveBeenLastCalledWith({ type: 'removeInstance', instanceName: 'u_apb' });
+
+  const pin = screen.getByRole('button', { name: /^debug_status/ }).closest<HTMLElement>('.boundary-pin')!;
+  fireEvent.click(within(pin).getByRole('button', { name: 'Concat' }));
+  const builder = within(screen.getByRole('dialog', { name: 'Concatenate Signals TOP:debug_status' }));
+  const sources = ['TOP:pwrite', 'u_gpio.gpio_irq'];
+  for (const value of sources) {
+    fireEvent.change(builder.getByRole('combobox'), { target: { value } });
+    fireEvent.click(builder.getByRole('button', { name: 'Add' }));
+  }
+  fireEvent.click(builder.getByRole('button', { name: 'Apply' }));
+  expect(postMessage).toHaveBeenLastCalledWith({ type: 'setConcat', target: 'TOP:debug_status', sources });
+});
+
+it('keeps saved coordinates across refresh, saves on drag end, clears layout and handles undo/redo', async () => {
+  const { container, push, postMessage } = connectedCanvas();
+  const { state } = acceptanceState([], false, acceptanceNodes().filter((node) => node.id === 'u_apb'));
+  state.savedPositions = { u_apb: { x: 123, y: 456 } };
+  push({ type: 'state', state });
+  const node = () => container.querySelector<HTMLElement>('.react-flow__node[data-id="u_apb"]')!;
+  await waitFor(() => expect(node()?.style.transform).toBe('translate(123px,456px)'));
+  const updated = acceptanceState([], false, acceptanceNodes().filter((item) => item.id === 'u_apb' || item.id === 'u_gpio')).state;
+  push({ type: 'state', state: { ...updated, savedPositions: state.savedPositions } });
+  await waitFor(() => expect(container.querySelector('.react-flow__node[data-id="u_gpio"]')).toBeTruthy());
+  expect(node().style.transform).toBe('translate(123px,456px)');
+  mouse(node().querySelector('.ip-header')!, 'mousedown', { clientX: 150, clientY: 480, buttons: 1 });
+  mouse(window, 'mousemove', { clientX: 155, clientY: 485, buttons: 1 });
+  mouse(window, 'mousemove', { clientX: 185, clientY: 505, buttons: 1 });
+  expect(postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'saveLayout' }));
+  mouse(window, 'mouseup', { clientX: 185, clientY: 505 });
+  expect(postMessage).toHaveBeenLastCalledWith({ type: 'saveLayout', positions: { u_apb: { x: 153, y: 476 } } });
+  // d3 suppresses the synthetic click immediately following a drag.
+  await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+  fireEvent.click(screen.getByRole('button', { name: 'Auto Layout' }));
+  expect(postMessage).toHaveBeenLastCalledWith({ type: 'clearLayout' });
+  await waitFor(() => expect(node().style.transform).not.toBe('translate(153px,476px)'));
+  fireEvent.keyDown(window, { key: 'z', metaKey: true });
+  expect(postMessage).toHaveBeenLastCalledWith({ type: 'undo' });
+  fireEvent.keyDown(window, { key: 'Z', metaKey: true, shiftKey: true });
+  expect(postMessage).toHaveBeenLastCalledWith({ type: 'redo' });
+  fireEvent.keyDown(window, { key: 'z', ctrlKey: true });
+  expect(postMessage).toHaveBeenLastCalledWith({ type: 'undo' });
+  fireEvent.keyDown(window, { key: 'y', ctrlKey: true });
+  expect(postMessage).toHaveBeenLastCalledWith({ type: 'redo' });
+});
+
+it('exports a standalone SVG from both the toolbar and the extension command', async () => {
+  const { push, postMessage } = connectedCanvas();
+  const { state } = acceptanceState(acceptanceEdges(), true);
+  push({ type: 'state', state, theme: 'light' });
+  const exportButton = screen.getByRole<HTMLButtonElement>('button', { name: 'Export SVG' });
+  await waitFor(() => expect(exportButton.disabled).toBe(false));
+  fireEvent.click(exportButton);
+  const exported = { type: 'exportDiagram', format: 'svg', suggestedName: 'acceptance_top.svg',
+    content: expect.stringMatching(/<svg[^>]+xmlns="http:\/\/www\.w3\.org\/2000\/svg"[\s\S]*<title>acceptance_top<\/title>/) };
+  await waitFor(() => expect(postMessage).toHaveBeenLastCalledWith(exported));
+  postMessage.mockClear();
+  push({ type: 'requestExportDiagram', format: 'svg' });
+  await waitFor(() => expect(postMessage).toHaveBeenLastCalledWith(exported));
+});
+
 it('keeps navigation and inspection interactive while blocking edits in read-only RTL', async () => {
   const { container, push, postMessage } = connectedCanvas();
   const hierarchyContext: HierarchyContext = {
@@ -138,9 +321,10 @@ it('keeps navigation and inspection interactive while blocking edits in read-onl
   expect(container.querySelectorAll('.react-flow__handle').length).toBeGreaterThan(0);
   expect(container.querySelector('.react-flow__handle.connectable, .promote-pin, .boundary-actions')).toBeNull();
 
+  fireEvent.contextMenu(container.querySelector('.bus-edge')!);
+  expect(screen.getByRole('button', { name: 'Trace Path' })).toBeTruthy();
+  expect(screen.queryByRole('button', { name: 'Delete' })).toBeNull();
   const edge = container.querySelector('.bus-edge')!;
-  fireEvent.contextMenu(edge);
-  expect(screen.queryByRole('button', { name: 'Disconnect' })).toBeNull();
   fireEvent.click(edge);
   expect(postMessage).toHaveBeenLastCalledWith(expect.objectContaining({ type: 'revealSource', file: 'verilog' }));
   fireEvent.keyDown(edge, { key: 'Delete' });

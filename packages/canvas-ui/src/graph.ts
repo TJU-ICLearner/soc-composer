@@ -141,6 +141,8 @@ export function expandBundles(state: CanvasState, edges: CanvasEdge[], open: Ope
       return {
         ...edge, id: `${edge.id}/${edge.connIds[index]}`, originId: edge.id, label: from.portName,
         isBus: false, busCount: 1, signals: [signal], connIds: [edge.connIds[index]],
+        netId: lines?.netId ?? (index === 0 ? edge.netId : ''),
+        netName: lines?.netName ?? (index === 0 ? edge.netName : from.portName),
         signalKind,
         widthMapping: lines?.widthMapping ?? edge.widthMapping,
         mappingLabel: lines?.mappingLabel ?? edge.mappingLabel,
@@ -150,6 +152,7 @@ export function expandBundles(state: CanvasState, edges: CanvasEdge[], open: Ope
         mappingLsb: lines?.mappingLsb,
         mappingCustom: lines?.mappingCustom,
         allowedMappings: lines?.allowedMappings,
+        invert: lines?.invert ?? (index === 0 ? edge.invert : undefined),
         sourceHandle: from.endpoint, targetHandle: to.endpoint, sourceEndpoint: from.endpoint, targetEndpoint: to.endpoint,
         yamlLine: lines?.yamlLine ?? (to.yamlLine || from.yamlLine || edge.yamlLine),
         verilogLine: lines?.verilogLine ?? (assignments.get(to.endpoint) || to.verilogLine || from.verilogLine || edge.verilogLine),

@@ -11,6 +11,7 @@ export type IpFlowNode = Node<CanvasNodeData & {
   onEditTieOff: (pin: PinPort, screenX: number, screenY: number) => void;
   onSetFloating: (endpoint: string, floating: boolean) => void;
   onDrillDown?: (instance: string, module: string) => void;
+  onEditInstance?: (card: CanvasNodeData['card'], x: number, y: number) => void;
 }, 'ipNode'>;
 
 const directions = { INPUT: 'IN', OUTPUT: 'OUT', INOUT: 'INOUT' } as const;
@@ -35,9 +36,10 @@ function PinRow({ pin, group, data }: { pin: PinPort; group: BusGroup; data: IpF
   };
   const Stub = data.readOnly ? 'span' : 'button';
   return (
-    <div className="pin-row" data-synced={data.synced.has(pin.endpoint)}
+    <div className="pin-row" data-synced={data.synced.has(pin.endpoint)} data-highlighted={data.highlighted?.has(pin.endpoint)}
       data-health={health(pin.hasError, pin.hasWarning || pin.stale)}>
-      <button type="button" className="pin-reveal nodrag" onClick={() => data.onReveal(pin)}
+      <button type="button" className="pin-reveal nodrag" onClick={(event) =>
+        event.altKey && data.onTracePin ? data.onTracePin(pin.endpoint) : data.onReveal(pin)}
         title={pin.endpoint} aria-label={label}>
         <span className="pin-direction" data-direction={pin.direction}>{directions[pin.direction]}</span>
         <strong className="pin-name">{pin.portName}</strong>
@@ -56,11 +58,14 @@ function PinRow({ pin, group, data }: { pin: PinPort; group: BusGroup; data: IpF
           onClick={() => data.onPromote(pin.endpoint)}>{copy.promoteTop}</button>
         {disconnected && pin.direction === 'INPUT' &&
           <button type="button" className="pin-action tie-pin nodrag nopan" onClick={editTieOff}>{copy.tiePin}</button>}
+        {disconnected && pin.direction === 'INPUT' && (pin.width ?? 0) > 1 && data.onConcat &&
+          <button type="button" className="pin-action concat-pin nodrag nopan" aria-label={copy.concat} title={copy.concat}
+            onClick={() => data.onConcat?.(pin)}>{'{}'}</button>}
         {disconnected && pin.direction === 'OUTPUT' &&
           <button type="button" className="pin-action float-pin nodrag nopan" title={copy.floating}
             onClick={() => data.onSetFloating(pin.endpoint, true)}>{copy.floatPin}</button>}
       </>}
-      <NodeSocket id={pin.endpoint} side={side} label={pin.endpoint} readOnly={data.readOnly} />
+      <NodeSocket id={pin.endpoint} side={side} label={pin.endpoint} readOnly={data.readOnly} onTrace={data.onTracePin} />
     </div>
   );
 }
@@ -83,11 +88,11 @@ export function IpNode({ id, data }: NodeProps<IpFlowNode>) {
     data.onDrillDown?.(card.id, card.subtitle);
   };
   return (
-    <article className="ip-card" data-kind={card.kind} data-synced={isSynced}
+    <article className="ip-card" data-kind={card.kind} data-synced={isSynced} data-highlighted={data.highlighted?.has(id)}
       data-health={health(card.hasError, card.hasWarning)}>
       <div className="ip-header" onDoubleClick={canDrillDown ? (event) => {
         event.stopPropagation();
-        if (event.target instanceof Element && event.target.closest('.rtl-link, .ip-enter')) return;
+        if (event.target instanceof Element && event.target.closest('.rtl-link, .ip-enter, .ip-edit')) return;
         enter();
       } : undefined}>
         <button type="button" className="ip-heading nodrag" aria-label={`${card.title} ${card.subtitle}`} onClick={(event) => {
@@ -111,6 +116,12 @@ export function IpNode({ id, data }: NodeProps<IpFlowNode>) {
           onClick={() => data.onRevealRtl(card.sourceFile, card.sourceLine!)}>↗</button>}
         {canDrillDown && <button type="button" className="ip-enter nodrag" title={copy.drillInto(card.subtitle, card.childCount ?? 0)}
           onClick={(event) => { if (event.detail < 2) enter(); }}>{copy.enterIp}</button>}
+        {!data.readOnly && card.kind === 'ip' && data.onEditInstance &&
+          <button type="button" className="ip-edit nodrag nopan" title={copy.editInstance} aria-label={copy.editInstance}
+            onClick={(event) => {
+              const { left, top, width, height } = event.currentTarget.getBoundingClientRect();
+              data.onEditInstance?.(card, event.clientX || left + width / 2, event.clientY || top + height / 2);
+            }}>⚙</button>}
       </div>
       {card.busGroups.map((group) => {
         if (isIndividualGroup(group)) return <PinRow key={group.id} pin={group.pins[0]} group={group} data={data} />;
@@ -122,6 +133,7 @@ export function IpNode({ id, data }: NodeProps<IpFlowNode>) {
         return (
           <div key={group.id} className={`ip-group${signalClass}`} data-protocol={group.protocol.toUpperCase()} data-side={group.side}>
             <div className="group-row" data-expanded={expanded}
+              data-highlighted={group.pins.some((pin) => data.highlighted?.has(pin.endpoint))}
               data-synced={synced.has(group.id) || group.pins.some((pin) => synced.has(pin.endpoint))}>
               <button type="button" className="group-reveal nodrag" onClick={() => data.onReveal(source)}>
                 <span className="protocol-square" aria-hidden="true" />
@@ -130,7 +142,8 @@ export function IpNode({ id, data }: NodeProps<IpFlowNode>) {
               <button type="button" className="group-toggle nodrag" aria-expanded={expanded}
                 aria-label={expanded ? copy.collapse(group.label) : copy.expand(group.label)}
                 onClick={() => data.onToggle(key, id)}>{expanded ? '▾' : '▸'}</button>
-              {sockets(card, group).map((socket) => <NodeSocket key={socket.id} {...socket} label={group.label} readOnly={data.readOnly} />)}
+              {sockets(card, group).map((socket) =>
+                <NodeSocket key={socket.id} {...socket} label={group.label} readOnly={data.readOnly} onTrace={data.onTracePin} />)}
             </div>
             {expanded && group.pins.map((pin) => <PinRow key={pin.endpoint} pin={pin} group={group} data={data} />)}
           </div>

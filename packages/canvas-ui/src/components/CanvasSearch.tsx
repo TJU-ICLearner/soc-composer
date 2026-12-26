@@ -76,7 +76,8 @@ function SearchDialog({ language, nodes, edges, onSelectNode, onSelectEdge, onCl
     .map(({ match }) => match), [entries, term]);
   const activeIndex = Math.min(index, matches.length - 1);
   const activeId = activeIndex >= 0 ? `${listId}-${activeIndex}` : undefined;
-  const placeholder = language === 'zh' ? '搜索 IP、端口或信号名…' : 'Search IP, port, or net…';
+  const copy = strings(language);
+  const placeholder = copy.searchPlaceholder;
 
   useEffect(() => {
     if (activeId) document.getElementById(activeId)?.scrollIntoView?.({ block: 'nearest' });
@@ -114,7 +115,7 @@ function SearchDialog({ language, nodes, edges, onSelectNode, onSelectEdge, onCl
           aria-controls={listId} aria-expanded={matches.length > 0} aria-activedescendant={activeId}
           placeholder={placeholder} autoComplete="off" spellCheck={false} value={query}
           onChange={(event) => { setQuery(event.target.value); setIndex(0); }} />
-        <button type="button" className="popover-close" aria-label={strings(language).close} onClick={onClose}>×</button>
+        <button type="button" className="popover-close" aria-label={copy.close} onClick={onClose}>×</button>
       </header>
       <ul role="listbox" id={listId} aria-label={placeholder}
         style={{ listStyle: 'none', padding: 0, margin: '8px 0 0', maxHeight: 'min(320px, 45vh)', overflow: 'auto' }}>
@@ -129,7 +130,7 @@ function SearchDialog({ language, nodes, edges, onSelectNode, onSelectEdge, onCl
           </li>
         ))}
       </ul>
-      {!matches.length && <p role="status">{language === 'zh' ? '未找到匹配项' : 'No matches'}</p>}
+      {!matches.length && <p role="status">{copy.searchEmpty}</p>}
     </section>
   );
 }

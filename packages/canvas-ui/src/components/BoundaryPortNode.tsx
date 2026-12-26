@@ -22,10 +22,11 @@ function BoundaryPin({ pin, group, data }: { pin: PinPort; group: BusGroup; data
   const remove = copy.removePort(pin.portName);
   const range = pinRange(pin);
   return (
-    <div className="boundary-row boundary-pin" data-synced={data.synced.has(pin.endpoint)}
+    <div className="boundary-row boundary-pin" data-synced={data.synced.has(pin.endpoint)} data-highlighted={data.highlighted?.has(pin.endpoint)}
       data-health={pin.hasError ? 'error' : pin.hasWarning || pin.stale ? 'warning' : undefined}>
       {data.readOnly || draft === undefined ? (
-        <button type="button" className="boundary-chip nodrag" onClick={() => data.onReveal(pin)} title={pin.endpoint}
+        <button type="button" className="boundary-chip nodrag" title={pin.endpoint}
+          onClick={(event) => event.altKey && data.onTracePin ? data.onTracePin(pin.endpoint) : data.onReveal(pin)}
           aria-label={range ? `${pin.portName} ${range}` : pin.portName}>
           <span aria-hidden="true">{markers[data.card.kind]}</span>
           <strong>{pin.portName}</strong>{range && <span className="boundary-detail">{range}</span>}
@@ -46,9 +47,13 @@ function BoundaryPin({ pin, group, data }: { pin: PinPort; group: BusGroup; data
       )}
       {!data.readOnly && draft === undefined && <div className="boundary-actions">
         <button type="button" className="nodrag" title={rename} aria-label={rename} onClick={() => setDraft(pin.portName)}>✎</button>
+        {data.card.kind === 'top_outputs' && !pin.connected && (pin.width ?? 0) > 1 && data.onConcat &&
+          <button type="button" className="concat-pin nodrag nopan" title={copy.concat} aria-label={copy.concat}
+            onClick={() => data.onConcat?.(pin)}>{'{}'}</button>}
         <button type="button" className="nodrag" title={remove} aria-label={remove} onClick={() => data.onRemove(pin.portName)}>×</button>
       </div>}
-      <NodeSocket id={pin.endpoint} side={pinSide(data.card, group, pin)} label={pin.endpoint} readOnly={data.readOnly} />
+      <NodeSocket id={pin.endpoint} side={pinSide(data.card, group, pin)} label={pin.endpoint}
+        readOnly={data.readOnly} onTrace={data.onTracePin} />
     </div>
   );
 }
@@ -64,6 +69,7 @@ export function BoundaryPortNode({ id, data }: NodeProps<BoundaryFlowNode>) {
   const groupSynced = (group: BusGroup) => synced.has(group.id) || group.pins.some((pin) => synced.has(pin.endpoint));
   return (
     <article className="boundary-rail" data-kind={card.kind} data-synced={synced.has(id) || groups.some(groupSynced)}
+      data-highlighted={data.highlighted?.has(id)}
       data-health={card.hasError ? 'error' : card.hasWarning ? 'warning' : undefined}>
       <div className="boundary-header">
         <button type="button" className="boundary-title nodrag" onClick={() => data.onReveal(card)} title={card.subtitle}>
@@ -77,7 +83,8 @@ export function BoundaryPortNode({ id, data }: NodeProps<BoundaryFlowNode>) {
         const label = group.overflow ? copy.miscPorts : group.label;
         return (
           <div key={group.id} className="boundary-group">
-            <div className="boundary-row boundary-bus" data-synced={groupSynced(group)}>
+            <div className="boundary-row boundary-bus" data-synced={groupSynced(group)}
+              data-highlighted={group.pins.some((pin) => data.highlighted?.has(pin.endpoint))}>
               <button type="button" className="boundary-chip nodrag" aria-expanded={expanded}
                 aria-label={`${expanded ? copy.collapse(label) : copy.expand(label)} (${group.count})`}
                 onClick={() => data.onToggle(key, id)}>
@@ -87,7 +94,8 @@ export function BoundaryPortNode({ id, data }: NodeProps<BoundaryFlowNode>) {
               </button>
               {group.overflow ? !expanded && group.pins.map((pin) =>
                 <NodeSocket key={pin.endpoint} id={pin.endpoint} side={pinSide(card, group, pin)} label={pin.endpoint} folded />,
-              ) : sockets(card, group).map((socket) => <NodeSocket key={socket.id} {...socket} label={label} readOnly={data.readOnly} />)}
+              ) : sockets(card, group).map((socket) =>
+                <NodeSocket key={socket.id} {...socket} label={label} readOnly={data.readOnly} onTrace={data.onTracePin} />)}
             </div>
             {expanded && <div className="boundary-group-pins">
               {group.pins.map((pin) => <BoundaryPin key={pin.endpoint} pin={pin} group={group} data={data} />)}
