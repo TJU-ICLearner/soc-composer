@@ -669,8 +669,6 @@ def _set_tie_off(filePath, endpoint, value, text=None, bundleBuses=True):
     if not isinstance(value, str):
         raise ValueError("Tie-off value must be a string")
     value = value.strip()
-    if value and not _TIE_OFF_CONSTANT.fullmatch(value):
-        raise ValueError(f"Invalid Verilog constant: {value!r}")
 
     def set_tie_off(project):
         require_instance_port(project, endpoint, PortDirection.INPUT)
@@ -707,8 +705,11 @@ def _set_floating(filePath, endpoint, floating, text=None, bundleBuses=True):
                         project.connection_engine.clear_concat(target)
                 if waiver is None or waiver.reason != INTENTIONAL_NC_REASON:
                     project.add_waiver("FLOATING_OUTPUT", instance, port, INTENTIONAL_NC_REASON)
-            elif waiver is not None:
-                project.remove_waiver(waiver_id)
+                project.floating_outputs.add(endpoint)
+            else:
+                project.floating_outputs.discard(endpoint)
+                if waiver is not None:
+                    project.remove_waiver(waiver_id)
 
     return _edit(filePath, text, bundleBuses, set_floating)
 

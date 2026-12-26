@@ -854,7 +854,10 @@ export class CanvasPanel implements vscode.Disposable {
           filePath: project.uri.fsPath, text: project.yamlText,
         }, 150_000);
         this.output.appendLine([result.message, result.stderr].filter(Boolean).join("\n"));
-        this.lintResult = { type: "verilatorResult", passed: result.passed, walltimeMs: result.walltimeMs, message: result.message };
+        this.lintResult = {
+          type: "verilatorResult", passed: result.passed, walltimeMs: result.walltimeMs, message: result.message,
+          ...(this.context && { ctx: this.context }), ...(project.fingerprint && { fingerprint: project.fingerprint }),
+        };
       } catch (error) {
         if (expectedContext) throw error;
         this.lintResult = { type: "verilatorResult", passed: false, message: errorMessage(error) };
@@ -1164,6 +1167,7 @@ export class CanvasPanel implements vscode.Disposable {
       dirty: Boolean(project && (project.mode === "draft" || project.overlay)),
       canUndo: this.editable(project) && Boolean(project?.undo.length),
       canRedo: this.editable(project) && Boolean(project?.redo.length),
+      ...(project?.fingerprint && { fingerprint: project.fingerprint }),
     });
   }
 

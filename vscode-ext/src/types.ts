@@ -341,7 +341,10 @@ export type HostMessage = (LegacyHostMessage & Partial<RequestContext>)
     | { type: 'previewInstance'; instanceName: string; newName?: string; params: Record<string, string> }
   ));
 
-export type VerilatorResult = { type: 'verilatorResult'; passed: boolean; walltimeMs?: number; message: string };
+export type VerilatorResult = {
+  type: 'verilatorResult'; passed: boolean; walltimeMs?: number; message: string;
+  ctx?: SessionContext; fingerprint?: string;
+};
 export type SmartConnectResult = {
   type: 'smartConnectResult';
   applied: number;
@@ -351,7 +354,8 @@ export type SmartConnectResult = {
 
 export type CanvasMessage =
   | { type: 'state'; state: CanvasState; language?: Language; bundleBuses?: boolean; theme: CanvasTheme;
-      ctx: SessionContext; mode: SessionMode; dirty: boolean; lossless: boolean; canUndo: boolean; canRedo: boolean }
+      ctx: SessionContext; mode: SessionMode; dirty: boolean; lossless: boolean; canUndo: boolean; canRedo: boolean;
+      fingerprint?: string }
   | ({ type: 'openProgress' } & ScanProgress)
   | ({ type: 'stitchPlan'; plan: Plan } & RequestContext)
   | ({ type: 'instancePreview'; parameters: Parameter[]; affectedConnIds: string[]; issues: Issue[] } & RequestContext)

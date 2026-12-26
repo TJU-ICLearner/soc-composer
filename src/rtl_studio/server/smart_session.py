@@ -614,7 +614,7 @@ def _make_composition(designs, draft_path, project=None):
             positions = project.saved_positions or {}
             index = len(project.instances) - 1
             project.saved_positions = {**positions, instance.instance_name: {
-                "x": 360 * (index % 4), "y": 260 * (index // 4),
+                "x": 360 * (index % 2), "y": 360 * (index // 2),
             }}
     return project
 
@@ -940,7 +940,11 @@ def validate_tie_off_literal(value, width, language="verilog"):
     """Validate a single Verilog/SV tie-off constant, delegating to core when present."""
     native = optional_module("rtl_studio.core.stitch_plan")
     if native is not None and hasattr(native, "validate_literal"):
-        native.validate_literal(value, width, language)
+        verdict = native.validate_literal(value, width, language)
+        if isinstance(verdict, tuple):
+            ok, message = verdict
+            if not ok:
+                raise ValueError(message)
         return
     if re.fullmatch(r"'(?:[01xzXZ])", value, re.ASCII):
         return

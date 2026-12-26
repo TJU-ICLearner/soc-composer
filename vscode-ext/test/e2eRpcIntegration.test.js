@@ -1,6 +1,7 @@
 const assert = require("node:assert/strict");
+const { createHash } = require("node:crypto");
 const { existsSync } = require("node:fs");
-const { cp, mkdtemp, readFile, rm, writeFile } = require("node:fs/promises");
+const { cp, mkdtemp, readdir, readFile, rm, stat, writeFile } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
 const { basename, dirname, join } = require("node:path");
 const { test } = require("node:test");
@@ -513,4 +514,167 @@ test("v2 table RPCs round-trip the subsystem connections through CSV and YAML", 
     await writeFile(filePath, imported.yamlText);
     assert.deepEqual(graph(await request("load", { bundleBuses: false })), graph(original));
   }
+});
+
+async function snapshotFolders(dirs) {
+  const entries = [];
+  async function walk(dir) {
+    const items = (await readdir(dir, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name));
+    for (const item of items) {
+      const full = join(dir, item.name);
+      if (item.isDirectory()) {
+        entries.push({ path: full, kind: "dir" });
+        await walk(full);
+      } else {
+        const info = await stat(full);
+        const hash = createHash("sha256").update(await readFile(full)).digest("hex");
+        entries.push({ path: full, kind: "file", mtimeMs: info.mtimeMs, sha256: hash });
+      }
+    }
+  }
+  for (const dir of dirs) await walk(dir);
+  return entries;
+}
+
+test("v2.1 cross-stack capabilities, zero-disk-pollution Smart Open, stitch plan/apply, previewInstance, prepareSaveAs, and multi_ip Verilator 5.050", { timeout: 90_000 }, async (t) => {
+  const demo = join(repo, "examples", "multi_ip_import_demo");
+  const targetDirs = ["ip_a_mac", "ip_b_sensor", "loose_rtl"].map((name) => join(demo, name));
+  const beforeSnapshot = await snapshotFolders(targetDirs);
+  const scratch = await mkdtemp(join(tmpdir(), "soc-composer-v21-e2e-"));
+  let backendLog = "";
+  const rpc = new RpcClient({ cwd: scratch, pythonPath: python, log: (line) => { backendLog += line; } });
+  t.after(async () => {
+    rpc.dispose();
+    await rm(scratch, { recursive: true, force: true });
+    if (backendLog) t.diagnostic(backendLog);
+  });
+
+  // 1. Capability handshake
+  const caps = await rpc.request("backend.capabilities", {});
+  assert.equal(caps.api, 1);
+  assert.equal(caps.canvas, 2);
+  for (const method of [
+    "workspace.inspectTargets", "project.openSmart", "project.planStitch",
+    "project.applyStitch", "project.previewInstance", "project.prepareSaveAs",
+  ]) {
+    assert.ok(caps.methods.includes(method), `missing capability method: ${method}`);
+  }
+
+  // 2. Zero-disk-pollution Smart Folder Open across multi_ip_import_demo sub-folders
+  const scan = await rpc.request("workspace.inspectTargets", {
+    scanId: "e2e-v21-scan",
+    targets: targetDirs.map((path) => ({ path, kind: "folder", explicit: true })),
+    limits: { files: 1000, bytes: 10_000_000, depth: 16 },
+  });
+  assert.equal(scan.intent, "composition");
+  assert.equal(scan.truncated, false);
+  assert.equal(scan.selectedIds.length, 4);
+
+  const draftPath = join(scratch, "virtual_draft.soc.yaml");
+  const opened = await rpc.request("project.openSmart", {
+    scanId: scan.scanId,
+    fingerprint: scan.fingerprint,
+    intent: scan.intent,
+    candidateIds: scan.selectedIds,
+    draftPath,
+    bundleBuses: true,
+  });
+  assert.equal(opened.mode, "draft");
+  assert.equal(opened.lossless, true);
+  assert.equal(existsSync(draftPath), false, "draftPath must never be written to disk during openSmart");
+
+  const instances = opened.state.designHierarchy.instances;
+  assert.deepEqual(
+    instances.map((item) => item.module).sort(),
+    ["mac_top", "pwm_top", "sensor_hub", "watchdog"],
+  );
+  const byModule = Object.fromEntries(instances.map((item) => [item.module, item]));
+  assert.deepEqual(byModule.mac_top.children.map((c) => c.module), ["mac_core"]);
+  assert.deepEqual(byModule.sensor_hub.children.map((c) => c.module), ["sensor_core"]);
+  assert.deepEqual(byModule.pwm_top.children.map((c) => c.module), ["pwm_core"]);
+  assert.deepEqual(byModule.watchdog.children, []);
+
+  // Verify zero disk pollution on the real source folders
+  assert.deepEqual(await snapshotFolders(targetDirs), beforeSnapshot);
+
+  // 3. planStitch -> applyStitch round-trip in memory (promote clk & rst_n to top so broadcast drivers exist)
+  const withClk = await rpc.request("project.promoteToTop", {
+    filePath: draftPath, text: opened.yamlText, endpoint: `${byModule.mac_top.instance}.clk`, bundleBuses: true,
+  });
+  const withClkRst = await rpc.request("project.promoteToTop", {
+    filePath: draftPath, text: withClk.yamlText, endpoint: `${byModule.mac_top.instance}.rst_n`, bundleBuses: true,
+  });
+  const scope = { mode: "auto", owners: [] };
+  const plan = await rpc.request("project.planStitch", {
+    filePath: draftPath, text: withClkRst.yamlText, bundleBuses: true, scope,
+  });
+  const readyRows = plan.rows.filter((row) => row.status === "ready");
+  assert.equal(readyRows.length, 6, `expected 6 clk/rst broadcast rows, got ${JSON.stringify(plan.rows)}`);
+
+  const applied = await rpc.request("project.applyStitch", {
+    filePath: draftPath,
+    text: withClkRst.yamlText,
+    bundleBuses: true,
+    scope,
+    planId: plan.planId,
+    fingerprint: plan.fingerprint,
+    selected: readyRows.map((row) => ({ id: row.id })),
+  });
+  assert.equal(applied.applied, 6);
+  assert.equal(applied.state.stats.connections, 8);
+
+  // 4. previewInstance accepts valid override and rejects typo parameter TYPO=2 cleanly
+  const sensorInst = byModule.sensor_hub.instance;
+  const preview = await rpc.request("project.previewInstance", {
+    filePath: draftPath,
+    text: applied.yamlText,
+    bundleBuses: true,
+    instanceName: sensorInst,
+    params: { WIDTH: "24" },
+  });
+  const sensorNode = preview.state.nodes.find((node) => node.id === sensorInst);
+  assert.ok(sensorNode, "expected sensor node in preview");
+  assert.deepEqual(
+    sensorNode.parameters.map((param) => [param.name, param.effective]),
+    [["WIDTH", "24"]],
+  );
+  const sampleDataPin = sensorNode.busGroups.flatMap((group) => group.pins).find((pin) => pin.portName === "sample_data");
+  assert.equal(sampleDataPin?.width, 24);
+
+  await assert.rejects(
+    rpc.request("project.previewInstance", {
+      filePath: draftPath,
+      text: applied.yamlText,
+      bundleBuses: true,
+      instanceName: sensorInst,
+      params: { TYPO: "2" },
+    }),
+    (error) => error.code === -32602 && /TYPO/.test(error.message),
+  );
+
+  // 5. prepareSaveAs rebases cleanly without writing files
+  const destination = join(scratch, "saved_out", "my_smart_soc.soc.yaml");
+  const prepared = await rpc.request("project.prepareSaveAs", {
+    filePath: draftPath,
+    text: applied.yamlText,
+    bundleBuses: true,
+    destination,
+  });
+  assert.equal(existsSync(destination), false, "prepareSaveAs must be pure and not write to disk");
+  assert.equal(basename(prepared.outputPath), "soc_top.generated.sv");
+  assert.equal(prepared.state.stats.ips, 4);
+  assert.equal(prepared.state.stats.connections, 8);
+
+  // Final zero-disk-pollution check
+  assert.deepEqual(await snapshotFolders(targetDirs), beforeSnapshot);
+
+  // 6. Strict Verilator 5.050 check on multi_ip_top.soc.yaml
+  const multiIpSpec = join(demo, "multi_ip_top.soc.yaml");
+  const multiIpLoaded = await rpc.request("project.load", { filePath: multiIpSpec });
+  assert.equal(multiIpLoaded.state.stats.drcErrors, 0);
+  const multiIpLint = await rpc.request("project.runVerilator", { filePath: multiIpSpec });
+  assert.equal(multiIpLint.available, true);
+  assert.match(multiIpLint.version, /^Verilator 5\.050\b/);
+  assert.equal(multiIpLint.exitCode, 0, multiIpLint.stderr);
+  assert.equal(multiIpLint.passed, true, multiIpLint.stderr);
 });

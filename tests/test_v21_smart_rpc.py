@@ -171,7 +171,7 @@ def test_header_and_partial_rtl_show_read_only_issues(tmp_path):
     assert partial["mode"] == "inspect" and not partial["lossless"]
     assert [item["module"] for item in partial["state"]["designHierarchy"]["instances"]] == ["missing"]
     assert partial["issues"] == partial["state"]["issues"]
-    assert any(item["code"] == "UNMAPPED_RTL" and item["line"] == 1 for item in partial["issues"])
+    assert any(item["code"] == "blackbox" and item["line"] == 1 for item in partial["issues"])
     saved = call("project.prepareSaveAs", filePath=str(tmp_path / "partial.soc.yaml"), text=partial["yamlText"],
                  bundleBuses=True, destination=str(tmp_path / "portable.soc.yaml"), originalRtl=str(wrapper))
     assert not saved["lossless"] and "partial_import: true" in saved["yamlText"]
@@ -182,7 +182,7 @@ def test_scan_limits_stale_inputs_expired_scans_and_invalid_params(example):
     rtl, wrapper, _ = example
     truncated = scan(target(rtl, kind="folder"), limits={"files": 1})
     assert truncated["truncated"] and not truncated["selectedIds"]
-    assert any(item["code"] == "SCAN_LIMIT" for item in truncated["issues"])
+    assert any(item["code"] == "limit_files" for item in truncated["issues"])
     inspected = scan(target(wrapper))
     virtual = rtl / "test.soc.yaml"
     (rtl / "width.svh").write_text("`define SAMPLE_WIDTH 6\n")
@@ -321,10 +321,10 @@ def test_broken_yaml_and_missing_explicit_target_in_inspect(tmp_path):
     (tmp_path / "broken.soc.yaml").write_text("top: ok\ninclude_paths: [1, 2]\n\tbad: 1\n")
     (tmp_path / "sibling.sv").write_text("module sibling(input logic a); endmodule\n")
     scanned = scan(target(tmp_path, kind="folder"))
-    assert any(item["code"] == "INVALID_PROJECT" and item.get("line") == 3 for item in scanned["issues"])
+    assert any(item["code"] == "invalid_project" and item.get("line") == 3 for item in scanned["issues"])
     missing = scan(target(tmp_path / "does_not_exist.sv"))
     assert missing["intent"] == "empty"
-    assert any(item["code"] == "MISSING_INPUT" for item in missing["issues"])
+    assert any(item["code"] == "invalid_target" for item in missing["issues"])
 
 
 def test_simultaneous_rename_and_param_change_preserves_bus_bindings(tmp_path):

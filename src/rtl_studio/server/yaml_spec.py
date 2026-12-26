@@ -1102,7 +1102,7 @@ def load_stitch_yaml(path: str | Path, *, text_override: str | None = None) -> L
 
 
 def _relative(base, path):
-    return Path(os.path.relpath(path, base)).as_posix()
+    return Path(os.path.relpath(Path(path).resolve(), Path(base).resolve())).as_posix()
 
 
 def _source_value(project, package, base):
@@ -1247,9 +1247,18 @@ def _sections(project, base):
             for target, binding in project.concats.items()
         } or None,
         "waivers": {
-            waiver.waiver_id: {"rule": waiver.rule_id, "instance": waiver.instance, "port": waiver.port,
-                               "reason": waiver.reason}
-            for waiver in project.waivers.values()
+            **{
+                f"FLOATING_OUTPUT|{owner}|{port}": {
+                    "rule": "FLOATING_OUTPUT", "instance": owner, "port": port, "reason": INTENTIONAL_NC_REASON,
+                }
+                for ref in sorted(getattr(project, "floating_outputs", ()))
+                for is_top, owner, port in (parse_endpoint_ref(ref),) if not is_top
+            },
+            **{
+                waiver.waiver_id: {"rule": waiver.rule_id, "instance": waiver.instance, "port": waiver.port,
+                                   "reason": waiver.reason}
+                for waiver in project.waivers.values()
+            },
         },
         "layout": getattr(project, "saved_positions", None),
     }
@@ -1359,7 +1368,7 @@ def dump_stitch_yaml(project: Project, *, base_dir: Path | None = None) -> str:
 
 def snapshot_spec(project):
     """Capture editable declarative rows before an RPC mutates the project."""
-    return _sections(project, project.path.parent)
+    return _sections(project, project.path.parent.resolve())
 
 
 def is_legacy_text(path, text):
