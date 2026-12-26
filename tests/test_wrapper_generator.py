@@ -128,7 +128,7 @@ def test_inout_top_reuse_and_internal_wire(language):
 def test_parameter_and_instance_order_and_empty_ports():
     project = Project()
     project.modules["cell_m"] = ModuleDefinition("cell_m", parameters=[
-        ParameterInfo("WIDTH"), ParameterInfo("DEPTH"),
+        ParameterInfo("WIDTH"), ParameterInfo("DEPTH"), ParameterInfo("ALPHA"), ParameterInfo("BETA"),
     ])
     first = project.add_instance("cell_m", "u_second")
     first.parameter_overrides = {"BETA": "7", "DEPTH": "8", "WIDTH": "8*2", "ALPHA": "1"}
@@ -138,6 +138,10 @@ def test_parameter_and_instance_order_and_empty_ports():
     assert ".WIDTH (8*2)" in code
     assert [item for item in re.findall(r"\.(\w+)\s+\(", code)] == ["WIDTH", "DEPTH", "ALPHA", "BETA"]
     assert code.index("u_second ();") < code.index("u_first ();")
+    first.parameter_overrides["TYPO"] = "9"
+    with pytest.raises(DrcBlockedError):
+        WrapperGenerator.generate(project, GenerationOptions(top_module_name="top", emit_header=False))
+    assert ".TYPO" not in WrapperGenerator.preview(project, GenerationOptions(top_module_name="top", emit_header=False))
 
 
 def test_drc_block_preview_and_force_header(tmp_path):

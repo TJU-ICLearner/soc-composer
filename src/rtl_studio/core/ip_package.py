@@ -37,11 +37,13 @@ def read_ip_package(source, *, ip_name="", top_module="") -> tuple[IpPackage, Pa
                 ip_name or (path.parent.name if path.stem == "filelist" else path.stem),
                 "filelist",
                 filelist_path=filelist.filelist_path,
-                rtl_files=list(dict.fromkeys([*filelist.rtl_files, *filelist.lib_files])),
+                rtl_files=list(dict.fromkeys([*filelist.rtl_files, *filelist.resolve_library_files()])),
                 include_paths=filelist.include_paths,
                 defines=filelist.defines,
                 diagnostics=filelist.warnings,
             )
+        elif path.suffix.lower() in (".v", ".sv", ".vh", ".svh"):
+            package = IpPackage(ip_name, "files", rtl_files=[str(path)])
         else:
             raise ValueError("IP source must be a .f filelist, a directory, or a list of RTL files")
     else:

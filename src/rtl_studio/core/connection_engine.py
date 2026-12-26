@@ -1,6 +1,7 @@
 """Validate and edit the connection graph."""
 
 import re
+from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from uuid import uuid4
@@ -15,6 +16,7 @@ from .models import (
     PortDirection,
     PortTypeStatus,
     WidthMapping,
+    make_inst_ref,
     make_top_ref,
     parse_endpoint_ref,
 )
@@ -24,7 +26,7 @@ from .naming import (
     suggest_net_name,
     suggest_top_port_name,
 )
-from .width_mapping import validate_width_mapping
+from .width_mapping import validate_literal, validate_width_mapping
 
 
 @dataclass
@@ -67,6 +69,28 @@ def type_compatibility(source, destination, width_mapping):
     return "", warnings
 
 
+class ConnectionIndex:
+    """An endpoint and occupancy index for a planning or batch-edit operation."""
+
+    def __init__(self, project):
+        self.ports = {make_top_ref(name): port for name, port in project.top_ports.items()}
+        self.ports.update(
+            (make_inst_ref(owner, port.port_name), port)
+            for owner, instance in project.instances.items() for port in instance.resolved_ports
+        )
+        self.incoming = defaultdict(list)
+        self.driver_nets = {}
+        self.sink_nets = defaultdict(list)
+        self.nc = project.intentional_float_endpoints()
+        for conn in project.connections.values():
+            self.incoming[conn.destination].append(conn)
+        for net in project.nets.values():
+            if net.driver:
+                self.driver_nets.setdefault(net.driver, net)
+            for sink in net.sinks:
+                self.sink_nets[sink].append(net)
+
+
 class ConnectionEngine:
     def __init__(self, project):
         self.project = project
@@ -74,6 +98,7 @@ class ConnectionEngine:
     def validate(
         self, src, dst, width_mapping=WidthMapping.FULL, msb=None, lsb=None, custom_pad="",
         *, replace_existing=False, ignore_connection_id=None, check_existing=True, invert=False,
+        index=None, ignore_tie_off=False,
     ) -> ValidationResult:
         def fail(error_code, title, message):
             return ValidationResult(False, error_code, title, message)
@@ -81,15 +106,16 @@ class ConnectionEngine:
         if not isinstance(width_mapping, str) or width_mapping not in WidthMapping:
             return fail("WIDTH_MISMATCH", "Invalid Width Mapping", f"Unknown width mapping {width_mapping!r}")
 
-        source = self.project.get_endpoint(src)
+        get_endpoint = index.ports.get if index is not None else self.project.get_endpoint
+        source = get_endpoint(src)
         if source is None:
             return fail("UNKNOWN_ENDPOINT", "Unknown Source Endpoint", f"Source endpoint {src!r} does not exist")
-        destination = self.project.get_endpoint(dst)
+        destination = get_endpoint(dst)
         if destination is None:
             return fail("UNKNOWN_ENDPOINT", "Unknown Target Endpoint", f"Target endpoint {dst!r} does not exist")
         if src == dst:
             return fail("DIRECTION_MISMATCH", "Direction Mismatch", "An endpoint cannot connect to itself")
-        conn_type = self.connection_type(src, dst)
+        conn_type = self._connection_type(src, dst, source, destination)
         if conn_type is None:
             return fail("DIRECTION_MISMATCH", "Direction Mismatch", f"Cannot connect {src} to {dst}")
         inout = source.direction == PortDirection.INOUT
@@ -97,6 +123,8 @@ class ConnectionEngine:
             return fail("INOUT_CONFLICT", "Inout Conflict", "Inout connections cannot be inverted")
 
         for ref, port in ((src, source), (dst, destination)):
+            if (ref in index.nc if index is not None else self.project.is_intentionally_floating(ref)):
+                return fail("INTENTIONAL_NC", "Intentional NC", f"{ref} is marked as intentionally unconnected")
             if not port.type_ok:
                 status = getattr(port, "type_status", PortTypeStatus.OK)
                 if status in (PortTypeStatus.OK, PortTypeStatus.UNKNOWN):
@@ -104,18 +132,21 @@ class ConnectionEngine:
                 reason = port.type_reason or status
                 return fail("UNRESOLVED_TYPE", "Unresolved Type", f"{ref}: {reason}")
 
-        if dst in self.project.tie_offs:
+        if dst in self.project.tie_offs and not ignore_tie_off:
             return fail("TIE_OFF_CONFLICT", "Tie-off Conflict", f"{dst} already has a tie-off")
         if dst in self.project.concats and not replace_existing:
             return fail("MULTIPLE_DRIVERS", "Multiple Drivers", f"{dst} already has a concatenation")
         if check_existing:
+            connections = index.incoming.get(dst, ()) if index is not None else self.project.connections.values()
             incoming = [
-                conn for conn in self.project.connections.values()
+                conn for conn in connections
                 if conn.destination == dst and conn.conn_id != ignore_connection_id
             ]
+            if not inout and any(conn.source != src for conn in incoming) and not replace_existing:
+                return fail("MULTIPLE_DRIVERS", "Multiple Drivers", f"{dst} already has a driver")
             if any(conn.source == src for conn in incoming):
                 return fail("ALREADY_CONNECTED", "Already Connected", f"{src} already connects to {dst}")
-            if not inout and incoming and not replace_existing:
+            if index is not None and not inout and index.sink_nets.get(dst) and not replace_existing:
                 return fail("MULTIPLE_DRIVERS", "Multiple Drivers", f"{dst} already has a driver")
             if inout:
                 source_net = self._find_inout_net(src)
@@ -124,20 +155,26 @@ class ConnectionEngine:
 
         if inout and width_mapping != WidthMapping.FULL:
             return fail("INOUT_CONFLICT", "Inout Conflict", "Inout connections require full width mapping")
+        error, warnings = type_compatibility(source, destination, width_mapping)
+        if error:
+            return fail("TYPE_MISMATCH", "Type Mismatch", error)
         valid, error, pad = validate_width_mapping(
             width_mapping, source.width, destination.width, msb, lsb, custom_pad,
         )
         if not valid:
             return fail("WIDTH_MISMATCH", "Width Mismatch", error)
 
-        error, warnings = type_compatibility(source, destination, width_mapping)
-        if error:
-            return fail("TYPE_MISMATCH", "Type Mismatch", error)
         return ValidationResult(True, warnings=warnings, normalized_custom_pad=pad)
 
     def connection_type(self, src, dst):
         source = self.project.get_endpoint(src)
         destination = self.project.get_endpoint(dst)
+        return self._connection_type(src, dst, source, destination)
+
+    @staticmethod
+    def _connection_type(src, dst, source, destination):
+        if source is None or destination is None:
+            return None
         src_top, _, _ = parse_endpoint_ref(src)
         dst_top, _, _ = parse_endpoint_ref(dst)
         directions = (source.direction, destination.direction)
@@ -186,11 +223,12 @@ class ConnectionEngine:
 
     def connect(
         self, src, dst, width_mapping=WidthMapping.FULL, msb=None, lsb=None, custom_pad="",
-        replace_existing=False, *, invert: bool = False,
+        replace_existing=False, *, invert: bool = False, index=None,
     ):
         with self.project.transaction("Connect endpoints"):
             result = self.validate(
                 src, dst, width_mapping, msb, lsb, custom_pad, replace_existing=replace_existing, invert=invert,
+                index=index,
             )
             self._require(result)
             source = self.project.get_endpoint(src)
@@ -202,7 +240,8 @@ class ConnectionEngine:
                     for conn in list(self.project.connections.values()):
                         if conn.destination == dst:
                             self.disconnect(conn.conn_id)
-                net = self.project.find_net_by_driver(src) or self._create_net(
+                existing_net = index.driver_nets.get(src) if index is not None else self.project.find_net_by_driver(src)
+                net = existing_net or self._create_net(
                     suggest_net_name(self.project, src, dst), src,
                 )
                 net.sinks.append(dst)
@@ -211,6 +250,11 @@ class ConnectionEngine:
                 result.normalized_custom_pad, self.connection_type(src, dst), invert=invert,
             )
             self.project.connections[conn.conn_id] = conn
+            if index is not None:
+                index.incoming[dst].append(conn)
+                if source.direction != PortDirection.INOUT:
+                    index.driver_nets[src] = net
+                    index.sink_nets[dst].append(net)
         return conn
 
     def _prune_net(self, net):
@@ -314,11 +358,12 @@ class ConnectionEngine:
             port = self.project.get_endpoint(ref)
             if port is None or parse_endpoint_ref(ref)[0] or port.direction != PortDirection.INPUT or not port.type_ok:
                 raise ValueError("Tie-offs require an instance input with a resolved type")
-            if not expr.strip():
-                raise ValueError("Tie-off expression cannot be empty")
             if ref in self.project.concats or any(conn.destination == ref for conn in self.project.connections.values()):
                 raise ValueError(f"Tie-off Conflict: {ref} already has a driver")
-            self.project.tie_offs[ref] = expr
+            valid, message = validate_literal(expr, port.width, self.project.settings.wrapper_language)
+            if not valid:
+                raise ValueError(f"Invalid tie-off for {ref}: {message}")
+            self.project.tie_offs[ref] = expr.strip()
 
     def clear_tie_off(self, ref):
         with self.project.transaction("Clear tie-off"):
@@ -333,6 +378,8 @@ class ConnectionEngine:
             port = self.project.get_endpoint(ref)
             if port is None:
                 return ValidationResult(False, "UNKNOWN_ENDPOINT", "Unknown Endpoint", f"{ref!r} does not exist")
+            if self.project.is_intentionally_floating(ref):
+                return ValidationResult(False, "INTENTIONAL_NC", "Intentional NC", f"{ref} is intentionally unconnected")
             top, _, _ = parse_endpoint_ref(ref)
             expects_input = top if is_source else not top
             expected = PortDirection.INPUT if expects_input else PortDirection.OUTPUT

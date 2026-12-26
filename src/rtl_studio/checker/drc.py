@@ -9,7 +9,7 @@ from rtl_studio.core.models import (
     ConnectionStatus, ConnectionType, InstanceStatus, NetType, PortDirection, PortTypeStatus,
     WidthMapping, make_inst_ref, make_top_ref, parse_endpoint_ref,
 )
-from rtl_studio.core.width_mapping import validate_width_mapping
+from rtl_studio.core.width_mapping import validate_literal, validate_width_mapping
 
 
 class DrcSeverity(IntEnum):
@@ -117,10 +117,14 @@ def _finding(rule, description, endpoint="", net=None, *, instance="", severity=
 
 class DrcChecker:
     @staticmethod
-    def run(project) -> DrcReport:
-        audit = _Audit(project)
-        findings = list(dict.fromkeys(audit.endpoints() + audit.nets() + audit.connections() + audit.concats()))
+    def run(project, *, language=None) -> DrcReport:
+        audit = _Audit(project, language or project.settings.wrapper_language)
+        findings = list(dict.fromkeys(
+            audit.endpoints() + audit.nets() + audit.connections() + audit.concats() + audit.tie_offs()
+        ))
         for index, finding in enumerate(findings):
+            if finding.rule_id in {"INVALID_TIE_OFF", "UNKNOWN_PARAMETER", "INTENTIONAL_NC_CONFLICT"}:
+                continue
             waiver = project.find_waiver(finding.rule_id, finding.instance or "*", finding.port or "*")
             if waiver:
                 findings[index] = replace(
@@ -132,8 +136,10 @@ class DrcChecker:
 
 
 class _Audit:
-    def __init__(self, project):
+    def __init__(self, project, language):
         self.project = project
+        self.language = language
+        self.nc = project.intentional_float_endpoints()
         self.destinations = set(project.concats)
         self.concat_sources = {ref for binding in project.concats.values() for ref in binding.sources}
         self.normal_incoming = defaultdict(list)
@@ -168,6 +174,14 @@ class _Audit:
     def endpoints(self):
         findings = []
         for instance in self.project.instances.values():
+            module = self.project.modules.get(instance.module_name)
+            unknown = (module.unknown_parameter_overrides(instance.parameter_overrides)
+                       if module is not None else sorted(instance.parameter_overrides))
+            if unknown:
+                findings.append(_finding(
+                    "UNKNOWN_PARAMETER", f"Unknown or non-overridable parameter(s): {', '.join(unknown)}",
+                    instance=instance.instance_name,
+                ))
             if instance.status != InstanceStatus.OK:
                 findings.append(_finding(
                     "INSTANCE_ERROR", instance.status_message or "Instance elaboration failed",
@@ -195,6 +209,25 @@ class _Audit:
             }[port.direction]
             if not used:
                 findings.append(_finding("TOP_PORT_UNUSED", "Top port is unused", ref, severity=_WARNING))
+        for ref in self.nc:
+            port = self.project.get_endpoint(ref)
+            if port is None or ref.startswith("TOP:") or port.direction != PortDirection.OUTPUT:
+                findings.append(_finding("INTENTIONAL_NC_CONFLICT", "Intentional NC requires an instance output", ref))
+            elif self.normal_nets[ref] or ref in self.concat_sources:
+                findings.append(_finding("INTENTIONAL_NC_CONFLICT", "Intentional NC output has a binding", ref))
+        return findings
+
+    def tie_offs(self):
+        findings = []
+        for ref, literal in self.project.tie_offs.items():
+            port = self.project.get_endpoint(ref)
+            if port is None or ref.startswith("TOP:") or port.direction != PortDirection.INPUT or not port.type_ok:
+                findings.append(_finding("INVALID_TIE_OFF", "Tie-off requires a resolved instance input", ref))
+                continue
+            valid, message = validate_literal(literal, port.width, self.language)
+            if message:
+                rule = "TIE_OFF_WIDTH" if valid else "INVALID_TIE_OFF"
+                findings.append(_finding(rule, message, ref, severity=_WARNING if valid else _ERROR))
         return findings
 
     def nets(self):
