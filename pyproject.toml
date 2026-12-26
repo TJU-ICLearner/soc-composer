@@ -5,10 +5,16 @@ build-backend = "hatchling.build"
 [project]
 name = "rtl-studio"
 version = "0.1.0"
-description = "RTL Integration Studio core engine"
+description = "SoC Composer Python backend for RTL integration, wrapper generation, and design checks"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.12,<3.14"
-dependencies = ["pyslang>=12.2", "jinja2>=3.1"]
+dependencies = ["pyslang>=12.2", "jinja2>=3.1", "pyyaml>=6.0"]
+
+[project.urls]
+Repository = "https://github.com/TJU-ICLearner/soc-composer"
+Issues = "https://github.com/TJU-ICLearner/soc-composer/issues"
 
 [project.optional-dependencies]
 gui = ["PySide6"]
@@ -20,7 +26,7 @@ rtl-studio = "rtl_studio.cli.main:main"
 dev = ["pytest>=9.0"]
 
 [tool.hatch.build.targets.sdist]
-include = ["/src", "/examples", "/tests", "/pyproject.toml", "/README.md", "/.python-version"]
+include = ["/src", "/examples", "/tests", "/pyproject.toml", "/README.md", "/LICENSE", "/.python-version"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "examples/acceptance_example" = "rtl_studio/_examples/acceptance_example"

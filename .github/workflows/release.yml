@@ -1,0 +1,65 @@
+name: Release VSIX
+
+'on':
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: |
+            packages/canvas-ui/package-lock.json
+            vscode-ext/package-lock.json
+      - name: Verify extension version matches the tag
+        run: |
+          version="$(node -p 'require("./vscode-ext/package.json").version')"
+          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "Release tag $GITHUB_REF_NAME does not match extension version $version" >&2
+            exit 1
+          fi
+      - name: Build canvas and package extension
+        run: ./scripts/build_vsix.sh
+      - name: Verify VSIX archive
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          version = os.environ["GITHUB_REF_NAME"].removeprefix("v")
+          path = Path(f"vscode-ext/out/soc-composer-{version}.vsix")
+          with ZipFile(path) as archive:
+              if bad_member := archive.testzip():
+                  raise SystemExit(f"Corrupt VSIX member: {bad_member}")
+              manifest = json.loads(archive.read("extension/package.json"))
+              if manifest["name"] != "soc-composer" or manifest["version"] != version:
+                  raise SystemExit(f"Unexpected extension name or version in {path.name}")
+              for member in (
+                  "extension.vsixmanifest",
+                  "extension/out/extension.js",
+                  "extension/media/canvas-ui/assets/index.js",
+                  "extension/media/canvas-ui/assets/index.css",
+              ):
+                  if not archive.getinfo(member).file_size:
+                      raise SystemExit(f"Empty VSIX member: {member}")
+          print(f"Verified {path.name}")
+          PY
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: vscode-ext/out/soc-composer-*.vsix
+          fail_on_unmatched_files: true
