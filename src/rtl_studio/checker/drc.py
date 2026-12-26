@@ -4,6 +4,7 @@ from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field, replace
 from enum import IntEnum
 
+from rtl_studio.checker.cdc import analyze_clock_domains
 from rtl_studio.core.connection_engine import type_compatibility
 from rtl_studio.core.models import (
     ConnectionStatus, ConnectionType, InstanceStatus, NetType, PortDirection, PortTypeStatus,
@@ -122,6 +123,7 @@ class DrcChecker:
         findings = list(dict.fromkeys(
             audit.endpoints() + audit.nets() + audit.connections() + audit.concats() + audit.tie_offs()
         ))
+        findings.extend(audit.cdc())
         for index, finding in enumerate(findings):
             if finding.rule_id in {"INVALID_TIE_OFF", "UNKNOWN_PARAMETER", "INTENTIONAL_NC_CONFLICT"}:
                 continue
@@ -284,6 +286,17 @@ class _Audit:
         findings = []
         for conn in self.project.connections.values():
             findings.extend(self._connection(conn))
+        return findings
+
+    def cdc(self):
+        findings = []
+        for crossing in analyze_clock_domains(self.project).crossings:
+            _, instance, port = parse_endpoint_ref(crossing.target_endpoint)
+            findings.append(DrcFinding(
+                crossing.rule_id, _WARNING,
+                f"Clock domain crossing ({crossing.source_domain} -> {crossing.target_domain}): {crossing.suggestion}",
+                crossing.target_endpoint, instance, port, crossing.net_id, crossing.net_name,
+            ))
         return findings
 
     def concats(self):
