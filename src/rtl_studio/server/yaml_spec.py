@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 from dataclasses import dataclass
@@ -49,6 +50,7 @@ class LoadedSpec:
 
 
 _WRAPPER_IDENTIFIER = r"[A-Za-z_][A-Za-z0-9_$]*"
+_INSTANCE_HEADER = re.compile(rf"(?:{_WRAPPER_IDENTIFIER}|\))\s+({_WRAPPER_IDENTIFIER})\s+\((?:\);)?")
 
 
 class _EditorProject(Project):
@@ -80,6 +82,28 @@ class _StitchProject(_EditorProject):
         self.declared_packages: set[str] = set()
         self.document_includes: list[str] = []
         self.document_defines: list[str] = []
+        self.saved_positions: dict[str, dict[str, float]] | None = None
+
+
+def layout_positions(positions, *, from_yaml=False):
+    if not isinstance(positions, dict):
+        raise ValueError("Layout positions must be a mapping")
+    result = {}
+    allowed_types = (int, float, str) if from_yaml else (int, float)
+    for node, position in positions.items():
+        if not isinstance(node, str) or not node or not isinstance(position, dict) or position.keys() != {"x", "y"}:
+            raise ValueError(f"Layout position for {node!r} must contain x and y")
+        coordinates = {}
+        for axis, value in position.items():
+            try:
+                number = float(value) if type(value) in allowed_types else math.nan
+            except (ValueError, OverflowError):
+                number = math.nan
+            if not math.isfinite(number):
+                raise ValueError(f"Layout coordinate {node}.{axis} must be a finite number")
+            coordinates[axis] = number
+        result[node] = coordinates
+    return result
 
 
 @dataclass
@@ -431,6 +455,23 @@ def _declare_connection(project, source, target, mapping, msb, lsb, pad, *, inou
     return conn
 
 
+def rename_stitch_net(project, net_id, name, *, allow_port_alias=False):
+    if net_id not in project.nets:
+        raise ValueError(f"Unknown net: {net_id!r}")
+    net = project.nets[net_id]
+    top_alias = None
+    if allow_port_alias and isinstance(name, str) and make_top_ref(name) in (
+        net.driver, *net.sinks, *net.inout_members,
+    ):
+        top_alias = name
+    if not isinstance(name, str) or not _editor_name_available(
+        project, name, allow_top_port=top_alias, ignore_net_id=net_id,
+    ):
+        raise ValueError(f"Invalid or unavailable net name: {name!r}")
+    with project.transaction("Rename net"):
+        net.net_name = name
+
+
 def _wiring(project, entry, line):
     engine = project.connection_engine
     kinds = [key for key in ("pin", "clk", "rst", "reset", "bus", "inout", "tie") if key in entry]
@@ -460,7 +501,7 @@ def _wiring(project, entry, line):
                                             inout=kind == "inout") for target in destinations]
     if entry.get("net"):
         for net_id in dict.fromkeys(conn.net_id for conn in connections):
-            engine.rename_net(net_id, entry["net"])
+            rename_stitch_net(project, net_id, entry["net"], allow_port_alias=True)
     return connections
 
 
@@ -517,6 +558,10 @@ def _load_yaml(text, path):
     ), doc.get("output", ""))
     project.document_includes = includes
     project.document_defines = defines
+    if "layout" in doc.root:
+        project.saved_positions = layout_positions(
+            {key: node.plain() for key, node in doc.map("layout").items()}, from_yaml=True,
+        )
     lines = {"top": doc.root.get("top", _Node(None, 1, 1)).line}
     packages = {}
     diagnostics = []
@@ -656,15 +701,87 @@ def wrapper_path(project, *, language=None, base_dir=None):
 
 def render_wrapper(project, options=None, report: DrcReport | None = None, *, preview=True):
     report = report if report is not None else DrcChecker.run(project)
+    options = options if options is not None else GenerationOptions.from_project(project)
+    language = "verilog" if options.language == "verilog" else "sv"
     code = WrapperGenerator.generate(project, options, report, allow_blocked_preview=preview)
+    if isinstance(project, _StitchProject):
+        code = _restore_net_identifiers(project, code, language)
     return re.sub(r"^// Generated   : .*\n", "", code, flags=re.MULTILINE)
+
+
+def _wrapper_net_names(project, language):
+    generated = _WrapperLayout(project, language).net_names
+    exact = dict(generated)
+    if isinstance(project, _StitchProject):
+        for net_id, emitted in generated.items():
+            name = project.nets[net_id].net_name
+            if name != emitted and _editor_name_available(project, name, ignore_net_id=net_id):
+                exact[net_id] = name
+    return generated, exact
+
+
+def _restore_net_identifiers(project, code, language):
+    """Use declarative net names for wrapper signals, including port aliases."""
+    generated, exact = _wrapper_net_names(project, language)
+    aliases = {name: exact[key] for key, name in generated.items() if name != exact[key]}
+    if not aliases:
+        return code
+    declarations, links = [], []
+    for old, new in aliases.items():
+        port = project.top_ports.get(old)
+        if port is None:
+            continue
+        inout = port.direction == PortDirection.INOUT
+        parts = ["wire" if inout or language == "verilog" else "logic",
+                 "signed" if port.signed else "", f"[{port.width - 1}:0]" if port.width > 1 else "", new]
+        declarations.append("    " + " ".join(filter(None, parts)) + ";\n")
+        if inout:
+            for index in range(port.width):
+                member = f"[{index}]" if port.width > 1 else ""
+                links.append(f"    tran ({new}{member}, {old}{member});\n")
+        else:
+            links.append(f"    assign {new} = {old};\n")
+    identifier = re.compile(rf"(?<![\w$])(?:{'|'.join(map(re.escape, aliases))})(?![\w$])")
+
+    def rewrite(expression):
+        return identifier.sub(lambda match: aliases[match[0]], expression)
+
+    lines = []
+    instance = ""
+    module_seen = False
+    for line in code.splitlines(keepends=True):
+        stripped = line.strip()
+        if stripped.startswith("module "):
+            module_seen = True
+        elif not stripped and module_seen and declarations:
+            lines.extend(["\n", *declarations, "\n", *links])
+            declarations.clear()
+        elif header := _INSTANCE_HEADER.fullmatch(stripped):
+            instance = header[1]
+        elif stripped == ");":
+            instance = ""
+        elif stripped.startswith(("wire ", "logic ")):
+            declaration, separator, name = line.rpartition(" ")
+            line = declaration + separator + rewrite(name)
+        elif stripped.startswith("assign "):
+            lhs, separator, expression = line.partition(" = ")
+            line = lhs + separator + rewrite(expression)
+        elif stripped.startswith("tran ("):
+            terminal, separator, expression = line.partition(", ")
+            line = terminal + separator + rewrite(expression)
+        elif instance and (pin := re.match(rf"\.({_WRAPPER_IDENTIFIER})\s+\(", stripped)):
+            if make_inst_ref(instance, pin[1]) not in project.tie_offs:
+                binding, separator, expression = line.partition("(")
+                line = binding + separator + rewrite(expression)
+        lines.append(line)
+    return "".join(lines)
 
 
 def _wrapper_lines(project, code):
     lines = {}
     instance = ""
     nets = {}
-    named = _WrapperLayout(project, project.settings.wrapper_language).net_names
+    _, named = _wrapper_net_names(project, project.settings.wrapper_language)
     for number, raw in enumerate(code.splitlines(), 1):
         line = raw.strip()
         if line.startswith("module "):
@@ -676,7 +793,7 @@ def _wrapper_lines(project, code):
             nets[declaration[1]] = number
         elif assignment := re.match(rf"assign ({_WRAPPER_IDENTIFIER})\s*=", line):
             lines[f"assignment:{assignment[1]}"] = number
-        elif match := re.fullmatch(rf"(?:{_WRAPPER_IDENTIFIER}|\))\s+({_WRAPPER_IDENTIFIER})\s+\((?:\);)?", line):
+        elif match := _INSTANCE_HEADER.fullmatch(line):
             instance = match[1]
             if instance in project.instances:
                 lines[f"ip:{instance}"] = number
@@ -968,6 +1085,7 @@ def _sections(project, base):
                                "reason": waiver.reason}
             for waiver in project.waivers.values()
         },
+        "layout": getattr(project, "saved_positions", None),
     }
 
 
@@ -1026,6 +1144,10 @@ def _render_entries(section, entries):
                         yield f"      {_scalar(param)}: {_scalar(override)}"
                 else:
                     yield f"    {key}: {_scalar(value)}"
+    elif section == "layout":
+        for name, position in entries.items():
+            x, y = (_scalar(position[axis]) for axis in ("x", "y"))
+            yield f"  {_scalar(name)}: {{ x: {x}, y: {y} }}"
     elif section in ("sources", "float"):
         yield from (f"  - {_scalar(value)}" for value in entries.values())
     else:
@@ -1038,7 +1160,7 @@ def _render_entries(section, entries):
 
 def _render_section(section, entries):
     if not entries:
-        empty = "{}" if section in ("ips", "packages") else "[]"
+        empty = "{}" if section in ("ips", "packages", "layout") else "[]"
         return [f"{section}: {empty}"]
     return [f"{section}:", *_render_entries(section, entries)]
 
@@ -1058,7 +1180,7 @@ def dump_stitch_yaml(project: Project, *, base_dir: Path | None = None) -> str:
         if values:
             rows.append(f"{key}: {_scalar(values)}")
     for key, entries in _sections(project, base).items():
-        if entries or key not in ("packages", "sources"):
+        if entries is not None and (entries or key not in ("packages", "sources")):
             rows.extend(["", *_render_section(key, entries)])
     return "\n".join(rows) + "\n"
 
@@ -1087,7 +1209,7 @@ def _dump_legacy(project, path):
 
 
 def _original_entries(doc, section, loaded, original):
-    if section in ("ips", "packages"):
+    if section in ("ips", "packages", "layout"):
         for name, node in doc.map(section).items():
             yield node, [name]
     elif section == "sources":
@@ -1126,12 +1248,23 @@ def _preserve_comments(old, new):
     return new
 
 
-def edit_stitch_yaml(loaded, text, before):
+def edit_stitch_yaml(loaded, text, before, *, reelaborated_instance=None):
     """Apply semantic row changes while retaining untouched YAML text verbatim."""
     if is_legacy_text(loaded.yaml_path, text):
         return _dump_legacy(loaded.project, loaded.yaml_path)
     doc = _Document(text)
     after = snapshot_spec(loaded.project)
+    expanded_lines = set()
+    prior_ip = before["ips"].get(reelaborated_instance)
+    current_ip = after["ips"].get(reelaborated_instance)
+    if prior_ip is not None and current_ip is not None and prior_ip.get("params") != current_ip.get("params"):
+        # Replaying a bus shorthand against changed widths can silently drop
+        # existing bindings or add new ones. Keep the current endpoints explicit.
+        prefix = f"{reelaborated_instance}."
+        expanded_lines = {
+            node.line for node, keys in _original_entries(doc, "connect", loaded, before["connect"])
+            if "bus" in node.value and any(ref.startswith(prefix) for key in keys for ref in key)
+        }
     if floats := doc.sequence("float"):
         # Keep shorthand rows in their original section while diffing the same waivers.
         before = {**before, "waivers": before["waivers"].copy(), "float": {}}
@@ -1154,9 +1287,14 @@ def edit_stitch_yaml(loaded, text, before):
             existing_order = [key for key in original if key in current]
             appended_order = [key for key in current if key not in original]
             reorder = existing_order + appended_order != list(current)
-        if original == current and not reorder:
+        expanded = expanded_lines if section == "connect" else ()
+        if original == current and not reorder and not expanded:
             continue
         header = doc.root.get(section)
+        if current is None:
+            start, end = header.line - 1, header.end
+            edits.append((start, end, _preserve_comments(doc.rows[start:end], [])))
+            continue
         if header is None:
             edits.append((len(doc.rows), len(doc.rows), ["", *_render_section(section, current)]))
             continue
@@ -1169,7 +1307,7 @@ def edit_stitch_yaml(loaded, text, before):
         claimed = set()
         for node, keys in entries:
             claimed.update(keys)
-            if all(key in current and original.get(key) == current[key] for key in keys):
+            if node.line not in expanded and all(key in current and original.get(key) == current[key] for key in keys):
                 continue
             retained = {key: current[key] for key in keys if key in current}
             start, end = node.line - 1, node.end

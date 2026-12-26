@@ -60,21 +60,25 @@ test("groups the top wrapper and library and reveals exact top ports and nested 
   assert.equal(dma.collapsibleState, vscode.TreeItemCollapsibleState.Collapsed);
   assert.equal(dma.contextValue, "hierarchyContainer");
   assert.deepEqual(dma.instancePath, ["u_dma"]);
+  assert.equal(dma.instanceName, "u_dma");
   assert.deepEqual(dma.command.arguments, [join(root, "rtl/dma.sv"), 3, 20]);
   assert.equal(dma2.description, "dma");
   assert.equal(dma2.contextValue, "hierarchyNode");
+  assert.equal(dma2.instanceName, "u_dma2");
   assert.deepEqual(dma2.command.arguments, [wrapperPath, 30, 30]);
 
   const [fifo] = provider.getChildren(dma);
   const [mem] = provider.getChildren(fifo);
   assert.equal(fifo.label, "u_fifo : dma_fifo");
-  assert.equal(fifo.contextValue, "hierarchyContainer");
+  assert.equal(fifo.contextValue, "rtlHierarchyContainer");
+  assert.equal(fifo.instanceName, undefined);
   assert.deepEqual(fifo.instancePath, ["u_dma", "u_fifo"]);
   assert.deepEqual(fifo.command.arguments, [join(root, "rtl/fifo.sv"), 10]);
   assert.equal(mem.label, "u_mem : dma_fifo_mem");
   assert.equal(mem.description, "Blackbox");
   assert.equal(mem.collapsibleState, vscode.TreeItemCollapsibleState.None);
-  assert.equal(mem.contextValue, "hierarchyNode");
+  assert.equal(mem.contextValue, "rtlHierarchyNode");
+  assert.equal(mem.instanceName, undefined);
   assert.deepEqual(mem.command.arguments, [join(root, "rtl/mem.sv"), 17]);
 
   assert.equal(library.collapsibleState, vscode.TreeItemCollapsibleState.Expanded);
@@ -83,6 +87,7 @@ test("groups the top wrapper and library and reveals exact top ports and nested 
   assert.match(timer.description, /Unplaced/);
   assert.equal(timer.topModule, "timer_top");
   assert.equal(timer.contextValue, "ipPackage");
+  assert.equal(timer.instanceName, undefined);
 
   provider.setLanguage("zh");
   const [localizedTop, localizedLibrary] = provider.getChildren();
@@ -117,7 +122,7 @@ test("renders one IP package with recursively expandable hierarchy and exact sou
   assert.equal(ip.collapsibleState, vscode.TreeItemCollapsibleState.Collapsed);
   const [ctrl] = provider.getChildren(ip);
   assert.equal(ctrl.label, "u_ctrl : dma_ctrl");
-  assert.equal(ctrl.contextValue, "hierarchyNode");
+  assert.equal(ctrl.contextValue, "rtlHierarchyNode");
   assert.equal(ctrl.instancePath, undefined);
   assert.equal(ctrl.command.command, REVEAL_RTL_SOURCE);
   assert.deepEqual(ctrl.command.arguments, [join(root, "rtl/dma.sv"), 21]);
@@ -139,9 +144,23 @@ test("contributes the drill-down command inline for hierarchy containers", () =>
   assert.ok(commands.some((command) => command.command === "socComposer.popHierarchy"));
   assert.deepEqual(menus["view/item/context"].find((entry) => entry.command === "socComposer.drillIntoInstance"), {
     command: "socComposer.drillIntoInstance",
-    when: "view == socComposer.ipHierarchy && viewItem == hierarchyContainer",
+    when: "view == socComposer.ipHierarchy && viewItem =~ /^(hierarchyContainer|rtlHierarchyContainer)$/",
     group: "inline",
   });
+});
+
+test("contributes the placed instance lifecycle commands to the hierarchy context menu", () => {
+  const { commands, menus } = require("../package.json").contributes;
+  for (const [id, title] of [
+    ["socComposer.renameInstance", "Rename Instance..."],
+    ["socComposer.duplicateInstance", "Duplicate Instance"],
+    ["socComposer.removeInstance", "Remove Instance from Canvas"],
+  ]) {
+    assert.equal(commands.find((item) => item.command === id).title, title);
+    const entry = menus["view/item/context"].find((item) => item.command === id);
+    assert.equal(entry.when, "view == socComposer.ipHierarchy && viewItem =~ /^hierarchy/");
+    assert.notEqual(entry.group, "inline");
+  }
 });
 
 test("lists unique workspace project and filelist entries before loading a project", () => {

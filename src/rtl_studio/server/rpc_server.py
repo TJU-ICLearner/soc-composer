@@ -11,6 +11,7 @@ import os
 import re
 import sys
 import tempfile
+from collections import defaultdict
 from dataclasses import dataclass
 from importlib.metadata import version
 from pathlib import Path
@@ -21,25 +22,28 @@ from rtl_studio.checker.drc import DrcChecker
 from rtl_studio.core.connection_engine import ConnectionValidationError
 from rtl_studio.core.models import PortDirection, WidthMapping, parse_endpoint_ref
 from rtl_studio.core.smart_wiring import (
-    allowed_width_mappings, apply_wiring_plan, plan_bus_bundle_match, plan_clock_reset_broadcast, plan_exact_name_match,
+    BatchWiringPlan, ProposedConnection, allowed_width_mappings, apply_wiring_plan, plan_bus_bundle_match,
+    plan_clock_reset_broadcast, plan_exact_name_match,
 )
+from rtl_studio.core.table_io import export_connection_table, import_connection_table
 from rtl_studio.generator.verilator import run_verilator_lint, verilator_version
 from rtl_studio.generator.wrapper_gen import GenerationOptions, normalize_output_path
 from rtl_studio.parser.dependency import collect_source_inputs
 from rtl_studio.parser.hierarchy import analyze_hierarchy, analyze_project_hierarchy
 from rtl_studio.parser.reverse_import import reverse_import_top
 
-from .protocol import build_canvas_state, instance_package
+from .protocol import build_canvas_state, instance_package, resolve_bus_groups
 from .yaml_spec import (
-    INTENTIONAL_NC_REASON, _StitchProject, connect_bus, dump_stitch_yaml, edit_stitch_yaml, find_sub_spec,
-    import_stitch_ip, is_legacy_text,
+    INTENTIONAL_NC_REASON, _StitchProject, _editor_name_available, connect_bus, dump_stitch_yaml, edit_stitch_yaml,
+    find_sub_spec, import_stitch_ip, is_legacy_text, layout_positions,
     load_rtl_preview, load_stitch_yaml, promote_top_port, read_project_text, reconcile_wrapper,
-    rename_top_port, render_wrapper, require_instance_port, snapshot_spec, wrapper_path,
+    rename_stitch_net, rename_top_port, render_wrapper, require_instance_port, snapshot_spec, wrapper_path,
 )
 
 _LOG = logging.getLogger(__name__)
 _ABSENT = object()
 _TIE_OFF_CONSTANT = re.compile(r"\d+'[bBdDhHoO][0-9a-fA-F_xXzZ?]+|'[01xzXZ]|\d+", re.ASCII)
+_BUS_PREFIX = re.compile(r"^(?:(?:m\d+|s\d*|apb|axi|sram|mem|fifo)_)+")
 
 
 class _RpcError(Exception):
@@ -84,13 +88,13 @@ def _response(loaded, text, bundle_buses):
     return {"state": _state(loaded, bundle_buses), "yamlText": text}
 
 
-def _edit(file_path, text, bundle_buses, operation):
+def _edit(file_path, text, bundle_buses, operation, *, reelaborated_instance=None):
     loaded, original = _loaded(file_path, text)
     before = None if is_legacy_text(file_path, original) else snapshot_spec(loaded.project)
     result = operation(loaded.project) or {}
     if result.get("needsWidthMapping"):
         return result
-    revised = edit_stitch_yaml(loaded, original, before)
+    revised = edit_stitch_yaml(loaded, original, before, reelaborated_instance=reelaborated_instance)
     current = load_stitch_yaml(file_path, text_override=revised)
     return {**_response(current, revised, bundle_buses), **result}
 
@@ -266,6 +270,143 @@ def _instantiate_ip(filePath, moduleName, text=None, instanceName=None, params=N
             project.instance_packages[instance.instance_name] = package.ip_name
 
     return _edit(filePath, text, bundleBuses, instantiate)
+
+
+def _require_instance(project, name):
+    if name not in project.instances:
+        raise ValueError(f"Unknown instance: {name!r}")
+    return project.instances[name]
+
+
+def _update_instance(filePath, instanceName, text=None, newName=None, params=None, bundleBuses=True):
+    if params is not None and (
+        not isinstance(params, dict) or any(not isinstance(key, str) or not isinstance(value, str)
+                                           for key, value in params.items())
+    ):
+        raise ValueError("Instance overrides must be a mapping of parameter names to strings")
+
+    def update(project):
+        _require_instance(project, instanceName)
+        name = instanceName
+        if newName is not None and newName != instanceName:
+            project.rename_instance(instanceName, newName)
+            name = newName
+            if isinstance(project, _StitchProject):
+                project.instance_packages[name] = project.instance_packages.pop(instanceName)
+                if project.saved_positions and instanceName in project.saved_positions:
+                    positions = dict(project.saved_positions)
+                    positions[name] = positions.pop(instanceName)
+                    project.saved_positions = positions
+        if params is not None:
+            project.update_instance_parameters(name, params)
+
+    return _edit(
+        filePath, text, bundleBuses, update, reelaborated_instance=instanceName if params is not None else None,
+    )
+
+
+def _remove_instance(filePath, instanceName, text=None, bundleBuses=True):
+    def remove(project):
+        _require_instance(project, instanceName)
+        project.remove_instance(instanceName)
+        if isinstance(project, _StitchProject):
+            project.instance_packages.pop(instanceName, None)
+            if project.saved_positions and instanceName in project.saved_positions:
+                project.saved_positions = {
+                    node: position for node, position in project.saved_positions.items() if node != instanceName
+                } or None
+
+    return _edit(filePath, text, bundleBuses, remove)
+
+
+def _duplicate_instance(filePath, instanceName, text=None, newName=None, bundleBuses=True):
+    def duplicate(project):
+        source = _require_instance(project, instanceName)
+        name = newName
+        if name is None:
+            candidates = (f"{instanceName}_{index}" for index in itertools.count(1))
+            name = next(item for item in candidates if _editor_name_available(project, item))
+        project._require_name(name)
+        project.add_instance(source.module_name, name, source.parameter_overrides)
+        if isinstance(project, _StitchProject):
+            project.instance_packages[name] = project.instance_packages[instanceName]
+        return {"instanceName": name}
+
+    return _edit(filePath, text, bundleBuses, duplicate)
+
+
+def _rename_net(filePath, netId, newName, text=None, bundleBuses=True):
+    return _edit(filePath, text, bundleBuses, lambda project: rename_stitch_net(project, netId, newName))
+
+
+def _save_layout(filePath, positions, text=None, bundleBuses=True):
+    positions = layout_positions(positions)
+
+    def save(project):
+        if not isinstance(project, _StitchProject):
+            raise ValueError("Manual layout requires a YAML project")
+        if positions:
+            project.saved_positions = {**(project.saved_positions or {}), **positions}
+
+    return _edit(filePath, text, bundleBuses, save)
+
+
+def _clear_layout(filePath, text=None, bundleBuses=True):
+    def clear(project):
+        if isinstance(project, _StitchProject):
+            project.saved_positions = None
+
+    return _edit(filePath, text, bundleBuses, clear)
+
+
+def _pins_by_stem(pins):
+    result = defaultdict(list)
+    for endpoint in pins:
+        name = parse_endpoint_ref(endpoint)[2].lower()
+        stem = _BUS_PREFIX.sub("", name).replace("_", "")
+        result[stem].append(endpoint)
+    return result
+
+
+def _connect_bus_groups(filePath, sourceGroup, targetGroup, text=None, replaceExisting=False, bundleBuses=True):
+    def connect(project):
+        source_pins, target_pins = resolve_bus_groups(project, sourceGroup, targetGroup)
+        if source_pins == target_pins:
+            raise ValueError("Choose two different bus groups")
+        source_stems, target_stems = map(_pins_by_stem, (source_pins, target_pins))
+        plan = BatchWiringPlan(replace_existing=replaceExisting)
+        engine = project.connection_engine
+        skipped = 0
+        mismatches = []
+        rule = "Bus / interface bundle"
+        for stem, sources in source_stems.items():
+            targets = target_stems.get(stem)
+            if not targets:
+                continue
+            oriented = []
+            for left, right in itertools.product(sources, targets):
+                if engine.connection_type(left, right):
+                    oriented.append((left, right))
+                elif engine.connection_type(right, left):
+                    oriented.append((right, left))
+            if len(oriented) != 1:
+                skipped += 1
+                continue
+            source, target = oriented[0]
+            src, dst = map(project.get_endpoint, (source, target))
+            if src.type_ok and dst.type_ok and src.width != dst.width:
+                mismatches.append({
+                    "source": source, "target": target, "sourceWidth": src.width, "targetWidth": dst.width,
+                    "allowedMappings": allowed_width_mappings(src, dst), "rule": rule,
+                    "reason": f"Width mismatch: {src.width} → {dst.width}",
+                })
+                skipped += 1
+            else:
+                plan.proposals.append(ProposedConnection(source, target, rule, reason="Matching bundle signal"))
+        applied, errors = apply_wiring_plan(project, plan, label="Connect bus groups")
+        return {"applied": applied, "skipped": skipped + len(errors), "widthMismatches": mismatches}
+
+    return _edit(filePath, text, bundleBuses, connect)
 
 
 def _connect_pin(project, source, target, mapping, msb, lsb, pad, replace_existing):
@@ -480,6 +621,32 @@ def _smart_connect(filePath, text=None, mode="auto", dryRun=False, bundleBuses=T
     return _edit(filePath, text, bundleBuses, smart)
 
 
+def _export_table(filePath, outputPath, text=None, format=None):
+    loaded, _ = _loaded(filePath, text)
+    project = loaded.project
+    target = (loaded.yaml_path.parent / outputPath).resolve()
+    protected = {
+        loaded.yaml_path, wrapper_path(project), *map(Path, project.ordered_rtl_files()),
+        *map(Path, project.source_fingerprints), *map(Path, project.settings.filelists),
+    }
+    if target in protected:
+        raise ValueError(f"Table output would overwrite a project file: {target}")
+    output = export_connection_table(project, target, fmt=format)
+    rows = len(project.top_ports) + len(project.connections) + len(project.tie_offs)
+    return {"ok": True, "outputPath": str(output), "rows": rows}
+
+
+def _import_table(filePath, tablePath, text=None, replaceExisting=False, bundleBuses=True):
+    def apply(project):
+        report = import_connection_table(project, project.path.parent / tablePath, replace_existing=replaceExisting)
+        return {
+            "imported": report.added_top_ports + report.added_connections + report.added_tie_offs,
+            "skipped": report.skipped, "errors": report.errors,
+        }
+
+    return _edit(filePath, text, bundleBuses, apply)
+
+
 def _generate(filePath, text=None, outputPath=None, language=None, ansiStyle=None, force=False):
     loaded, _ = _loaded(filePath, text)
     project = loaded.project
@@ -545,6 +712,13 @@ _METHODS = {
     "project.promoteSubProject": _promote_sub_project,
     "project.addIp": _add_ip,
     "project.instantiateIp": _instantiate_ip,
+    "project.updateInstance": _update_instance,
+    "project.removeInstance": _remove_instance,
+    "project.duplicateInstance": _duplicate_instance,
+    "project.renameNet": _rename_net,
+    "project.saveLayout": _save_layout,
+    "project.clearLayout": _clear_layout,
+    "project.connectBus": _connect_bus_groups,
     "project.connect": _connect,
     "project.disconnect": _disconnect,
     "project.setTieOff": _set_tie_off,
@@ -555,6 +729,8 @@ _METHODS = {
     "project.syncFromWrapper": _sync_from_wrapper,
     "project.applyQuickFix": _quick_fix,
     "project.smartConnect": _smart_connect,
+    "project.exportTable": _export_table,
+    "project.importTable": _import_table,
     "project.generateWrapper": _generate,
     "project.runVerilator": _lint,
     "project.reverseImport": _reverse,

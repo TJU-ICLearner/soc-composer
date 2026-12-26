@@ -8,6 +8,7 @@ export class IpTreeItem extends vscode.TreeItem {
     readonly children: IpTreeItem[],
     readonly topModule?: string,
     readonly instancePath?: string[],
+    readonly instanceName?: string,
   ) {
     super(label, children.length ? vscode.TreeItemCollapsibleState.Collapsed : vscode.TreeItemCollapsibleState.None);
   }
@@ -29,7 +30,7 @@ function hierarchyItem(node: HierarchyNode, basePath: string, id: string, langua
     instancePath && [...instancePath, child.instance]));
   const item = new IpTreeItem(`${node.instance} : ${node.module}`, children, undefined, instancePath);
   item.id = id;
-  item.contextValue = instancePath && children.length ? "hierarchyContainer" : "hierarchyNode";
+  item.contextValue = instancePath && children.length ? "rtlHierarchyContainer" : "rtlHierarchyNode";
   item.iconPath = new vscode.ThemeIcon("symbol-module");
   if (node.isBlackbox) {
     item.description = language === "zh" ? "黑盒" : "Blackbox";
@@ -62,7 +63,7 @@ function buildDesignTree(design: DesignHierarchy, entries: IpTreeEntry[], projec
     const id = `${prefix}/instance/${instance.instance}`;
     const children = instance.children.map((child) => hierarchyItem(child, basePath, `${id}/${child.instance}`, language,
       [instance.instance, child.instance]));
-    const item = new IpTreeItem(`${instance.instance} : ${instance.module}`, children, undefined, [instance.instance]);
+    const item = new IpTreeItem(`${instance.instance} : ${instance.module}`, children, undefined, [instance.instance], instance.instance);
     item.id = id;
     item.contextValue = children.length ? "hierarchyContainer" : "hierarchyNode";
     item.iconPath = new vscode.ThemeIcon("symbol-class");

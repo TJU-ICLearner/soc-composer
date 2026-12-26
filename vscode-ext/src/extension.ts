@@ -152,6 +152,34 @@ export function activate(context: vscode.ExtensionContext): void {
       await canvas.mutate("project.instantiateIp", { moduleName: item.topModule });
     }
   });
+  register("socComposer.renameInstance", async (item?: IpTreeItem) => {
+    const instanceName = item?.instanceName;
+    const projectPath = canvas.projectPath;
+    if (!instanceName || !projectPath) return;
+    const input = await vscode.window.showInputBox({
+      title: "Rename Instance",
+      value: instanceName,
+      validateInput: (value) => value.trim() ? undefined : "Enter an instance name.",
+    });
+    const newName = input?.trim();
+    if (newName && newName !== instanceName) {
+      await canvas.mutate("project.updateInstance", { instanceName, newName }, projectPath);
+    }
+  });
+  register("socComposer.duplicateInstance", async (item?: IpTreeItem) => {
+    if (item?.instanceName && canvas.projectPath) {
+      await canvas.mutate("project.duplicateInstance", { instanceName: item.instanceName }, canvas.projectPath);
+    }
+  });
+  register("socComposer.removeInstance", async (item?: IpTreeItem) => {
+    const instanceName = item?.instanceName;
+    const projectPath = canvas.projectPath;
+    if (!instanceName || !projectPath) return;
+    const confirmation = await vscode.window.showWarningMessage(`Remove ${instanceName} from the canvas?`, { modal: true }, "Remove");
+    if (confirmation === "Remove") {
+      await canvas.mutate("project.removeInstance", { instanceName }, projectPath);
+    }
+  });
   register("socComposer.drillIntoInstance", async (item?: IpTreeItem) => {
     if (item?.instancePath?.length) {
       await canvas.drillToPath(item.instancePath);
@@ -185,6 +213,15 @@ export function activate(context: vscode.ExtensionContext): void {
       await canvas.mutate("project.smartConnect", {});
     }
   });
+  register("socComposer.exportTable", async () => {
+    if (canvas.projectPath || await openCanvas()) await canvas.exportTable();
+  });
+  register("socComposer.importTable", async () => {
+    if (canvas.projectPath || await openCanvas()) await canvas.importTable();
+  });
+  register("socComposer.exportDiagramSvg", () => canvas.requestDiagramExport("svg"));
+  register("socComposer.exportDiagramPng", () => canvas.requestDiagramExport("png"));
+  register("socComposer.searchCanvas", () => canvas.openSearch());
   register("socComposer.generateWrapper", async () => {
     if (await openCanvas()) {
       await canvas.generateWrapper();

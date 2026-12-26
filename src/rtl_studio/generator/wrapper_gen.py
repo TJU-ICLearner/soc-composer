@@ -8,7 +8,7 @@ from itertools import count
 from pathlib import Path
 
 from rtl_studio.checker.drc import DrcChecker, DrcReport
-from rtl_studio.core.models import NetType, PortDirection, WidthMapping, make_inst_ref, make_top_ref
+from rtl_studio.core.models import NetType, PortDirection, WidthMapping, make_inst_ref, make_top_ref, parse_endpoint_ref
 from rtl_studio.core.naming import is_valid_identifier, sanitize_identifier
 from rtl_studio.core.width_mapping import render_mapping_expression
 
@@ -198,6 +198,7 @@ class _WrapperLayout:
         self.by_sink = {}
         self.by_inout = {}
         self.top_aliases = []
+        self.concat_expressions = {}
         used = set(project.top_ports) | set(project.instances)
         by_net = {}
         for conn in project.connections.values():
@@ -210,22 +211,42 @@ class _WrapperLayout:
                 continue
             name = self._existing_port(net, connections)
             if not name:
-                base = sanitize_identifier(net.net_name)
-                name = base
-                for number in count(2):
-                    if name not in used:
-                        break
-                    name = f"{base}_{number}"
-                used.add(name)
                 kind = "wire" if language == "verilog" or net.net_type == NetType.INOUT else "logic"
-                parts = [kind, "signed" if net.signed else "", _range(net.width), name]
-                self.declarations.append("    " + " ".join(part for part in parts if part) + ";")
+                name = self._declare_signal(net.net_name, net.width, net.signed, kind, used)
             self.net_names[net.net_id] = name
             if net.net_type == NetType.INOUT:
                 for ref in net.inout_members:
                     self.by_inout.setdefault(ref, name)
             elif net.driver:
                 self.by_driver.setdefault(net.driver, name)
+
+        for target, binding in sorted(project.concats.items()):
+            if target != binding.target or not project.connection_engine.validate_concat(target, binding.sources).ok:
+                continue
+            names = []
+            for ref in binding.sources:
+                if ref not in self.by_driver:
+                    top, _, port_name = parse_endpoint_ref(ref)
+                    if top:
+                        self.by_driver[ref] = port_name
+                    else:
+                        port = project.get_endpoint(ref)
+                        kind = "wire" if language == "verilog" else "logic"
+                        self.by_driver[ref] = self._declare_signal(port_name, port.width, port.signed, kind, used)
+                names.append(self.by_driver[ref])
+            self.concat_expressions[target] = "{" + ", ".join(names) + "}"
+
+    def _declare_signal(self, suggested_name, width, signed, kind, used):
+        base = sanitize_identifier(suggested_name)
+        name = base
+        for number in count(2):
+            if name not in used:
+                break
+            name = f"{base}_{number}"
+        used.add(name)
+        parts = [kind, "signed" if signed else "", _range(width), name]
+        self.declarations.append("    " + " ".join(part for part in parts if part) + ";")
+        return name
 
     def _existing_port(self, net, connections):
         if net.net_type == NetType.INOUT:
@@ -253,7 +274,7 @@ class _WrapperLayout:
             target = self.project.get_endpoint(conn.destination)
             if (
                 target is not None and target.direction == PortDirection.OUTPUT
-                and conn.width_mapping == WidthMapping.FULL
+                and conn.width_mapping == WidthMapping.FULL and not conn.invert
                 and target.width == driver.width == net.width and target.signed == driver.signed == net.signed
             ):
                 return target.port_name
@@ -265,23 +286,26 @@ class _WrapperLayout:
         if name is None or source is None or not source.type_ok or not target.type_ok:
             return ""
         try:
-            return render_mapping_expression(
+            expression = render_mapping_expression(
                 name, conn.width_mapping, source.width, target.width,
                 conn.mapping_msb, conn.mapping_lsb, conn.mapping_custom,
             )
         except ValueError:
             return ""
+        return f"~{expression}" if conn.invert else expression
 
     def assignments(self):
         lines = []
         for name, port in sorted(self.project.top_ports.items()):
             if port.direction != PortDirection.OUTPUT:
                 continue
-            conn = self.by_sink.get(make_top_ref(name))
-            if conn is not None:
+            ref = make_top_ref(name)
+            expression = self.concat_expressions.get(ref, "")
+            conn = self.by_sink.get(ref)
+            if not expression and conn is not None:
                 expression = self._expression(conn, port)
-                if expression and expression != name:
-                    lines.append(f"    assign {name} = {expression};")
+            if expression and expression != name:
+                lines.append(f"    assign {name} = {expression};")
         for name, primary, width in sorted(self.top_aliases):
             for index in range(width):
                 suffix = f"[{index}]" if width > 1 else ""
@@ -297,7 +321,7 @@ class _WrapperLayout:
                 ref = make_inst_ref(instance.instance_name, port.port_name)
                 if port.direction == PortDirection.INPUT:
                     conn = self.by_sink.get(ref)
-                    expression = self.project.tie_offs.get(ref, "")
+                    expression = self.project.tie_offs.get(ref, "") or self.concat_expressions.get(ref, "")
                     if not expression and conn is not None:
                         expression = self._expression(conn, port)
                 elif port.direction == PortDirection.OUTPUT:

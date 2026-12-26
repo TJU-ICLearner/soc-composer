@@ -7,13 +7,17 @@ import { IpTreeProvider } from "./ipTreeProvider";
 import { isMissing, isProjectUri, workspaceRoot, writeTextAtomically } from "./projectPaths";
 import { RpcClient, RpcError } from "./rpcClient";
 import type {
-  CanvasState, CanvasTheme, FileKind, HierarchyContext, HierarchyNode, HostMessage, InspectHierarchyResponse, Language,
-  MutationResponse, ProjectResult, RpcMethods, ThemeSetting, VerilatorResult, WidthMismatchResult, WorkspaceScanResult,
+  CanvasState, CanvasTheme, DiagramFormat, FileKind, HierarchyContext, HierarchyNode, HostMessage, InspectHierarchyResponse,
+  Language, MutationResponse, ProjectResult, RpcMethods, ThemeSetting, VerilatorResult, WidthMismatchResult, WorkspaceScanResult,
 } from "./types";
 
 interface ProjectSnapshot {
   yamlText: string;
   wrapperCode: string;
+}
+
+interface HistoryEntry extends ProjectSnapshot {
+  layoutOnly: boolean;
 }
 
 interface ActiveProject {
@@ -22,8 +26,8 @@ interface ActiveProject {
   backendPath: string;
   yamlText?: string;
   state?: CanvasState;
-  undo: ProjectSnapshot[];
-  redo: ProjectSnapshot[];
+  undo: HistoryEntry[];
+  redo: HistoryEntry[];
   pendingWrapperSave?: { document: vscode.TextDocument; version: number };
 }
 
@@ -31,10 +35,14 @@ type MutationMethod =
   | "project.addIp" | "project.instantiateIp" | "project.connect"
   | "project.disconnect" | "project.smartConnect" | "project.applyQuickFix"
   | "project.setTieOff" | "project.setFloating"
-  | "project.promoteToTop" | "project.renameTopPort" | "project.removeTopPort";
+  | "project.promoteToTop" | "project.renameTopPort" | "project.removeTopPort"
+  | "project.updateInstance" | "project.removeInstance" | "project.duplicateInstance" | "project.renameNet"
+  | "project.saveLayout" | "project.clearLayout" | "project.connectBus" | "project.toggleInvert" | "project.setConcat"
+  | "project.importTable";
 type CursorMessage = { type: "cursorChanged"; fileKind: FileKind; line: number };
 
 const rpcProjectTimeout = 120_000;
+const tableFilters = { CSV: ["csv"], YAML: ["yaml", "yml"], JSON: ["json"] };
 const sameUri = (a: vscode.Uri, b: vscode.Uri) => a.toString() === b.toString();
 const openDocument = (uri: vscode.Uri) => vscode.workspace.textDocuments.find((document) => sameUri(document.uri, uri));
 
@@ -357,12 +365,14 @@ export class CanvasPanel implements vscode.Disposable {
     params: Omit<RpcMethods[M]["params"], "filePath" | "text" | "bundleBuses">,
     expectedPath = this.activeProject?.uri.fsPath,
   ): Promise<void> {
-    if (this.reportReadonly()) return;
+    const layoutOnly = method === "project.saveLayout" || method === "project.clearLayout";
+    if (this.reportReadonly(layoutOnly)) return;
     await this.enqueue(async () => {
-      if (this.reportReadonly()) return;
+      if (this.reportReadonly(layoutOnly)) return;
       const project = await this.syncProject(this.requireActiveProject(expectedPath));
       const previous = this.snapshot(project);
-      this.checkEditable(project, this.requireState(project));
+      if (layoutOnly) this.checkSpecEditable(project);
+      else this.checkEditable(project, this.requireState(project));
       const result: MutationResponse | WidthMismatchResult = await project.rpc.request(method, {
         ...params, filePath: project.uri.fsPath, text: previous.yamlText, bundleBuses: this.bundleBuses,
       } as RpcMethods[M]["params"]);
@@ -371,20 +381,83 @@ export class CanvasPanel implements vscode.Disposable {
         this.view.post({ type: "widthMismatch", prompt: { ...prompt, screenX: 0, screenY: 0 } });
         return;
       }
-      if (await this.applyMutation(project, previous, result)) {
-        project.undo.push(previous);
+      if (await this.applyMutation(project, previous, result, layoutOnly)) {
+        project.undo.push({ ...previous, layoutOnly });
         project.redo.length = 0;
       }
-      if (method === "project.smartConnect") {
-        const widthMismatches = result.widthMismatches ?? [];
+      const widthMismatches = result.widthMismatches ?? [];
+      if (method === "project.smartConnect" || (method === "project.connectBus" && widthMismatches.length > 0)) {
         this.view.post({
           type: "smartConnectResult", applied: result.applied ?? 0, skipped: result.skipped ?? 0, widthMismatches,
         });
-        if (widthMismatches.length > 0) {
+        if (method === "project.smartConnect" && widthMismatches.length > 0) {
           this.output.appendLine(`Smart Connect skipped ${widthMismatches.length} connection(s) due to width mismatches.`);
         }
       }
     });
+  }
+
+  async exportTable(): Promise<void> {
+    if (this.reportReadonly()) return;
+    const project = this.requireActiveProject(this.activeProject?.uri.fsPath);
+    const destination = await vscode.window.showSaveDialog({
+      title: "Export Connection Table",
+      defaultUri: vscode.Uri.file(join(dirname(project.uri.fsPath), `${this.requireState(project).topModule}-connections.csv`)),
+      filters: tableFilters,
+    });
+    if (!destination) return;
+    const suffix = extname(destination.fsPath).slice(1).toLowerCase();
+    const format = suffix === "yml" ? "yaml" : suffix;
+    if (destination.scheme !== "file" || (format !== "csv" && format !== "yaml" && format !== "json")) {
+      throw new Error("Choose a local .csv, .yaml, or .json file for the connection table.");
+    }
+    const { outputPath } = await this.enqueue(async () => {
+      const active = await this.syncProject(this.requireActiveProject(project.uri.fsPath));
+      return active.rpc.request("project.exportTable", {
+        filePath: active.uri.fsPath, text: this.snapshot(active).yamlText, outputPath: destination.fsPath, format,
+      });
+    });
+    void vscode.window.showInformationMessage(`Exported connection table to ${basename(outputPath)}.`);
+  }
+
+  async importTable(): Promise<void> {
+    if (this.reportReadonly()) return;
+    const project = this.requireActiveProject(this.activeProject?.uri.fsPath);
+    const files = await vscode.window.showOpenDialog({
+      title: "Import Connection Table",
+      canSelectMany: false,
+      defaultUri: vscode.Uri.file(dirname(project.uri.fsPath)),
+      filters: tableFilters,
+    });
+    const table = files?.[0];
+    if (!table) return;
+    if (table.scheme !== "file") throw new Error("Choose a local connection table file.");
+    await this.mutate("project.importTable", { tablePath: table.fsPath }, project.uri.fsPath);
+  }
+
+  requestDiagramExport(format: DiagramFormat): void {
+    this.view.post({ type: "requestExportDiagram", format });
+  }
+
+  openSearch(): void {
+    this.view.post({ type: "openSearch" });
+  }
+
+  private async exportDiagram({ format, content, suggestedName }: Extract<HostMessage, { type: "exportDiagram" }>): Promise<void> {
+    if (format !== "svg" && format !== "png") return;
+    const project = this.requireProject();
+    const name = basename(suggestedName?.replace(/\\/g, "/") ?? "") || this.activeState?.topModule || "schematic";
+    const filename = name.toLowerCase().endsWith(`.${format}`) ? name : `${name}.${format}`;
+    const title = format.toUpperCase();
+    const destination = await vscode.window.showSaveDialog({
+      title: `Export Schematic as ${title}`,
+      defaultUri: vscode.Uri.file(join(dirname(this.activeProject?.uri.fsPath ?? project.uri.fsPath), filename)),
+      filters: { [title]: [format] },
+    });
+    if (!destination) return;
+    const bytes = format === "svg" ? Buffer.from(content, "utf8")
+      : Buffer.from(content.replace(/^data:image\/png;base64,/i, ""), "base64");
+    await vscode.workspace.fs.writeFile(destination, bytes);
   }
 
   async reverseImport(sources: string[], topModule: string, destination: vscode.Uri): Promise<void> {
@@ -504,13 +577,16 @@ export class CanvasPanel implements vscode.Disposable {
       const target = project[from].at(-1);
       if (!target) return;
       const previous = this.snapshot(project);
-      this.checkEditable(project, this.requireState(project));
+      if (target.layoutOnly) this.checkSpecEditable(project);
+      else this.checkEditable(project, this.requireState(project));
       const { state } = await project.rpc.request("project.updateText", {
         filePath: project.uri.fsPath, text: target.yamlText, bundleBuses: this.bundleBuses,
       });
-      await this.applyMutation(project, previous, { state: { ...state, wrapperCode: target.wrapperCode }, yamlText: target.yamlText });
+      await this.applyMutation(project, previous, {
+        state: { ...state, wrapperCode: target.wrapperCode }, yamlText: target.yamlText,
+      }, target.layoutOnly);
       project[from].pop();
-      project[from === "undo" ? "redo" : "undo"].push(previous);
+      project[from === "undo" ? "redo" : "undo"].push({ ...previous, layoutOnly: target.layoutOnly });
     });
   }
 
@@ -556,9 +632,11 @@ export class CanvasPanel implements vscode.Disposable {
     return project;
   }
 
-  private reportReadonly(): boolean {
+  private reportReadonly(silent = false): boolean {
     if (this.activeViewMode === "editable") return false;
-    void vscode.window.showInformationMessage("This RTL canvas is read-only. Create an editable sub-canvas to make changes.");
+    if (!silent) {
+      void vscode.window.showInformationMessage("This RTL canvas is read-only. Create an editable sub-canvas to make changes.");
+    }
     return true;
   }
 
@@ -710,11 +788,17 @@ export class CanvasPanel implements vscode.Disposable {
     project: ActiveProject,
     previous: ProjectSnapshot,
     result: ProjectResult,
+    layoutOnly = false,
   ): Promise<boolean> {
     const state = this.validateState(project, result.state);
+    if (layoutOnly) {
+      state.wrapperCode = previous.wrapperCode;
+      state.wrapperPath = this.requireState(project).wrapperPath;
+    }
     const yamlText = await this.persistSpec(project, previous.yamlText, result.yamlText);
+    const changed = yamlText !== previous.yamlText || state.wrapperCode !== previous.wrapperCode;
     try {
-      if (yamlText !== previous.yamlText || state.wrapperCode !== previous.wrapperCode) {
+      if (!layoutOnly && changed) {
         await this.writeWrapper(project, state);
       }
     } catch (error) {
@@ -728,7 +812,7 @@ export class CanvasPanel implements vscode.Disposable {
       throw error;
     }
     this.publish(project, state, yamlText);
-    return yamlText !== previous.yamlText || state.wrapperCode !== previous.wrapperCode;
+    return changed;
   }
 
   private requireState(project: ActiveProject): CanvasState {
@@ -743,11 +827,15 @@ export class CanvasPanel implements vscode.Disposable {
   }
 
   private checkEditable(project: ActiveProject, state: CanvasState): void {
-    if (openDocument(project.uri)?.isDirty) {
-      throw new Error("Save the spec YAML before editing the canvas.");
-    }
+    this.checkSpecEditable(project);
     if (project.pendingWrapperSave || openDocument(vscode.Uri.file(state.wrapperPath))?.isDirty) {
       throw new Error("Save a valid RTL wrapper before editing the canvas.");
+    }
+  }
+
+  private checkSpecEditable(project: ActiveProject): void {
+    if (openDocument(project.uri)?.isDirty) {
+      throw new Error("Save the spec YAML before editing the canvas.");
     }
   }
 
@@ -1039,11 +1127,27 @@ export class CanvasPanel implements vscode.Disposable {
         break;
       case "promoteToTop":
       case "renameTopPort":
-      case "removeTopPort": {
+      case "removeTopPort":
+      case "updateInstance":
+      case "removeInstance":
+      case "duplicateInstance":
+      case "renameNet":
+      case "saveLayout":
+      case "clearLayout":
+      case "connectBus":
+      case "toggleInvert":
+      case "setConcat": {
         const { type, ...params } = message;
         await this.mutate(`project.${type}`, params, specPath);
         break;
       }
+      case "undo":
+      case "redo":
+        await this.moveHistory(message.type);
+        break;
+      case "exportDiagram":
+        await this.exportDiagram(message);
+        break;
       case "toggleTheme":
         if (message.theme === "light" || message.theme === "dark") {
           await this.toggleTheme(message.theme);

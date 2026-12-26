@@ -3,6 +3,9 @@ export type FileKind = 'yaml' | 'verilog';
 export type CanvasTheme = 'light' | 'dark';
 export type ThemeSetting = 'auto' | CanvasTheme;
 export type SignalKind = 'clock' | 'reset' | 'bus_ctrl' | 'bus_data' | 'irq' | 'inout' | 'signal';
+export type TableFormat = 'csv' | 'yaml' | 'json';
+export type DiagramFormat = 'svg' | 'png';
+type LayoutPositions = Record<string, { x: number; y: number }>;
 
 export interface PinPort {
   endpoint: string;
@@ -72,6 +75,7 @@ export interface CanvasEdge {
   mappingLsb?: number | null;
   mappingCustom?: string;
   allowedMappings?: string[];
+  invert?: boolean;
   isInout: boolean;
   signalKind?: SignalKind;
   isStale: boolean;
@@ -116,6 +120,7 @@ export interface CanvasState {
   hierarchyContext?: HierarchyContext;
   nodes: CanvasNode[];
   edges: CanvasEdge[];
+  savedPositions?: LayoutPositions;
   drcFindings: DrcFinding[];
   lineIndex: { yaml: Record<string, string[]>; verilog: Record<string, string[]> };
 }
@@ -243,6 +248,18 @@ export type HostMessage =
   | { type: 'promoteToTop'; endpoint: string; portName?: string }
   | { type: 'renameTopPort'; oldName: string; newName: string }
   | { type: 'removeTopPort'; portName: string }
+  | { type: 'updateInstance'; instanceName: string; newName?: string; params?: Record<string, string> }
+  | { type: 'removeInstance'; instanceName: string }
+  | { type: 'duplicateInstance'; instanceName: string; newName?: string }
+  | { type: 'renameNet'; netId: string; newName: string }
+  | { type: 'saveLayout'; positions: LayoutPositions }
+  | { type: 'clearLayout' }
+  | { type: 'connectBus'; sourceGroup: string; targetGroup: string; replaceExisting?: boolean }
+  | { type: 'toggleInvert'; connId: string; invert: boolean }
+  | { type: 'setConcat'; target: string; sources: string[] }
+  | { type: 'exportDiagram'; format: DiagramFormat; content: string; suggestedName?: string }
+  | { type: 'undo' }
+  | { type: 'redo' }
   | { type: 'toggleTheme'; theme: CanvasTheme }
   | { type: 'openYaml' }
   | { type: 'toggleBundle'; bundleBuses: boolean }
@@ -263,6 +280,8 @@ export type CanvasMessage =
   | { type: 'cursorChanged'; fileKind: FileKind; line: number }
   | { type: 'themeChanged'; theme: CanvasTheme }
   | { type: 'widthMismatch'; prompt: WidthMismatchPrompt }
+  | { type: 'requestExportDiagram'; format: DiagramFormat }
+  | { type: 'openSearch' }
   | SmartConnectResult
   | VerilatorResult
   | { type: 'languageChanged'; language: Language };
@@ -303,6 +322,8 @@ interface ProjectParams extends ProjectSource {
   bundleBuses?: boolean;
 }
 
+type ProjectMessageParams<T extends HostMessage['type']> = ProjectParams & Omit<Extract<HostMessage, { type: T }>, 'type'>;
+
 export interface RpcMethods {
   ping: { params: undefined; result: { ok: boolean; version: string; pyslang: string; verilator: string } };
   'workspace.scan': { params: { workspaceRoot: string }; result: WorkspaceScanResult };
@@ -317,6 +338,20 @@ export interface RpcMethods {
   'project.promoteToTop': { params: ProjectParams & { endpoint: string; portName?: string }; result: ProjectResult };
   'project.renameTopPort': { params: ProjectParams & { oldName: string; newName: string }; result: ProjectResult };
   'project.removeTopPort': { params: ProjectParams & { portName: string }; result: ProjectResult };
+  'project.updateInstance': { params: ProjectMessageParams<'updateInstance'>; result: ProjectResult };
+  'project.removeInstance': { params: ProjectMessageParams<'removeInstance'>; result: ProjectResult };
+  'project.duplicateInstance': { params: ProjectMessageParams<'duplicateInstance'>; result: ProjectResult };
+  'project.renameNet': { params: ProjectMessageParams<'renameNet'>; result: ProjectResult };
+  'project.saveLayout': { params: ProjectMessageParams<'saveLayout'>; result: ProjectResult };
+  'project.clearLayout': { params: ProjectParams; result: ProjectResult };
+  'project.connectBus': { params: ProjectMessageParams<'connectBus'>; result: MutationResponse };
+  'project.toggleInvert': { params: ProjectMessageParams<'toggleInvert'>; result: ProjectResult };
+  'project.setConcat': { params: ProjectMessageParams<'setConcat'>; result: ProjectResult };
+  'project.importTable': { params: ProjectParams & { tablePath: string }; result: ProjectResult };
+  'project.exportTable': {
+    params: ProjectSource & { outputPath: string; format: TableFormat };
+    result: { outputPath: string };
+  };
   'project.addIp': {
     params: ProjectParams & { sourcePath: string; ipName?: string; autoInstantiate?: boolean };
     result: ProjectResult;

@@ -49,10 +49,18 @@
       { "command": "socComposer.switchProject", "title": "Switch Project", "category": "SoC Composer", "icon": "$(folder-opened)" },
       { "command": "socComposer.refreshTree", "title": "Refresh IP & Hierarchy", "category": "SoC Composer", "icon": "$(refresh)" },
       { "command": "socComposer.addIpToCanvas", "title": "Add IP Top to Canvas", "category": "SoC Composer", "icon": "$(add)" },
+      { "command": "socComposer.renameInstance", "title": "Rename Instance...", "category": "SoC Composer" },
+      { "command": "socComposer.duplicateInstance", "title": "Duplicate Instance", "category": "SoC Composer" },
+      { "command": "socComposer.removeInstance", "title": "Remove Instance from Canvas", "category": "SoC Composer" },
       { "command": "socComposer.drillIntoInstance", "title": "Drill Into IP Canvas", "category": "SoC Composer", "icon": "$(go-to-file)" },
       { "command": "socComposer.popHierarchy", "title": "Return to Parent Level", "category": "SoC Composer", "icon": "$(arrow-left)" },
       { "command": "socComposer.reverseImportTop", "title": "Reverse-Import Existing Top Wrapper...", "category": "SoC Composer" },
       { "command": "socComposer.smartConnect", "title": "Smart Auto-Connect", "category": "SoC Composer" },
+      { "command": "socComposer.exportTable", "title": "Export Connection Table (CSV / YAML / JSON)", "category": "SoC Composer" },
+      { "command": "socComposer.importTable", "title": "Import Connection Table (CSV / YAML / JSON)", "category": "SoC Composer" },
+      { "command": "socComposer.exportDiagramSvg", "title": "Export Schematic as SVG", "category": "SoC Composer" },
+      { "command": "socComposer.exportDiagramPng", "title": "Export Schematic as PNG", "category": "SoC Composer" },
+      { "command": "socComposer.searchCanvas", "title": "Search IP / Port / Net on Canvas", "category": "SoC Composer" },
       { "command": "socComposer.generateWrapper", "title": "Generate Wrapper (.v/.sv)", "category": "SoC Composer" },
       { "command": "socComposer.runVerilator", "title": "Run Verilator Lint", "category": "SoC Composer" },
       { "command": "socComposer.switchLanguage", "title": "Toggle Language (EN / 中文)", "category": "SoC Composer" },
@@ -91,12 +99,18 @@
       ],
       "view/item/context": [
         { "command": "socComposer.addIpToCanvas", "when": "view == socComposer.ipHierarchy && viewItem == ipPackage", "group": "inline" },
-        { "command": "socComposer.drillIntoInstance", "when": "view == socComposer.ipHierarchy && viewItem == hierarchyContainer", "group": "inline" }
+        { "command": "socComposer.drillIntoInstance", "when": "view == socComposer.ipHierarchy && viewItem =~ /^(hierarchyContainer|rtlHierarchyContainer)$/", "group": "inline" },
+        { "command": "socComposer.renameInstance", "when": "view == socComposer.ipHierarchy && viewItem =~ /^hierarchy/", "group": "instance@1" },
+        { "command": "socComposer.duplicateInstance", "when": "view == socComposer.ipHierarchy && viewItem =~ /^hierarchy/", "group": "instance@2" },
+        { "command": "socComposer.removeInstance", "when": "view == socComposer.ipHierarchy && viewItem =~ /^hierarchy/", "group": "instance@3" }
       ],
       "commandPalette": [
         { "command": "socComposer.applyQuickFix", "when": "false" },
         { "command": "socComposer.addIpToCanvas", "when": "false" },
-        { "command": "socComposer.drillIntoInstance", "when": "false" }
+        { "command": "socComposer.drillIntoInstance", "when": "false" },
+        { "command": "socComposer.renameInstance", "when": "false" },
+        { "command": "socComposer.duplicateInstance", "when": "false" },
+        { "command": "socComposer.removeInstance", "when": "false" }
       ]
     },
     "configuration": {

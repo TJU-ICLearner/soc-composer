@@ -11,7 +11,7 @@ const file = (...segments) => vscode.Uri.file(join(workspace.uri.fsPath, ...segm
 const acceptance = file("examples", "acceptance_example", "soc_top.stitch.yaml");
 const subsystem = file("examples", "subsys_demo", "peri_subsys_top.stitch.yaml");
 
-function activateCommands(t, { projects = [acceptance], loaded, showOpenDialog, showQuickPick } = {}) {
+function activateCommands(t, { projects = [acceptance], loaded, showOpenDialog, showQuickPick, showInputBox, showWarningMessage } = {}) {
   const handlers = new Map();
   const opened = [];
   const mutations = [];
@@ -41,6 +41,8 @@ function activateCommands(t, { projects = [acceptance], loaded, showOpenDialog, 
       onDidChangeActiveColorTheme: disposable,
       showOpenDialog,
       showQuickPick,
+      showInputBox,
+      showWarningMessage,
     },
   });
   vscode.languages.registerCodeActionsProvider = disposable;
@@ -142,4 +144,52 @@ test("Open Canvas handles toolbar context and prefers a nearby project for expli
   await openCanvas({ view: "socComposer.ipHierarchy" });
   await openCanvas(file("examples", "subsys_demo", "ip", "timer_ip", "timer_top.sv"));
   assert.deepEqual(opened.map((uri) => uri.fsPath), [acceptance.fsPath, subsystem.fsPath]);
+});
+
+test("TreeView lifecycle commands edit placed instances and honor dialog cancellation", async (t) => {
+  const renameDialog = t.mock.fn(async () => rename);
+  const removeDialog = t.mock.fn(async () => remove);
+  let rename;
+  let remove;
+  const { handlers, mutations } = activateCommands(t, {
+    loaded: acceptance, showInputBox: renameDialog, showWarningMessage: removeDialog,
+  });
+  const placed = { instanceName: "u_dma", instancePath: ["u_dma"] };
+  const nested = { instancePath: ["u_dma", "u_fifo"] };
+  for (const action of ["renameInstance", "duplicateInstance", "removeInstance"]) {
+    await handlers.get(`socComposer.${action}`)(nested);
+  }
+  assert.equal(renameDialog.mock.callCount(), 0);
+  assert.equal(removeDialog.mock.callCount(), 0);
+
+  await handlers.get("socComposer.renameInstance")(placed);
+  await handlers.get("socComposer.removeInstance")(placed);
+  assert.deepEqual(mutations, []);
+
+  rename = "  u_dma0  ";
+  remove = "Remove";
+  await handlers.get("socComposer.renameInstance")(placed);
+  await handlers.get("socComposer.duplicateInstance")(placed);
+  await handlers.get("socComposer.removeInstance")(placed);
+  assert.equal(renameDialog.mock.calls[0].arguments[0].value, "u_dma");
+  assert.deepEqual(removeDialog.mock.calls[0].arguments, ["Remove u_dma from the canvas?", { modal: true }, "Remove"]);
+  assert.deepEqual(mutations, [
+    ["project.updateInstance", { instanceName: "u_dma", newName: "u_dma0" }],
+    ["project.duplicateInstance", { instanceName: "u_dma" }],
+    ["project.removeInstance", { instanceName: "u_dma" }],
+  ]);
+});
+
+test("table, diagram, and search commands route to the active Canvas panel", async (t) => {
+  const calls = [];
+  t.mock.method(CanvasPanel.prototype, "exportTable", async () => { calls.push("exportTable"); });
+  t.mock.method(CanvasPanel.prototype, "importTable", async () => { calls.push("importTable"); });
+  t.mock.method(CanvasPanel.prototype, "requestDiagramExport", (format) => { calls.push(format); });
+  t.mock.method(CanvasPanel.prototype, "openSearch", () => { calls.push("openSearch"); });
+  const { handlers, opened } = activateCommands(t);
+  for (const action of ["exportTable", "importTable", "exportDiagramSvg", "exportDiagramPng", "searchCanvas"]) {
+    await handlers.get(`socComposer.${action}`)();
+  }
+  assert.deepEqual(opened, [acceptance]);
+  assert.deepEqual(calls, ["exportTable", "importTable", "svg", "png", "openSearch"]);
 });

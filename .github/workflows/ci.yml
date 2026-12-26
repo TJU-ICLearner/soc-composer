@@ -1,0 +1,112 @@
+name: CI
+
+'on':
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  VERILATOR_VERSION: '5.050'
+
+jobs:
+  python-tests:
+    runs-on: ubuntu-latest
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - &checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - &setup-uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: '3.12'
+          enable-cache: true
+      - &verilator-cache
+        name: Cache pinned Verilator
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/verilator-install
+          key: verilator-${{ env.VERILATOR_VERSION }}-${{ runner.os }}-${{ runner.arch }}
+      - &install-verilator
+        name: Install Verilator
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y verilator
+          # Python and extension end-to-end tests assert the exact version.
+          if [[ "$(verilator --version)" != "Verilator $VERILATOR_VERSION "* ]]; then
+            prefix="$RUNNER_TEMP/verilator-install"
+            if [[ ! -x "$prefix/bin/verilator" ]]; then
+              sudo apt-get install -y autoconf bison flex help2man libfl-dev liblz4-dev zlib1g-dev
+              git clone --depth=1 --branch "v$VERILATOR_VERSION" https://github.com/verilator/verilator.git "$RUNNER_TEMP/verilator-src"
+              pushd "$RUNNER_TEMP/verilator-src"
+              autoconf
+              ./configure --prefix="$prefix"
+              make -j"$(nproc)"
+              make install
+              popd
+            fi
+            echo "$prefix/bin" >> "$GITHUB_PATH"
+          fi
+      - name: Install Qt libraries
+        run: sudo apt-get install -y libegl1 libgl1 libxkbcommon0
+      - name: Run Python tests headlessly
+        run: |
+          uv sync --extra gui
+          uv run pytest -q
+
+  canvas-ui:
+    runs-on: ubuntu-latest
+    steps:
+      - *checkout
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: packages/canvas-ui/package-lock.json
+      - name: Test and build the canvas
+        working-directory: packages/canvas-ui
+        run: |
+          npm ci
+          npm test
+          npm run build
+
+  vscode-ext-and-vsix:
+    runs-on: ubuntu-latest
+    steps:
+      - *checkout
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: |
+            packages/canvas-ui/package-lock.json
+            vscode-ext/package-lock.json
+      - *setup-uv
+      - *verilator-cache
+      - *install-verilator
+      - name: Install the Python backend
+        run: uv sync
+      - name: Build and sync webview assets
+        run: |
+          npm --prefix packages/canvas-ui ci
+          npm --prefix packages/canvas-ui run build
+          mkdir -p vscode-ext/media/canvas-ui
+          cp -R packages/canvas-ui/dist/. vscode-ext/media/canvas-ui/
+      - name: Compile and test the extension
+        working-directory: vscode-ext
+        run: |
+          npm ci
+          npm run compile
+          npm test
+      - name: Package VSIX
+        run: ./scripts/build_vsix.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: soc-composer-vsix
+          path: vscode-ext/out/soc-composer-*.vsix
+          if-no-files-found: error
