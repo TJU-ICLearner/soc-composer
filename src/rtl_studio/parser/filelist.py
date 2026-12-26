@@ -39,7 +39,7 @@ def resolve_library_files(result: FilelistResult) -> list[str]:
 
 
 _QUOTES_AND_COMMENTS = re.compile(
-    r'''"(?:\\.|[^"\\])*"|'[^']*'|\\.|(?P<comment>//[^\n]*|\#[^\n]*|(?<!\S)/\*.*?\*/)''',
+    r'''"(?:\\.|[^"\\])*"|'[^']*'|\\.|(?<!\S)(?P<comment>//[^\n]*|\#[^\n]*|/\*.*?\*/)''',
     re.DOTALL,
 )
 _ENV = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z_0-9]*)\}|([A-Za-z_][A-Za-z_0-9]*))")
@@ -49,7 +49,7 @@ _SIMULATOR_ARGUMENTS = {"-timescale", "-top"}
 
 
 def _filelist_tokens(contents):
-    """Strip comments and preserve wildcards in path tokens such as rtl/*.sv."""
+    """Strip comments at token boundaries, preserving quoted and embedded path characters."""
     text = _QUOTES_AND_COMMENTS.sub(lambda match: " " if match["comment"] else match[0], contents)
     return shlex.split(text.replace("\\\n", ""))
 
@@ -60,13 +60,13 @@ def parse_filelist(
     base_dir: str | Path | None = None,
     env: Mapping[str, str] | None = None,
 ) -> FilelistResult:
-    """Expand -f from the invocation base and -F from the containing list."""
+    """Read -f paths from the invocation base with a list-local fallback, and -F paths locally."""
     root = Path(filelist_path).resolve()
     base = root.parent if base_dir is None else Path(base_dir).resolve()
-    environment = os.environ if env is None else env
+    environment = os.environ if env is None else {**os.environ, **env}
     result = FilelistResult(str(root))
     active: list[Path] = []
-    expanded: set[tuple[Path, Path]] = set()
+    expanded: set[tuple[Path, tuple[Path, ...]]] = set()
 
     def warn(path, message):
         result.warnings.append(f"{path}: {message}")
@@ -81,27 +81,39 @@ def parse_filelist(
 
         return _ENV.sub(replace, value)
 
-    def add_path(value, attribute, relative_to, current):
-        path = relative_to / expand(value, current)
+    def path_candidates(value, directories, current):
+        path = Path(expand(value, current))
+        return list(dict.fromkeys(directory / path for directory in directories))
+
+    def add_path(value, attribute, directories, current):
+        candidates = path_candidates(value, directories, current)
         is_directory = attribute in {"include_paths", "lib_dirs"}
         exists = Path.is_dir if is_directory else Path.is_file
-        paths = [path]
-        if not is_directory and not path.exists() and any(char in str(path) for char in "*?"):
-            paths = [Path(match) for match in sorted(glob.glob(str(path))) if Path(match).is_file()]
-            if not paths:
-                warn(current, f"no files match {path}")
-        for item in paths:
-            if not exists(item):
-                kind = "directory" if is_directory else "file"
-                warn(current, f"missing {kind} {item}")
-            getattr(result, attribute).append(str(item.resolve()))
+        destination = getattr(result, attribute)
+        for path in candidates:
+            if exists(path):
+                destination.append(str(path.resolve()))
+                return
+            if not is_directory and not path.exists() and any(char in str(path) for char in "*?"):
+                matches = [Path(match) for match in sorted(glob.glob(str(path))) if Path(match).is_file()]
+                if matches:
+                    destination.extend(str(match.resolve()) for match in matches)
+                    return
 
-    def read(path, relative_to):
+        path = candidates[0]
+        if not is_directory and not path.exists() and any(char in str(path) for char in "*?"):
+            warn(current, f"no files match {path}")
+        else:
+            kind = "directory" if is_directory else "file"
+            warn(current, f"missing {kind} {path}")
+            destination.append(str(path.resolve()))
+
+    def read(path, directories):
         if path in active:
             cycle = " -> ".join(map(str, [*active, path]))
             warn(path, f"filelist cycle: {cycle}")
             return
-        context = (path, relative_to)
+        context = (path, directories)
         if context in expanded:
             return
         expanded.add(context)
@@ -119,16 +131,20 @@ def parse_filelist(
                     warn(path, f"missing argument for {token}")
                     continue
                 if token in {"-f", "-F"}:
-                    directory = base if token == "-f" else path.parent
-                    nested = (directory / expand(value, path)).resolve()
+                    search = (base, path.parent) if token == "-f" else (path.parent,)
+                    candidates = path_candidates(value, search, path)
+                    nested = next(
+                        (candidate for candidate in candidates if candidate.is_file()), candidates[0],
+                    ).resolve()
                     result.nested_filelists.append(str(nested))
-                    read(nested, base if token == "-f" else nested.parent)
+                    nested_dirs = (base, nested.parent) if token == "-f" else (nested.parent,)
+                    read(nested, tuple(dict.fromkeys(nested_dirs)))
                 elif token == "-D":
                     result.defines.append(expand(value, path))
                 else:
-                    add_path(value, _PATH_FLAGS[token], relative_to, path)
+                    add_path(value, _PATH_FLAGS[token], directories, path)
             elif token.startswith("-I"):
-                add_path(token[2:], "include_paths", relative_to, path)
+                add_path(token[2:], "include_paths", directories, path)
             elif token.startswith("-D"):
                 result.defines.append(expand(token[2:], path))
             elif token.startswith("+"):
@@ -139,7 +155,7 @@ def parse_filelist(
                     continue
                 for value in filter(None, values.split("+")):
                     if attribute == "include_paths":
-                        add_path(value, attribute, relative_to, path)
+                        add_path(value, attribute, directories, path)
                     else:
                         getattr(result, attribute).append(expand(value, path))
             elif token.startswith("-"):
@@ -147,10 +163,10 @@ def parse_filelist(
                 if token in _SIMULATOR_ARGUMENTS:
                     next(tokens, None)
             else:
-                add_path(token, "rtl_files", relative_to, path)
+                add_path(token, "rtl_files", directories, path)
         active.pop()
 
-    read(root, base)
+    read(root, (base,))
     for name, values in vars(result).items():
         if isinstance(values, list):
             setattr(result, name, list(dict.fromkeys(values)))

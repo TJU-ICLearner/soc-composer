@@ -1,4 +1,4 @@
-"""RTL source discovery and stable package/source/header ordering."""
+"""RTL source discovery and stable package/interface/source/header ordering."""
 
 import re
 from pathlib import Path
@@ -8,6 +8,8 @@ RTL_SUFFIXES = HEADER_SUFFIXES | {".sv", ".v"}
 
 _COMMENTS_AND_STRINGS = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"', re.DOTALL)
 _PACKAGE = re.compile(r"\bpackage\s+(?:(?:automatic|static)\s+)?[A-Za-z_][\w$]*\s*;")
+# The closing keyword distinguishes definitions from generic ports and virtual interface types.
+_END_INTERFACE = re.compile(r"(?<![\w$\\])endinterface(?![\w$])")
 
 
 def collect_rtl_files(paths) -> list[str]:
@@ -22,20 +24,23 @@ def collect_rtl_files(paths) -> list[str]:
 
 
 def order_files(files) -> list[str]:
-    packages, sources, headers = [], [], []
+    packages, interfaces, sources, headers = [], [], [], []
     for value in files:
         path = Path(value)
         try:
             contents = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             contents = ""
-        if _PACKAGE.search(_COMMENTS_AND_STRINGS.sub(" ", contents)):
+        code = _COMMENTS_AND_STRINGS.sub(" ", contents)
+        if _PACKAGE.search(code):
             packages.append(value)
+        elif _END_INTERFACE.search(code):
+            interfaces.append(value)
         elif path.suffix.lower() in HEADER_SUFFIXES:
             headers.append(value)
         else:
             sources.append(value)
-    return packages + sources + headers
+    return packages + interfaces + sources + headers
 
 
 def project_rtl_files(settings) -> list[str]:

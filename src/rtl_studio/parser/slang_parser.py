@@ -161,10 +161,11 @@ def _port_info(port, index, manager, is_ansi):
     if isinstance(port, ast.InterfacePortSymbol):
         interface = port.interfaceDef.name if port.interfaceDef is not None else "interface"
         canonical = f"{interface}.{port.modport}" if port.modport else interface
+        data_type = f"interface:{canonical}" if canonical != "interface" else canonical
         return PortInfo(
-            port.name, PortDirection.INOUT, data_type="interface", declaration_order=index,
+            port.name, PortDirection.INOUT, data_type=data_type, declaration_order=index,
             source_line=source_line, type_status=PortTypeStatus.UNSUPPORTED_INTERFACE,
-            type_reason=f"Interface/modport ports are unsupported ({canonical})",
+            type_reason=f"Interface port requires an interface connection ({canonical})",
             canonical_type=canonical, is_ansi=is_ansi,
         )
 
@@ -238,7 +239,15 @@ def _dependencies(definition, packages):
             if left in packages:
                 imports[left] = None
 
-    definition.syntax.visit(visit)
+    declaration = definition.syntax
+    unit = declaration.parent
+    if isinstance(unit, syntax.CompilationUnitSyntax):
+        for member in unit.members:
+            if member == declaration:
+                break
+            if isinstance(member, syntax.PackageImportDeclarationSyntax):
+                member.visit(visit)
+    declaration.visit(visit)
     return list(modules), list(imports)
 
 
@@ -272,7 +281,9 @@ def parse_files(rtl_files, include_paths=(), defines=()) -> ParseResult:
             ]
             module.ports = _module_ports(body, manager, module.is_ansi)
             module.has_inout = any(
-                getattr(port, "direction", None) == ast.ArgumentDirection.InOut for port in body.portList
+                isinstance(port, ast.InterfacePortSymbol)
+                or getattr(port, "direction", None) == ast.ArgumentDirection.InOut
+                for port in body.portList
             )
             module.has_unknown_types = any(not port.type_ok for port in module.ports)
             if module.has_unknown_types or any(diag.isError() for diag in own_diagnostics):
