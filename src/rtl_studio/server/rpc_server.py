@@ -36,7 +36,7 @@ from rtl_studio.parser.reverse_import import reverse_import_top
 from .protocol import build_canvas_state, instance_package, resolve_bus_groups
 from .yaml_spec import (
     INTENTIONAL_NC_REASON, _StitchProject, _editor_name_available, connect_bus, dump_stitch_yaml, edit_stitch_yaml,
-    find_sub_spec, import_stitch_ip, is_legacy_text, layout_positions,
+    find_sub_spec, import_stitch_ip, import_stitch_sources, is_legacy_text, layout_positions,
     load_rtl_preview, load_stitch_yaml, promote_top_port, read_project_text, reconcile_wrapper,
     rename_stitch_net, rename_top_port, render_wrapper, require_instance_port, snapshot_spec, wrapper_path,
 )
@@ -100,7 +100,13 @@ def _edit(file_path, text, bundle_buses, operation, *, reelaborated_instance=Non
 
 
 def _ping():
-    return {"ok": True, "version": __version__, "pyslang": version("pyslang"), "verilator": verilator_version()}
+    return {
+        "ok": True,
+        "version": __version__,
+        "pyslang": version("pyslang"),
+        "verilator": verilator_version(),
+        "methods": sorted(_METHODS.keys()),
+    }
 
 
 def _scan(workspaceRoot):
@@ -246,13 +252,38 @@ def _promote_sub_project(filePath, instancePath, text=None, bundleBuses=True):
     return {**result, "yamlText": yaml_text}
 
 
-def _add_ip(filePath, sourcePath, text=None, ipName=None, autoInstantiate=False, bundleBuses=True):
+def _add_ip(filePath, sourcePath=None, text=None, ipName=None, autoInstantiate=False, bundleBuses=True, sourcePaths=None):
+    raw_paths = []
+    if sourcePath is not None:
+        if not isinstance(sourcePath, str) or not sourcePath:
+            raise ValueError("sourcePath must be a nonempty path string")
+        raw_paths.append(sourcePath)
+    if sourcePaths is not None:
+        if not isinstance(sourcePaths, list) or any(not isinstance(item, str) or not item for item in sourcePaths):
+            raise ValueError("sourcePaths must be a list of nonempty path strings")
+        raw_paths.extend(sourcePaths)
+    if not raw_paths:
+        raise ValueError("Expected sourcePath or sourcePaths")
+
     def add(project):
-        package = import_stitch_ip(project, sourcePath, ip_name=ipName or "")
+        if sourcePaths is None and len(raw_paths) == 1:
+            packages = [import_stitch_ip(project, raw_paths[0], ip_name=ipName or "")]
+        else:
+            packages = import_stitch_sources(project, raw_paths, ip_name=ipName or "")
         if autoInstantiate:
-            instance = project.add_instance(package.top_module)
-            if isinstance(project, _StitchProject):
-                project.instance_packages[instance.instance_name] = package.ip_name
+            for package in packages:
+                already_placed = any(
+                    inst.module_name == package.top_module
+                    and (
+                        not isinstance(project, _StitchProject)
+                        or project.instance_packages.get(inst.instance_name, package.ip_name) == package.ip_name
+                    )
+                    for inst in project.instances.values()
+                )
+                if not already_placed:
+                    instance = project.add_instance(package.top_module)
+                    if isinstance(project, _StitchProject):
+                        project.instance_packages[instance.instance_name] = package.ip_name
 
     return _edit(filePath, text, bundleBuses, add)
 

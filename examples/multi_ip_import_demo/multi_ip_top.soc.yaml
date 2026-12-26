@@ -1,0 +1,55 @@
+# Multi-IP Import Playground reference top-level integration.
+# Combines nested filelist + SV package (u_mac), SV interface/modport (u_sensor),
+# and multi-file loose Verilog/SystemVerilog RTL (u_pwm, u_wdt).
+top: multi_ip_top
+language: sv
+ansi: true
+output: multi_ip_top.sv
+
+ips:
+  u_mac:
+    from: ip_a_mac/filelist.f
+    top: mac_top
+  u_sensor:
+    from: ip_b_sensor/filelist.f
+    top: sensor_hub
+  u_pwm:
+    from: [loose_rtl/pwm_core.v, loose_rtl/pwm_top.sv]
+    top: pwm_top
+  u_wdt:
+    from: loose_rtl/watchdog.v
+    top: watchdog
+
+top_ports:
+  - {name: sys_clk, dir: INPUT, width: 1}
+  - {name: sys_rst_n, dir: INPUT, width: 1}
+  - {name: sensor_en, dir: INPUT, width: 1}
+  - {name: sensor_raw, dir: INPUT, width: 16}
+  - {name: coeff_b, dir: INPUT, width: 16}
+  - {name: mac_clear, dir: INPUT, width: 1}
+  - {name: wdt_limit, dir: INPUT, width: 8}
+  - {name: mac_result, dir: OUTPUT, width: 32}
+  - {name: pwm_out, dir: OUTPUT, width: 1}
+  - {name: wdt_irq, dir: OUTPUT, width: 1}
+
+connect:
+  - clk: TOP:sys_clk -> [u_mac.clk, u_sensor.clk, u_pwm.clk, u_wdt.clk]
+  - rst: TOP:sys_rst_n -> [u_mac.rst_n, u_sensor.rst_n, u_pwm.rst_n, u_wdt.rst_n]
+  - pin: TOP:sensor_en -> u_sensor.sensor_en
+  - pin: TOP:sensor_raw -> u_sensor.sensor_raw
+  - tie: u_sensor.sample_ready = 1'b1
+  - pin: u_sensor.sample_data -> u_mac.sample_a
+  - pin: TOP:coeff_b -> u_mac.sample_b
+  - pin: u_sensor.sample_valid -> u_mac.mac_en
+  - pin: TOP:mac_clear -> u_mac.mac_clear
+  - pin: u_mac.mac_result -> TOP:mac_result
+  - pin: u_mac.mac_result -> u_pwm.duty_cycle
+    mapping: PART_SELECT
+    msb: 15
+    lsb: 8
+  - pin: u_mac.mac_valid -> [u_pwm.pwm_en, u_wdt.wdt_kick]
+  - pin: u_pwm.pwm_out -> TOP:pwm_out
+  - pin: TOP:wdt_limit -> u_wdt.wdt_limit
+  - pin: u_wdt.wdt_irq -> TOP:wdt_irq
+
+waivers: []

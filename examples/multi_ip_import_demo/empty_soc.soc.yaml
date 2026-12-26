@@ -1,0 +1,12 @@
+top: my_multi_ip_top
+language: sv
+ansi: true
+output: my_multi_ip_top.sv
+
+ips: {}
+
+top_ports: []
+
+connect: []
+
+waivers: []

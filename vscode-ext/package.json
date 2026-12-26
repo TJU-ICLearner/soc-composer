@@ -2,7 +2,7 @@
   "name": "soc-composer",
   "displayName": "SoC Composer",
   "description": "Visual IP/SoC Integration & RTL Co-Debugging Workbench for VS Code",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "publisher": "tju-iclearner",
   "license": "MIT",
   "engines": {
@@ -40,12 +40,13 @@
     "viewsWelcome": [
       {
         "view": "socComposer.ipHierarchy",
-        "contents": "[Import IP Filelist or RTL...](command:socComposer.importIpFilelist)\n[Open IP Canvas](command:socComposer.openCanvas)"
+        "contents": "[Import IP Filelists & RTL Files...](command:socComposer.importIpFilelist)\n[Open IP Canvas](command:socComposer.openCanvas)"
       }
     ],
     "commands": [
       { "command": "socComposer.openCanvas", "title": "Preview Canvas", "category": "SoC Composer", "icon": "$(zap)" },
-      { "command": "socComposer.importIpFilelist", "title": "Import IP Filelist or RTL...", "category": "SoC Composer", "icon": "$(file-add)" },
+      { "command": "socComposer.importIpFilelist", "title": "Import IP Filelists & RTL Files (Multi-Select)", "category": "SoC Composer", "icon": "$(file-add)" },
+      { "command": "socComposer.importSelectedFiles", "title": "SoC Composer: Import Selected Files as IP" },
       { "command": "socComposer.switchProject", "title": "Switch Project", "category": "SoC Composer", "icon": "$(folder-opened)" },
       { "command": "socComposer.refreshTree", "title": "Refresh IP & Hierarchy", "category": "SoC Composer", "icon": "$(refresh)" },
       { "command": "socComposer.addIpToCanvas", "title": "Add IP Top to Canvas", "category": "SoC Composer", "icon": "$(add)" },
@@ -92,6 +93,13 @@
           "group": "navigation"
         }
       ],
+      "explorer/context": [
+        {
+          "command": "socComposer.importSelectedFiles",
+          "when": "resourceScheme == file && resourceFilename =~ /\\.(?:f|v|sv|vh|svh)$/",
+          "group": "socComposer@1"
+        }
+      ],
       "view/title": [
         { "command": "socComposer.switchProject", "when": "view == socComposer.ipHierarchy", "group": "navigation@1" },
         { "command": "socComposer.importIpFilelist", "when": "view == socComposer.ipHierarchy", "group": "navigation@2" },
@@ -106,6 +114,7 @@
       ],
       "commandPalette": [
         { "command": "socComposer.applyQuickFix", "when": "false" },
+        { "command": "socComposer.importSelectedFiles", "when": "false" },
         { "command": "socComposer.addIpToCanvas", "when": "false" },
         { "command": "socComposer.drillIntoInstance", "when": "false" },
         { "command": "socComposer.renameInstance", "when": "false" },

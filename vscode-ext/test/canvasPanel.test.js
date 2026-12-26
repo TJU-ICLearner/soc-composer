@@ -7,6 +7,7 @@ const { setTimeout: wait } = require("node:timers/promises");
 const { diagnosticsByUri, requireWithVscode, vscode } = require("./vscodeStub");
 const { CanvasPanel } = requireWithVscode("../out/canvasPanel");
 const { DrcDiagnosticsManager } = requireWithVscode("../out/diagnostics");
+const { RpcError } = require("../out/rpcClient");
 
 function mockWorkbench() {
   const opened = [];
@@ -465,6 +466,22 @@ test("layout persistence preserves an external YAML edit made during the RPC", a
   await assert.rejects(panel.handleMessage({ type: "saveLayout", positions: {} }), /changed on disk/);
   assert.equal(await readFile(yamlPath, "utf8"), external);
   assert.equal(await readFile(wrapperPath, "utf8"), wrapperCode);
+});
+
+test("clearLayout and saveLayout degrade gracefully on -32601 Method not found from an outdated backend", async (t) => {
+  const original = "top: top\n";
+  const wrapperCode = "module top; endmodule\n";
+  const { panel, log, yamlPath } = await mutationWorkbench(t, "soc", original, async (method, params, result) => {
+    if (method === "project.clearLayout" || method === "project.saveLayout") {
+      throw new RpcError(-32601, "Method not found");
+    }
+    return result(params.text, wrapperCode);
+  });
+
+  await panel.handleMessage({ type: "clearLayout" });
+  await panel.handleMessage({ type: "saveLayout", positions: { u_ip: { x: 10, y: 20 } } });
+  assert.equal(await readFile(yamlPath, "utf8"), original);
+  assert.equal(log.filter((line) => line.includes("Backend Python environment is outdated")).length, 2);
 });
 
 test("connectBus applies compatible members and forwards width mismatches after the new state", async (t) => {

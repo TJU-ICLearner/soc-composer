@@ -89,20 +89,25 @@ test("IP import treats sidebar context as a dialog request and passes the select
   const importIp = handlers.get("socComposer.importIpFilelist");
   await importIp({ view: "socComposer.ipHierarchy" });
   await importIp({ fsPath: "", scheme: "file" });
+  const expectedFilters = {
+    "IP Filelists & RTL (*.f, *.v, *.sv)": ["f", "v", "sv"],
+    "Filelist (*.f)": ["f"],
+    "Verilog / SystemVerilog (*.v, *.sv)": ["v", "sv"],
+  };
   assert.deepEqual(dialogs.map((options) => ({ ...options, defaultUri: options.defaultUri.fsPath })), [
     {
-      title: "Import IP Filelist or RTL", canSelectMany: false,
-      filters: { "IP Filelist or RTL": ["f", "v", "sv"] }, defaultUri: workspace.uri.fsPath,
+      title: "Import IP Filelists & RTL Files (Multi-Select)", canSelectMany: true,
+      filters: expectedFilters, defaultUri: workspace.uri.fsPath,
     },
     {
-      title: "Import IP Filelist or RTL", canSelectMany: false,
-      filters: { "IP Filelist or RTL": ["f", "v", "sv"] }, defaultUri: dirname(acceptance.fsPath),
+      title: "Import IP Filelists & RTL Files (Multi-Select)", canSelectMany: true,
+      filters: expectedFilters, defaultUri: dirname(acceptance.fsPath),
     },
   ]);
   assert.deepEqual(opened.map((uri) => uri.fsPath), [acceptance.fsPath, acceptance.fsPath]);
   assert.deepEqual(mutations, [
-    ["project.addIp", { sourcePath: source.fsPath }],
-    ["project.addIp", { sourcePath: source.fsPath }],
+    ["project.addIp", { sourcePath: source.fsPath, autoInstantiate: true }],
+    ["project.addIp", { sourcePath: source.fsPath, autoInstantiate: true }],
   ]);
 });
 
@@ -115,7 +120,37 @@ test("IP import accepts an explicit RTL URI and skips a dialog result without a 
   assert.equal(dialog.mock.callCount(), 0);
   await importIp();
   assert.equal(dialog.mock.callCount(), 1);
-  assert.deepEqual(mutations, [["project.addIp", { sourcePath: source.fsPath }]]);
+  assert.deepEqual(mutations, [["project.addIp", { sourcePath: source.fsPath, autoInstantiate: true }]]);
+});
+
+test("IP import supports multi-select dialog and Explorer multi-selection (clickedUri, selectedUris[])", async (t) => {
+  const macFlist = file("examples", "multi_ip_import_demo", "ip_a_mac", "filelist.f");
+  const sensorFlist = file("examples", "multi_ip_import_demo", "ip_b_sensor", "filelist.f");
+  const pwmCore = file("examples", "multi_ip_import_demo", "loose_rtl", "pwm_core.v");
+  const pwmTop = file("examples", "multi_ip_import_demo", "loose_rtl", "pwm_top.sv");
+  const watchdog = file("examples", "multi_ip_import_demo", "loose_rtl", "watchdog.v");
+  const allSelected = [macFlist, sensorFlist, pwmCore, pwmTop, watchdog];
+
+  const dialog = t.mock.fn(async (options) => {
+    assert.equal(options.canSelectMany, true);
+    return allSelected;
+  });
+  const { handlers, mutations } = activateCommands(t, { loaded: acceptance, showOpenDialog: dialog });
+  const importIp = handlers.get("socComposer.importIpFilelist");
+  const importSelected = handlers.get("socComposer.importSelectedFiles");
+
+  await importIp({ view: "socComposer.ipHierarchy" });
+  assert.equal(dialog.mock.callCount(), 1);
+
+  await importIp(macFlist, allSelected);
+  await importSelected(pwmTop, [pwmCore, pwmTop, watchdog]);
+  assert.equal(dialog.mock.callCount(), 1);
+
+  assert.deepEqual(mutations, [
+    ["project.addIp", { sourcePaths: allSelected.map((uri) => uri.fsPath), autoInstantiate: true }],
+    ["project.addIp", { sourcePaths: allSelected.map((uri) => uri.fsPath), autoInstantiate: true }],
+    ["project.addIp", { sourcePaths: [pwmCore.fsPath, pwmTop.fsPath, watchdog.fsPath], autoInstantiate: true }],
+  ]);
 });
 
 test("Switch Project lists workspace projects in path order and opens the selected project", async (t) => {

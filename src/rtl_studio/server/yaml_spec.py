@@ -31,7 +31,8 @@ from rtl_studio.core.smart_wiring import (
 from rtl_studio.generator.wrapper_gen import (
     GenerationOptions, WrapperGenerator, _WrapperLayout, normalize_output_path,
 )
-from rtl_studio.parser.dependency import collect_rtl_files
+from rtl_studio.parser.dependency import RTL_SUFFIXES, collect_rtl_files, order_files
+from rtl_studio.parser.hierarchy import analyze_hierarchy
 from rtl_studio.parser.slang_parser import _compile, _line_at, _path_at, _read_sources, parse_files
 
 
@@ -374,6 +375,107 @@ def import_stitch_ip(project, source, *, ip_name="", top_module=""):
     if isinstance(project, _StitchProject):
         project.package_sources[package.ip_name] = resolved
     return package
+
+
+def _hierarchy_source_files(node, allowed):
+    files = []
+    if node.source_file and node.source_file in allowed:
+        files.append(node.source_file)
+    for child in node.children:
+        files.extend(_hierarchy_source_files(child, allowed))
+    return files
+
+
+def _existing_package_for(project, source, top_module=""):
+    package_sources = getattr(project, "package_sources", {})
+    for package in project.ip_packages.values():
+        existing = package_sources.get(package.ip_name)
+        if existing is None:
+            existing = package.filelist_path or package.rtl_files
+        if existing == source and (not top_module or package.top_module == top_module):
+            return package
+    return None
+
+
+def import_stitch_sources(project, source_paths, *, ip_name=""):
+    """Import one or more filelists, directories, and/or loose RTL files cleanly."""
+    if not isinstance(source_paths, list) or not source_paths or any(
+        not isinstance(item, (str, Path)) or not str(item) for item in source_paths
+    ):
+        raise ValueError("sourcePaths must be a nonempty list of paths")
+    base = project.path.parent if project.path else Path.cwd()
+    resolved = list(dict.fromkeys(_resolve(base, item) for item in source_paths))
+    for path in resolved:
+        if not Path(path).exists():
+            raise FileNotFoundError(f"IP source does not exist: {path}")
+
+    if len(resolved) == 1:
+        single = Path(resolved[0])
+        if single.is_dir() or single.suffix.lower() == ".f" or ip_name:
+            existing = _existing_package_for(project, resolved[0])
+            if existing is not None and (not ip_name or existing.ip_name == ip_name):
+                return [existing]
+            return [import_stitch_ip(project, resolved[0], ip_name=ip_name)]
+
+    structured = []
+    loose = []
+    for item in resolved:
+        path = Path(item)
+        if path.is_dir() or path.suffix.lower() == ".f":
+            structured.append(item)
+        elif path.suffix.lower() in RTL_SUFFIXES:
+            loose.append(item)
+        else:
+            raise ValueError(f"Unsupported IP source: {item}")
+
+    imported = []
+    for item in structured:
+        existing = _existing_package_for(project, item)
+        imported.append(existing if existing is not None else import_stitch_ip(project, item))
+
+    if loose:
+        ordered = order_files(loose)
+        allowed = set(ordered)
+        includes = getattr(project, "document_includes", [])
+        defines = getattr(project, "document_defines", [])
+        parsed = parse_files(ordered, includes, defines)
+        report = analyze_hierarchy(ordered, include_paths=includes, defines=defines)
+        tops = report.top_candidates or list(parsed.modules)
+        if not tops:
+            raise ValueError("No usable top modules found in selected RTL files")
+        roots_by_module = {root.module_name: root for root in report.roots}
+        module_files = {mod.source_file for mod in parsed.modules.values() if mod.source_file}
+        support_files = {path for path in ordered if path not in module_files}
+
+        for top in tops:
+            reachable = set()
+            if top in roots_by_module:
+                reachable.update(_hierarchy_source_files(roots_by_module[top], allowed))
+            queue = [top]
+            seen_modules = set()
+            while queue:
+                current = queue.pop(0)
+                if current in seen_modules:
+                    continue
+                seen_modules.add(current)
+                mod = parsed.modules.get(current)
+                if mod is None:
+                    continue
+                if mod.source_file in allowed:
+                    reachable.add(mod.source_file)
+                for dep in mod.dependencies:
+                    if dep not in seen_modules and dep in parsed.modules:
+                        queue.append(dep)
+            needed = [path for path in ordered if path in support_files or path in reachable]
+            if not needed:
+                needed = ordered
+            source_arg = needed[0] if len(needed) == 1 else needed
+            existing = _existing_package_for(project, source_arg, top_module=top)
+            if existing is not None:
+                imported.append(existing)
+            else:
+                imported.append(import_stitch_ip(project, source_arg, top_module=top))
+    return imported
 
 
 def _bus_handle(project, handle):

@@ -325,7 +325,7 @@ interface ProjectParams extends ProjectSource {
 type ProjectMessageParams<T extends HostMessage['type']> = ProjectParams & Omit<Extract<HostMessage, { type: T }>, 'type'>;
 
 export interface RpcMethods {
-  ping: { params: undefined; result: { ok: boolean; version: string; pyslang: string; verilator: string } };
+  ping: { params: undefined; result: { ok: boolean; version: string; pyslang: string; verilator: string; methods?: string[] } };
   'workspace.scan': { params: { workspaceRoot: string }; result: WorkspaceScanResult };
   'project.load': { params: ProjectParams; result: ProjectResult };
   'project.inspectHierarchy': { params: ProjectParams & { instancePath: string[] }; result: InspectHierarchyResponse };
@@ -353,7 +353,7 @@ export interface RpcMethods {
     result: { outputPath: string };
   };
   'project.addIp': {
-    params: ProjectParams & { sourcePath: string; ipName?: string; autoInstantiate?: boolean };
+    params: ProjectParams & { sourcePath?: string; sourcePaths?: string[]; ipName?: string; autoInstantiate?: boolean };
     result: ProjectResult;
   };
   'project.instantiateIp': {

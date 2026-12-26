@@ -5,7 +5,7 @@ import { CanvasView } from "./canvasView";
 import { DrcDiagnosticsManager, quickFixesFor, type QuickFixRequest } from "./diagnostics";
 import { IpTreeProvider } from "./ipTreeProvider";
 import { isMissing, isProjectUri, workspaceRoot, writeTextAtomically } from "./projectPaths";
-import { RpcClient, RpcError } from "./rpcClient";
+import { RpcClient, RpcError, resolvePython } from "./rpcClient";
 import type {
   CanvasState, CanvasTheme, DiagramFormat, FileKind, HierarchyContext, HierarchyNode, HostMessage, InspectHierarchyResponse,
   Language, MutationResponse, ProjectResult, RpcMethods, ThemeSetting, VerilatorResult, WidthMismatchResult, WorkspaceScanResult,
@@ -45,6 +45,9 @@ const rpcProjectTimeout = 120_000;
 const tableFilters = { CSV: ["csv"], YAML: ["yaml", "yml"], JSON: ["json"] };
 const sameUri = (a: vscode.Uri, b: vscode.Uri) => a.toString() === b.toString();
 const openDocument = (uri: vscode.Uri) => vscode.workspace.textDocuments.find((document) => sameUri(document.uri, uri));
+const isMethodNotFound = (error: unknown): boolean =>
+  (error instanceof RpcError && (error.code === -32601 || /method not found/i.test(error.message)))
+  || (error instanceof Error && /method not found/i.test(error.message));
 
 export class CanvasPanel implements vscode.Disposable {
   private readonly view: CanvasView;
@@ -183,8 +186,31 @@ export class CanvasPanel implements vscode.Disposable {
         log: (message) => this.output.append(message),
       });
       this.clients.set(key, rpc);
+      void this.probeBackend(rpc, root, projectDirectory, pythonPath);
     }
     return rpc;
+  }
+
+  private async probeBackend(rpc: RpcClient, cwd: string, projectDirectory: string, pythonPath?: string): Promise<void> {
+    try {
+      const launch = await resolvePython(cwd, pythonPath, process.env, projectDirectory);
+      const command = [launch.executable, ...launch.args].join(" ");
+      this.output.appendLine(`[SoC Composer] Backend Python: ${command}`);
+      const info = await rpc.request("ping", undefined);
+      const methods = Array.isArray(info.methods) ? info.methods : [];
+      this.output.appendLine(
+        `[SoC Composer] Backend ready: rtl_studio ${info.version} (pyslang ${info.pyslang}, verilator ${info.verilator || "unavailable"}, ${methods.length} methods)`,
+      );
+      if (methods.length === 0 || !methods.includes("project.clearLayout") || !methods.includes("project.saveLayout")) {
+        this.output.appendLine(
+          "[SoC Composer] Backend Python environment is outdated; reload window or point socComposer.pythonPath to soc-composer/.venv/bin/python",
+        );
+      }
+    } catch (error) {
+      if (!this.disposed) {
+        this.output.appendLine(`[SoC Composer] Backend startup probe: ${errorMessage(error)}`);
+      }
+    }
   }
 
   scan(root: string): Promise<WorkspaceScanResult> {
@@ -373,9 +399,20 @@ export class CanvasPanel implements vscode.Disposable {
       const previous = this.snapshot(project);
       if (layoutOnly) this.checkSpecEditable(project);
       else this.checkEditable(project, this.requireState(project));
-      const result: MutationResponse | WidthMismatchResult = await project.rpc.request(method, {
-        ...params, filePath: project.uri.fsPath, text: previous.yamlText, bundleBuses: this.bundleBuses,
-      } as RpcMethods[M]["params"]);
+      let result: MutationResponse | WidthMismatchResult;
+      try {
+        result = await project.rpc.request(method, {
+          ...params, filePath: project.uri.fsPath, text: previous.yamlText, bundleBuses: this.bundleBuses,
+        } as RpcMethods[M]["params"]);
+      } catch (error) {
+        if (layoutOnly && isMethodNotFound(error)) {
+          this.output.appendLine(
+            `[SoC Composer] ${method} failed with Method not found. Backend Python environment is outdated; reload window or point socComposer.pythonPath to soc-composer/.venv/bin/python`,
+          );
+          return;
+        }
+        throw error;
+      }
       if (!("state" in result)) {
         const { needsWidthMapping, ...prompt } = result;
         this.view.post({ type: "widthMismatch", prompt: { ...prompt, screenX: 0, screenY: 0 } });

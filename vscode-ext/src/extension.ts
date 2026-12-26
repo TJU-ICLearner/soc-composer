@@ -85,18 +85,39 @@ export function activate(context: vscode.ExtensionContext): void {
     return project;
   };
 
-  const importIp = async (filelist?: unknown) => {
-    const file = asFileUri(filelist);
+  const importIp = async (clicked?: unknown, selected?: unknown) => {
+    const picked: vscode.Uri[] = [];
+    if (Array.isArray(selected)) {
+      for (const item of selected) {
+        const uri = asFileUri(item);
+        if (uri) picked.push(uri);
+      }
+    }
+    const single = asFileUri(clicked);
+    if (!picked.length && single) {
+      picked.push(single);
+    }
     const directory = canvas.projectPath ? dirname(canvas.projectPath) : workspaceRoot();
-    const files = file ? [file] : await vscode.window.showOpenDialog({
-      title: "Import IP Filelist or RTL",
-      canSelectMany: false,
-      filters: { "IP Filelist or RTL": ["f", "v", "sv"] },
+    const rawFiles = picked.length ? picked : await vscode.window.showOpenDialog({
+      title: "Import IP Filelists & RTL Files (Multi-Select)",
+      canSelectMany: true,
+      filters: {
+        "IP Filelists & RTL (*.f, *.v, *.sv)": ["f", "v", "sv"],
+        "Filelist (*.f)": ["f"],
+        "Verilog / SystemVerilog (*.v, *.sv)": ["v", "sv"],
+      },
       defaultUri: directory ? vscode.Uri.file(directory) : undefined,
     });
-    const sourcePath = files?.[0]?.fsPath;
-    if (typeof sourcePath === "string" && sourcePath.length > 0 && await openCanvas()) {
-      await canvas.mutate("project.addIp", { sourcePath });
+    const paths = Array.from(new Set(
+      (rawFiles ?? []).map((uri) => asFileUri(uri)?.fsPath).filter((path): path is string => Boolean(path)),
+    ));
+    if (!paths.length || !await openCanvas()) {
+      return;
+    }
+    if (paths.length === 1) {
+      await canvas.mutate("project.addIp", { sourcePath: paths[0], autoInstantiate: true });
+    } else {
+      await canvas.mutate("project.addIp", { sourcePaths: paths, autoInstantiate: true });
     }
   };
 
@@ -142,6 +163,7 @@ export function activate(context: vscode.ExtensionContext): void {
 
   register("socComposer.openCanvas", openCanvas);
   register("socComposer.importIpFilelist", importIp);
+  register("socComposer.importSelectedFiles", importIp);
   register("socComposer.switchProject", switchProject);
   register("socComposer.refreshTree", async () => {
     await refreshWorkspace(true);
