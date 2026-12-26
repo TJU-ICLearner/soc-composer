@@ -41,11 +41,46 @@ function fallbackLayout(nodes: CanvasNode[], open: OpenGroups): CanvasLayout {
 
 const elk = new ELK();
 
+function preservePositions(layout: CanvasLayout, nodes: CanvasNode[], edges: CanvasEdge[], open: OpenGroups,
+  saved: CanvasLayout['positions']): CanvasLayout {
+  const fixed = nodes.filter(({ id }) => Number.isFinite(saved[id]?.x) && Number.isFinite(saved[id]?.y));
+  if (!fixed.length) return layout;
+  const positions = { ...layout.positions };
+  const moved = new Set<string>();
+  const boxes: { left: number; right: number; top: number; bottom: number }[] = [];
+  const fixedIds = new Set(fixed.map(({ id }) => id));
+  for (const node of [...fixed, ...nodes.filter(({ id }) => !fixedIds.has(id))]) {
+    const original = layout.positions[node.id];
+    const point = fixedIds.has(node.id) ? saved[node.id] : original;
+    if (!point) continue;
+    const { width, height, stubClearance } = nodeGeometry(node, open);
+    const left = point.x - stubClearance.left;
+    const right = point.x + width + stubClearance.right;
+    let y = point.y;
+    if (!fixedIds.has(node.id)) {
+      const neighbors = boxes.filter((box) => left < box.right + NODE_GAP && right + NODE_GAP > box.left)
+        .sort((a, b) => a.top - b.top);
+      for (const box of neighbors) {
+        if (y < box.bottom + NODE_GAP && y + height + NODE_GAP > box.top) y = box.bottom + NODE_GAP;
+      }
+    }
+    boxes.push({ left, right, top: y, bottom: y + height });
+    positions[node.id] = { x: point.x, y };
+    if (original?.x !== point.x || original?.y !== y) moved.add(node.id);
+  }
+  const routes = { ...layout.routes };
+  for (const edge of edges) {
+    if (moved.has(edge.sourceNode) || moved.has(edge.targetNode)) delete routes[edge.id];
+  }
+  return { positions, routes };
+}
+
 export async function layoutCanvas(
   nodes: CanvasNode[],
   edges: CanvasEdge[],
   open: OpenGroups = new Set(),
   engine: Pick<typeof elk, 'layout'> = elk,
+  saved: CanvasLayout['positions'] = {},
 ): Promise<CanvasLayout> {
   try {
     const portInsets = new Map<string, number>();
@@ -121,8 +156,8 @@ export async function layoutCanvas(
       }
       return [[edge.id, path]];
     }) ?? []);
-    return { positions, routes };
+    return preservePositions({ positions, routes }, nodes, edges, open, saved);
   } catch {
-    return fallbackLayout(nodes, open);
+    return preservePositions(fallbackLayout(nodes, open), nodes, edges, open, saved);
   }
 }

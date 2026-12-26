@@ -122,6 +122,8 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--cyan); outl
 .canvas-toolbar button[data-result='pass'], .canvas-toolbar button[data-result='pass'] > span { color: var(--green); }
 .canvas-toolbar button[data-result='fail'], .canvas-toolbar button[data-result='fail'] > span { color: var(--red); }
 .toolbar-utilities { display: flex; align-items: center; gap: 1px; margin-left: 4px; padding-left: 4px; border-left: 1px solid var(--border); }
+.canvas-toolbar .icon-tool { width: 30px; padding-inline: 0; }
+.canvas-toolbar .icon-tool > span { margin: 0; }
 .canvas-toolbar .yaml-button > span { font: 600 11px var(--mono); }
 .canvas-toolbar .theme-toggle, .canvas-toolbar .language-toggle { display: flex; align-items: center; gap: 4px; }
 .canvas-toolbar :is(.theme-toggle, .language-toggle) > span { margin: 0; color: var(--faint); }
@@ -131,6 +133,11 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--cyan); outl
   padding: 4px 9px; border-radius: 30px; font: 600 11px var(--mono); color: var(--cyan);
   border-color: color-mix(in srgb, var(--cyan) 37%, var(--border));
 }
+.trace-chip {
+  pointer-events: auto; padding: 4px 10px; border-radius: 20px; font-size: 11px; font-weight: 600;
+  color: var(--cyan); background: var(--surface); border: 1px solid var(--cyan);
+}
+.trace-chip:hover { background: var(--surface-raised); }
 
 .signal-legend { grid-column: -2; grid-row: 1; position: relative; z-index: 20; min-width: 0; pointer-events: auto; padding: 6px; }
 .signal-legend-header { display: flex; align-items: center; gap: 5px; padding: 0 2px 0 6px; }
@@ -216,8 +223,8 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--cyan); outl
 .ip-heading-text strong { font-size: 14px; letter-spacing: 0.02em; }
 .ip-module { font: 11px var(--mono); color: var(--muted); }
 .ip-params { font: 10px/1.2 var(--mono); color: var(--faint); }
-.rtl-link { padding: 1px 3px; border: 0; border-radius: 4px; background: transparent; color: var(--faint); }
-.rtl-link:hover, .ip-heading:hover .ip-heading-text strong { color: var(--cyan); }
+:is(.rtl-link, .ip-edit) { flex: 0 0 auto; padding: 1px 3px; border: 0; border-radius: 4px; background: transparent; color: var(--faint); }
+:is(.rtl-link, .ip-edit):hover, .ip-heading:hover .ip-heading-text strong { color: var(--cyan); }
 .ip-enter {
   flex: 0 0 auto; border: 1px solid var(--ip-accent-border); border-radius: 6px; padding: 4px 5px;
   background: var(--ip-accent-bg); color: var(--ip-accent); font-size: 10px; font-weight: 700; white-space: nowrap;
@@ -279,6 +286,7 @@ button.port-stub:hover { border-color: currentColor; }
 .promote-pin[data-direction='INOUT'] { color: var(--inout-ink); background: color-mix(in srgb, var(--inout-rail) 11%, var(--surface)); }
 .tie-pin { color: var(--green); background: color-mix(in srgb, var(--green) 10%, var(--surface)); }
 .float-pin { color: var(--amber); background: color-mix(in srgb, var(--amber) 10%, var(--surface)); }
+.pin-action.concat-pin { padding-inline: 3px; color: var(--cyan); font-family: var(--mono); }
 .pin-row:hover .pin-action, .pin-row:focus-within .pin-action { opacity: 1; pointer-events: auto; }
 .pin-action:hover { box-shadow: inset 0 0 0 1px currentColor; }
 .ip-card .react-flow__handle { width: 10px; height: 10px; background: var(--surface); border: 1.6px solid var(--protocol, var(--muted)); }
@@ -344,6 +352,15 @@ button.port-stub:hover { border-color: currentColor; }
 .boundary-actions button { width: 18px; height: 20px; padding: 0; border: 0; border-radius: 4px; background: transparent; }
 .boundary-actions button:hover { background: var(--surface); }
 .boundary-actions button:last-child:hover { color: var(--red); }
+.boundary-actions .concat-pin { color: var(--cyan); font: 700 11px var(--mono); }
+:is(.ip-card, .boundary-rail)[data-highlighted='true'] { outline: 2px solid var(--cyan); outline-offset: 2px; }
+:is(.pin-row, .group-row, .boundary-row)[data-highlighted='true'] {
+  background: color-mix(in srgb, var(--cyan) 16%, var(--surface));
+  box-shadow: inset 2px 0 var(--cyan);
+}
+:is(.pin-row, .group-row, .boundary-row)[data-highlighted='true'] .react-flow__handle {
+  background: var(--cyan); border-color: var(--cyan);
+}
 .boundary-rename { flex: 1; min-width: 0; }
 .boundary-rename input {
   width: 100%; height: 23px; padding: 0 8px; border: 1px solid var(--rail-color); border-radius: 4px;
@@ -390,12 +407,16 @@ button.port-stub:hover { border-color: currentColor; }
   border-color: currentColor; background: color-mix(in srgb, var(--amber) 10%, var(--surface)); opacity: 1;
 }
 
-.edge-menu {
-  position: absolute; z-index: 7; border: 1px solid var(--border); border-radius: 12px; background: var(--surface);
-  box-shadow: var(--popover-shadow);
+.edge-invert { color: var(--signal-color); font: 800 13px/0.8 var(--mono); }
+.canvas-area .react-flow__minimap {
+  --minimap-node: color-mix(in srgb, var(--ip-accent) 55%, var(--surface));
+  --xy-minimap-background-color: var(--surface);
+  --xy-minimap-mask-background-color: color-mix(in srgb, var(--canvas-bg) 72%, transparent);
+  --xy-minimap-mask-stroke-color: var(--cyan);
+  --xy-minimap-mask-stroke-width: 1px;
+  border: 1px solid var(--border); border-radius: 10px; overflow: hidden; box-shadow: var(--toolbar-shadow);
+  width: min(164px, 36cqw); height: 104px;
 }
-.edge-menu { width: 120px; padding: 9px 12px; text-align: left; font-size: 12px; color: var(--red); }
-.edge-menu:hover { background: var(--surface-raised); }
 .mapping-popover, .tie-popover, .smart-connect-banner {
   position: absolute; border: 1px solid var(--border); border-radius: 12px;
   background: var(--toolbar-bg); backdrop-filter: blur(14px); box-shadow: var(--popover-shadow);
@@ -469,7 +490,7 @@ button.port-stub:hover { border-color: currentColor; }
 }
 
 @media (hover: none) {
-  .promote-pin, .boundary-actions { opacity: 1; pointer-events: auto; }
+  .pin-action.concat-pin, .promote-pin, .boundary-actions { opacity: 1; pointer-events: auto; }
 }
 
 @media (prefers-reduced-motion: reduce) {

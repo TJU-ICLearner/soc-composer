@@ -77,6 +77,38 @@ it('shows Enter only for hierarchical IPs and drills down from the button or the
   expect(post).toHaveBeenCalledTimes(2);
 });
 
+it('offers localized instance and concat actions only for eligible editable rows and traces Alt-clicks', () => {
+  const card = acceptanceNodes().find((node) => node.id === 'u_apb')!;
+  const group = card.busGroups[1];
+  const [address, write, writeData] = group.pins;
+  writeData.connected = true;
+  const onEditInstance = vi.fn();
+  const onConcat = vi.fn();
+  const onTracePin = vi.fn();
+  const onReveal = vi.fn();
+  const props: NodeProps<IpFlowNode> = {
+    id: card.id, type: 'ipNode', selected: false, dragging: false, zIndex: 0, selectable: false, deletable: false,
+    draggable: true, isConnectable: true, positionAbsoluteX: 0, positionAbsoluteY: 0,
+    data: { card, open: new Set([groupKey(card, group)]), synced: new Set(), language: 'zh', onEditInstance, onConcat, onTracePin,
+      onReveal, onPromote: vi.fn(), onToggle: vi.fn(), onRevealRtl: vi.fn(), onEditTieOff: vi.fn(), onSetFloating: vi.fn() },
+  };
+  const { container, rerender } = render(<ReactFlowProvider><IpNode {...props} /></ReactFlowProvider>);
+  fireEvent.click(screen.getByRole('button', { name: '编辑实例' }), { clientX: 96, clientY: 42 });
+  expect(onEditInstance).toHaveBeenCalledWith(card, 96, 42);
+  const findRow = (name: string) => screen.getByRole('button', { name: new RegExp(`^IN ${name}\\b`) }).closest<HTMLElement>('.pin-row')!;
+  fireEvent.click(within(findRow(address.portName)).getByRole('button', { name: '拼接' }));
+  expect(onConcat).toHaveBeenCalledWith(address);
+  expect(within(findRow(write.portName)).queryByRole('button', { name: '拼接' })).toBeNull();
+  expect(within(findRow(writeData.portName)).queryByRole('button', { name: '拼接' })).toBeNull();
+  fireEvent.click(container.querySelector(`[data-handleid="${address.endpoint}"]`)!, { altKey: true });
+  expect(onTracePin).toHaveBeenCalledWith(address.endpoint);
+  expect(onReveal).not.toHaveBeenCalled();
+
+  rerender(<ReactFlowProvider><IpNode {...props} data={{ ...props.data, readOnly: true }} /></ReactFlowProvider>);
+  expect(screen.queryByRole('button', { name: '编辑实例' })).toBeNull();
+  expect(screen.queryByRole('button', { name: '拼接' })).toBeNull();
+});
+
 it('renders Tie and NC stubs at their sockets and keeps quick actions on editable rows', () => {
   const card = acceptanceNodes().find((node) => node.id === 'u_fifo')!;
   const group = card.busGroups.find((candidate) => candidate.label === 'FIFO_IF')!;

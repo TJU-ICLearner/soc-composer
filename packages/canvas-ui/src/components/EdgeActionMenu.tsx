@@ -40,7 +40,7 @@ function EdgeActions({ wire, language, readOnly, x, y, tracing, onRenameNet, onD
   const copy = labels[language];
   const kind = inferSignalKind(wire, wire.isBus ? wire.label.split(' · ')[0] : '');
   const name = (wire.isBus ? wire.label : wire.netName) || wire.label || wire.id;
-  const canRename = !readOnly && !wire.isBus;
+  const canRename = !readOnly && !wire.isBus && Boolean(wire.netId);
   const editing = canRename && draft !== undefined;
   const valid = draft !== undefined && /^[a-zA-Z_][a-zA-Z0-9_$]*$/.test(draft);
   const [connId] = wire.connIds;

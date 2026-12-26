@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react';
 import { busToggleLabel, strings } from '../i18n';
-import type { FileKind, Language, Theme, VerilatorResult } from '../types';
+import type { DiagramFormat, FileKind, Language, Theme, VerilatorResult } from '../types';
 
 interface Props {
   language: Language;
@@ -12,6 +12,12 @@ interface Props {
   onSmartConnect?: () => void;
   onFold: () => void;
   onLayout: () => void;
+  searchOpen: boolean;
+  minimapOpen: boolean;
+  canExport: boolean;
+  onSearch: () => void;
+  onMinimap: () => void;
+  onExport: (format: DiagramFormat) => void;
   onVerilator?: () => void;
   onLanguage: (language: Language) => void;
   onTheme: (theme: Theme) => void;
@@ -39,6 +45,14 @@ export function TopToolbar(props: Props) {
             <span aria-hidden="true">{result ? '▷' : '▶'}</span> {running ? copy.verilatorRunning : verilator}
           </button>}
           <div className="toolbar-utilities">
+            <button type="button" className="icon-tool" title={copy.search} aria-label={copy.search}
+              aria-pressed={props.searchOpen} onClick={props.onSearch}><span aria-hidden="true">🔍</span></button>
+            <button type="button" className="icon-tool" title={copy.minimap} aria-label={copy.minimap}
+              aria-pressed={props.minimapOpen} onClick={props.onMinimap}><span aria-hidden="true">🗺</span></button>
+            <button type="button" title={copy.exportSvg} aria-label={copy.exportSvg} disabled={!props.canExport}
+              onClick={() => props.onExport('svg')}><span aria-hidden="true">⬇</span> SVG</button>
+            <button type="button" title={copy.exportPng} aria-label={copy.exportPng} disabled={!props.canExport}
+              onClick={() => props.onExport('png')}>PNG</button>
             {props.onOpenYaml && <button type="button" className="yaml-button" onClick={props.onOpenYaml} title={copy.openYaml} aria-label={copy.openYaml}>
               <span aria-hidden="true">{'</>'}</span> YAML
             </button>}

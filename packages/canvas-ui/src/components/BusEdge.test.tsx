@@ -78,3 +78,23 @@ it('edits mismatched mapping badges with the click coordinates and preserves sta
     expect(screen.getByText(wire.mappingLabel).tagName).toBe('SPAN');
   }
 });
+
+it('adds an inversion badge while tracing controls opacity independently of the legend', () => {
+  const wire = { ...acceptanceEdges()[0], invert: true, mappingLabel: '~' };
+  const props: EdgeProps<BusFlowEdge> = {
+    id: wire.id, source: wire.sourceNode, target: wire.targetNode,
+    sourceX: 0, sourceY: 0, targetX: 100, targetY: 0,
+    sourcePosition: Position.Right, targetPosition: Position.Left,
+    data: { wire, protocol: '', active: false, markerPrefix: 'test', traced: false, activeSignalFilter: 'clock', language: 'zh' },
+  };
+  const { container, rerender } = render(<svg><BusEdge {...props} /></svg>);
+  expect(screen.getByRole('img', { name: '反相信号' }).textContent).toBe('~');
+  expect(container.ownerDocument.querySelector('.edge-badge')?.textContent).toBe('~');
+  const path = () => container.querySelector('.bus-edge');
+  expect(path()?.classList.contains('dimmed')).toBe(true);
+  expect(screen.getByRole('img', { name: '反相信号' }).closest('.edge-badge.dimmed')).toBeTruthy();
+  expect(path()?.getAttribute('stroke-dasharray')).toBeNull();
+  rerender(<svg><BusEdge {...props} data={{ ...props.data!, traced: true, activeSignalFilter: 'reset' }} /></svg>);
+  expect(path()?.classList.contains('filtered-match')).toBe(true);
+  expect(path()?.classList.contains('dimmed')).toBe(false);
+});

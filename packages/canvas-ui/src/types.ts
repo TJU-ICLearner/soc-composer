@@ -1,6 +1,7 @@
 export type Language = 'en' | 'zh';
 export type Theme = 'light' | 'dark';
 export type FileKind = 'yaml' | 'verilog';
+export type DiagramFormat = 'svg' | 'png';
 export type SignalKind = 'clock' | 'reset' | 'bus_ctrl' | 'bus_data' | 'irq' | 'inout' | 'signal';
 
 export interface PinPort {
@@ -55,6 +56,9 @@ export interface CanvasNodeData extends Record<string, unknown> {
   synced: ReadonlySet<string>;
   language: Language;
   readOnly?: boolean;
+  highlighted?: ReadonlySet<string>;
+  onTracePin?: (endpoint: string) => void;
+  onConcat?: (pin: PinPort) => void;
   onToggle: (key: string, nodeId: string) => void;
   onReveal: (source: SourceLines) => void;
 }
@@ -75,8 +79,9 @@ export interface CanvasEdge {
   label: string;
   signals: string[];
   connIds: string[];
-  members?: Pick<CanvasEdge, 'yamlLine' | 'verilogLine' | 'widthMapping' | 'mappingLabel' |
-    'sourceWidth' | 'targetWidth' | 'mappingMsb' | 'mappingLsb' | 'mappingCustom' | 'allowedMappings'>[];
+  members?: (Pick<CanvasEdge, 'yamlLine' | 'verilogLine' | 'widthMapping' | 'mappingLabel' |
+    'sourceWidth' | 'targetWidth' | 'mappingMsb' | 'mappingLsb' | 'mappingCustom' | 'allowedMappings' | 'invert'> &
+    Partial<Pick<CanvasEdge, 'netId' | 'netName'>>)[];
   widthMapping: string;
   mappingLabel: string;
   sourceWidth?: number | null;
@@ -85,6 +90,7 @@ export interface CanvasEdge {
   mappingLsb?: number | null;
   mappingCustom?: string;
   allowedMappings?: string[];
+  invert?: boolean;
   isInout: boolean;
   isStale: boolean;
   hasError: boolean;
@@ -128,6 +134,7 @@ export interface CanvasState {
   hierarchyContext?: HierarchyContext;
   nodes: CanvasNode[];
   edges: CanvasEdge[];
+  savedPositions?: Record<string, { x: number; y: number }>;
   drcFindings: DrcFinding[];
   lineIndex: { yaml: Record<string, string[]>; verilog: Record<string, string[]> };
 }
@@ -253,7 +260,19 @@ export type HostMessage =
   | { type: 'promoteSubProject' }
   | { type: 'promoteToTop'; endpoint: string; portName?: string }
   | { type: 'renameTopPort'; oldName: string; newName: string }
-  | { type: 'removeTopPort'; portName: string };
+  | { type: 'removeTopPort'; portName: string }
+  | { type: 'updateInstance'; instanceName: string; newName?: string; params?: Record<string, string> }
+  | { type: 'removeInstance'; instanceName: string }
+  | { type: 'duplicateInstance'; instanceName: string; newName?: string }
+  | { type: 'renameNet'; netId: string; newName: string }
+  | { type: 'saveLayout'; positions: NonNullable<CanvasState['savedPositions']> }
+  | { type: 'clearLayout' }
+  | { type: 'connectBus'; sourceGroup: string; targetGroup: string; replaceExisting?: boolean }
+  | { type: 'toggleInvert'; connId: string; invert: boolean }
+  | { type: 'setConcat'; target: string; sources: string[] }
+  | { type: 'exportDiagram'; format: DiagramFormat; content: string; suggestedName?: string }
+  | { type: 'undo' }
+  | { type: 'redo' };
 
 export type VerilatorResult = { type: 'verilatorResult'; passed: boolean; walltimeMs?: number; message: string };
 
@@ -264,4 +283,6 @@ export type CanvasMessage =
   | { type: 'smartConnectResult'; applied: number; skipped: number; widthMismatches: SmartConnectMismatch[] }
   | VerilatorResult
   | { type: 'languageChanged'; language: Language }
-  | { type: 'themeChanged'; theme: Theme };
+  | { type: 'themeChanged'; theme: Theme }
+  | { type: 'requestExportDiagram'; format: DiagramFormat }
+  | { type: 'openSearch' };

@@ -2,6 +2,9 @@ import type { FileKind, Language, SignalKind } from './types';
 
 const en = {
   smartConnect: 'Smart Connect', foldBuses: 'Fold Buses', autoLayout: 'Auto Layout',
+  search: 'Search (⌘F / Ctrl+F)', searchPlaceholder: 'Search IP, port, or net…', searchEmpty: 'No matches',
+  minimap: 'Minimap', exportSvg: 'Export SVG', exportPng: 'Export PNG (2×)', exportFailed: 'Diagram export failed.',
+  editInstance: 'Edit Instance', concat: 'Concat', inverted: 'Inverted signal', clearTrace: 'Clear Trace',
   verilatorRunning: 'Verilator running…',
   syncedLine: (fileKind: FileKind, line: number) => `Synced · ${fileKind === 'verilog' ? 'Wrapper' : 'YAML'} Line ${line}`,
   widthMapping: 'Width Mapping', padBits: 'Pad Bits', applyMapping: 'Apply & Sync Code',
@@ -36,6 +39,9 @@ const en = {
 
 const zh: typeof en = {
   smartConnect: '智能连线', foldBuses: '折叠总线', autoLayout: '自动排版',
+  search: '搜索 (⌘F / Ctrl+F)', searchPlaceholder: '搜索 IP、端口或信号名…', searchEmpty: '未找到匹配项',
+  minimap: '缩略图', exportSvg: '导出 SVG', exportPng: '导出 PNG (2×)', exportFailed: '导出原理图失败。',
+  editInstance: '编辑实例', concat: '拼接', inverted: '反相信号', clearTrace: '清除追踪',
   verilatorRunning: '正在运行 Verilator…', syncedLine: (fileKind, line) => `已同步 · ${fileKind === 'verilog' ? 'RTL' : 'YAML'} 第 ${line} 行`,
   widthMapping: '位宽映射', padBits: '填充位', applyMapping: '应用并同步代码',
   editMapping: '点击修改位宽映射', mapWidth: '配置位宽',

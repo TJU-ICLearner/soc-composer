@@ -10,6 +10,7 @@ export type BusFlowEdge = Edge<{
   active: boolean;
   route?: Point[];
   activeSignalFilter?: SignalKind | null;
+  traced?: boolean;
   markerPrefix: string;
   language?: Language;
   readOnly?: boolean;
@@ -69,31 +70,36 @@ function routedPath(points: Point[]) {
 export function BusEdge(props: EdgeProps<BusFlowEdge>) {
   const { data, selected } = props;
   if (!data) return null;
-  const { wire, active, route, protocol, activeSignalFilter, markerPrefix, onEditMapping } = data;
+  const { wire, active, route, protocol, activeSignalFilter, traced, markerPrefix, onEditMapping } = data;
   const [path, labelX, labelY] = route && route.length > 1
     ? routedPath(route)
     : getSmoothStepPath({ ...props, borderRadius: 8, offset: 22 });
   const kind = inferSignalKind(wire, protocol);
   const health = wire.hasError ? 'error' : wire.hasWarning || wire.isStale ? 'warning' : '';
-  const filterClass = activeSignalFilter ? activeSignalFilter === kind ? 'filtered-match' : 'dimmed' : '';
-  const label = wire.mappingLabel || (wire.isBus ? wire.label : '');
-  const editable = wire.mappingLabel && !wire.isBus && !data.readOnly && onEditMapping && wire.allowedMappings?.length &&
+  const filterClass = traced !== undefined ? traced ? 'filtered-match' : 'dimmed' :
+    activeSignalFilter ? activeSignalFilter === kind ? 'filtered-match' : 'dimmed' : '';
+  const mappingLabel = wire.invert ? wire.mappingLabel.replace(/^~\s*/, '') : wire.mappingLabel;
+  const label = mappingLabel || (wire.isBus ? wire.label : '');
+  const editable = mappingLabel && !wire.isBus && !data.readOnly && onEditMapping && wire.allowedMappings?.length &&
     wire.sourceWidth != null && wire.targetWidth != null && wire.sourceWidth !== wire.targetWidth;
   const badge = {
     'data-health': health || undefined,
-    'data-mapping': Boolean(wire.mappingLabel),
+    'data-mapping': Boolean(mappingLabel),
     style: { transform: `translate(-50%, -50%) translate(${labelX}px, ${labelY}px)` },
   };
   const colorClass = [`signal-${kind}`, filterClass].filter(Boolean).join(' ');
+  const inverted = strings(data.language ?? 'en').inverted;
+  const content = <>{wire.invert && <span className="edge-invert" role="img" aria-label={inverted} title={inverted}>~</span>}
+    {label && wire.invert ? ` ${label}` : label}</>;
   return (
     <>
       <BaseEdge id={props.id} path={path} interactionWidth={18} {...signalMarkerProps(kind, markerPrefix)}
         className={['bus-edge', `signal-${kind}`, health, filterClass, (active || selected) && 'active'].filter(Boolean).join(' ')} />
-      {label && <EdgeLabelRenderer>
+      {(label || wire.invert) && <EdgeLabelRenderer>
         {editable ? <button type="button" className={`edge-badge mapping-editable nodrag nopan ${colorClass}`} {...badge}
           title={strings(data.language ?? 'en').editMapping}
-          onClick={(event) => { event.stopPropagation(); onEditMapping(wire, event.clientX, event.clientY); }}>{label}</button> :
-          <span className={`edge-badge ${colorClass}`} {...badge}>{label}</span>}
+          onClick={(event) => { event.stopPropagation(); onEditMapping(wire, event.clientX, event.clientY); }}>{content}</button> :
+          <span className={`edge-badge ${colorClass}`} {...badge}>{content}</span>}
       </EdgeLabelRenderer>}
     </>
   );

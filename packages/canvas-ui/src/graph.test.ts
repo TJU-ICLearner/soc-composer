@@ -36,6 +36,7 @@ it('preserves explicit types and classifies legacy fixtures, including a folded 
   const open = new Set<string>();
   const expanded = expandBundles(state, [legacyBundle], open);
   expect(expanded.map((edge) => edge.signalKind)).toEqual(['clock', 'reset']);
+  expect(expanded.map((edge) => edge.netId)).toEqual([clock.netId, '']);
   const edges = classifyEdges(state.nodes, visibleEdges(state.nodes, state.edges, open));
   expect(new Set(edges.map((edge) => edge.signalKind))).toEqual(new Set(['clock', 'reset', 'bus_ctrl', 'bus_data', 'irq', 'inout', 'signal']));
 });

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { acceptanceEdges, acceptanceState } from '../preview/fixture';
 import { layoutCanvas } from './elkLayout';
-import { BOUNDARY_HEADER_HEIGHT, groupKey, HEADER_HEIGHT, nodeGeometry, PORT_STUB_LENGTH, PORT_STUB_WIDTH, visibleEdges } from './geometry';
+import { BOUNDARY_HEADER_HEIGHT, groupKey, HEADER_HEIGHT, NODE_GAP, nodeGeometry, PORT_STUB_LENGTH, PORT_STUB_WIDTH, visibleEdges } from './geometry';
 
 const { state } = acceptanceState(acceptanceEdges(), true);
 const open = new Set<string>();
@@ -41,6 +41,21 @@ describe('ELK canvas layout', () => {
     expect(first.positions.top_inputs.x).toBeLessThan(first.positions.u_apb.x);
     expect(first.positions.u_apb.x).toBeLessThan(first.positions.top_outputs.x);
     expect(first.routes).toEqual({});
+  });
+
+  it('places unsaved cards clear of saved card positions and refreshes routes attached to the moved cards', async () => {
+    const wire = edges.find((edge) => edge.sourceNode === 'u_clk_gen' && edge.targetNode === 'u_rst_ctrl')!;
+    const nodes = state.nodes.filter((node) => node.id === wire.sourceNode || node.id === wire.targetNode);
+    const driver = nodes.find((node) => node.id === wire.sourceNode)!;
+    const baseline = await layoutCanvas(nodes, [wire], open);
+    const saved = { [driver.id]: baseline.positions[wire.targetNode] };
+    const combined = await layoutCanvas(nodes, [wire], open, undefined, saved);
+    expect(combined.positions[driver.id]).toEqual(saved[driver.id]);
+    expect(combined.positions[wire.targetNode].y).toBeGreaterThanOrEqual(
+      saved[driver.id].y + nodeGeometry(driver, open).height + NODE_GAP,
+    );
+    expect(baseline.routes[wire.id]).toBeDefined();
+    expect(combined.routes[wire.id]).toBeUndefined();
   });
 
   it('reserves room for visible stubs and keeps routes anchored to the physical sockets', async () => {
