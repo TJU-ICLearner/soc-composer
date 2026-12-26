@@ -11,7 +11,7 @@ import os
 import re
 import sys
 import tempfile
-from collections import defaultdict
+from copy import copy
 from dataclasses import dataclass
 from importlib.metadata import version
 from pathlib import Path
@@ -19,10 +19,11 @@ from time import perf_counter
 
 from rtl_studio import __version__
 from rtl_studio.checker.drc import DrcChecker
-from rtl_studio.core.connection_engine import ConnectionValidationError
-from rtl_studio.core.models import PortDirection, WidthMapping, parse_endpoint_ref
+from rtl_studio.core.bus_connect import apply_bus_connection, plan_bus_connection
+from rtl_studio.core.connection_engine import ConnectionEngine, ConnectionValidationError
+from rtl_studio.core.models import NetType, PortDirection, WidthMapping, parse_endpoint_ref
 from rtl_studio.core.smart_wiring import (
-    BatchWiringPlan, ProposedConnection, allowed_width_mappings, apply_wiring_plan, plan_bus_bundle_match,
+    allowed_width_mappings, apply_wiring_plan, plan_bus_bundle_match,
     plan_clock_reset_broadcast, plan_exact_name_match,
 )
 from rtl_studio.core.table_io import export_connection_table, import_connection_table
@@ -43,7 +44,6 @@ from .yaml_spec import (
 _LOG = logging.getLogger(__name__)
 _ABSENT = object()
 _TIE_OFF_CONSTANT = re.compile(r"\d+'[bBdDhHoO][0-9a-fA-F_xXzZ?]+|'[01xzXZ]|\d+", re.ASCII)
-_BUS_PREFIX = re.compile(r"^(?:(?:m\d+|s\d*|apb|axi|sram|mem|fifo)_)+")
 
 
 class _RpcError(Exception):
@@ -291,12 +291,10 @@ def _update_instance(filePath, instanceName, text=None, newName=None, params=Non
         if newName is not None and newName != instanceName:
             project.rename_instance(instanceName, newName)
             name = newName
-            if isinstance(project, _StitchProject):
-                project.instance_packages[name] = project.instance_packages.pop(instanceName)
-                if project.saved_positions and instanceName in project.saved_positions:
-                    positions = dict(project.saved_positions)
-                    positions[name] = positions.pop(instanceName)
-                    project.saved_positions = positions
+            if isinstance(project, _StitchProject) and project.saved_positions and instanceName in project.saved_positions:
+                positions = dict(project.saved_positions)
+                positions[name] = positions.pop(instanceName)
+                project.saved_positions = positions
         if params is not None:
             project.update_instance_parameters(name, params)
 
@@ -309,12 +307,10 @@ def _remove_instance(filePath, instanceName, text=None, bundleBuses=True):
     def remove(project):
         _require_instance(project, instanceName)
         project.remove_instance(instanceName)
-        if isinstance(project, _StitchProject):
-            project.instance_packages.pop(instanceName, None)
-            if project.saved_positions and instanceName in project.saved_positions:
-                project.saved_positions = {
-                    node: position for node, position in project.saved_positions.items() if node != instanceName
-                } or None
+        if isinstance(project, _StitchProject) and project.saved_positions and instanceName in project.saved_positions:
+            project.saved_positions = {
+                node: position for node, position in project.saved_positions.items() if node != instanceName
+            } or None
 
     return _edit(filePath, text, bundleBuses, remove)
 
@@ -359,52 +355,36 @@ def _clear_layout(filePath, text=None, bundleBuses=True):
     return _edit(filePath, text, bundleBuses, clear)
 
 
-def _pins_by_stem(pins):
-    result = defaultdict(list)
-    for endpoint in pins:
-        name = parse_endpoint_ref(endpoint)[2].lower()
-        stem = _BUS_PREFIX.sub("", name).replace("_", "")
-        result[stem].append(endpoint)
-    return result
-
-
 def _connect_bus_groups(filePath, sourceGroup, targetGroup, text=None, replaceExisting=False, bundleBuses=True):
     def connect(project):
         source_pins, target_pins = resolve_bus_groups(project, sourceGroup, targetGroup)
         if source_pins == target_pins:
             raise ValueError("Choose two different bus groups")
-        source_stems, target_stems = map(_pins_by_stem, (source_pins, target_pins))
-        plan = BatchWiringPlan(replace_existing=replaceExisting)
-        engine = project.connection_engine
-        skipped = 0
-        mismatches = []
-        rule = "Bus / interface bundle"
-        for stem, sources in source_stems.items():
-            targets = target_stems.get(stem)
-            if not targets:
-                continue
-            oriented = []
-            for left, right in itertools.product(sources, targets):
-                if engine.connection_type(left, right):
-                    oriented.append((left, right))
-                elif engine.connection_type(right, left):
-                    oriented.append((right, left))
-            if len(oriented) != 1:
-                skipped += 1
-                continue
-            source, target = oriented[0]
-            src, dst = map(project.get_endpoint, (source, target))
-            if src.type_ok and dst.type_ok and src.width != dst.width:
-                mismatches.append({
-                    "source": source, "target": target, "sourceWidth": src.width, "targetWidth": dst.width,
-                    "allowedMappings": allowed_width_mappings(src, dst), "rule": rule,
-                    "reason": f"Width mismatch: {src.width} → {dst.width}",
-                })
-                skipped += 1
-            else:
-                plan.proposals.append(ProposedConnection(source, target, rule, reason="Matching bundle signal"))
-        applied, errors = apply_wiring_plan(project, plan, label="Connect bus groups")
-        return {"applied": applied, "skipped": skipped + len(errors), "widthMismatches": mismatches}
+        preview = project
+        if replaceExisting and project.tie_offs:
+            # Admit tied targets in the plan. Clear only the ties we actually replace.
+            preview = copy(project)
+            preview.tie_offs = {}
+            preview.connection_engine = ConnectionEngine(preview)
+        plan = plan_bus_connection(preview, source_pins, target_pins, replace_existing=replaceExisting)
+        with project.transaction("Connect bus groups"):
+            if replaceExisting:
+                for match in plan.matched:
+                    if match.target in project.tie_offs:
+                        project.connection_engine.clear_tie_off(match.target)
+            applied = apply_bus_connection(project, plan, replace_existing=replaceExisting)
+        mismatches = [
+            {
+                "source": match.source, "target": match.target,
+                "sourceWidth": match.source_width, "targetWidth": match.target_width,
+                "allowedMappings": match.allowed_mappings, "rule": "Bus / interface bundle",
+                "reason": f"Width mismatch: {match.source_width} → {match.target_width}",
+            }
+            for match in plan.width_mismatches
+        ]
+        unmatched = set(plan.unmatched)
+        skipped = min(len(unmatched.intersection(source_pins)), len(unmatched.intersection(target_pins)))
+        return {"applied": len(applied), "skipped": skipped + len(mismatches), "widthMismatches": mismatches}
 
     return _edit(filePath, text, bundleBuses, connect)
 
@@ -459,6 +439,37 @@ def _disconnect(filePath, text=None, connIds=None, endpoint=None, bundleBuses=Tr
                 engine.disconnect_endpoint(endpoint)
 
     return _edit(filePath, text, bundleBuses, disconnect)
+
+
+def _toggle_invert(filePath, connId, invert, text=None, bundleBuses=True):
+    if not isinstance(connId, str) or not isinstance(invert, bool):
+        raise ValueError("Expected a string connection ID and a boolean invert flag")
+
+    def toggle(project):
+        connection = project.connections.get(connId)
+        if connection is None:
+            raise ValueError(f"Unknown connection: {connId!r}")
+        if invert and project.nets[connection.net_id].net_type == NetType.INOUT:
+            raise ValueError("Inout connections cannot be inverted")
+        with project.transaction("Toggle connection inversion"):
+            connection.invert = invert
+
+    return _edit(filePath, text, bundleBuses, toggle)
+
+
+def _set_concat(filePath, target, sources, text=None, bundleBuses=True):
+    if not isinstance(target, str) or not isinstance(sources, list) or any(not isinstance(ref, str) for ref in sources):
+        raise ValueError("Expected a target endpoint and a list of source endpoints")
+
+    def bind(project):
+        engine = project.connection_engine
+        if sources:
+            prior = project.concats.get(target)
+            engine.set_concat(target, sources, comment=prior.comment if prior else "")
+        else:
+            engine.clear_concat(target)
+
+    return _edit(filePath, text, bundleBuses, bind)
 
 
 def _set_tie_off(filePath, endpoint, value, text=None, bundleBuses=True):
@@ -721,6 +732,8 @@ _METHODS = {
     "project.connectBus": _connect_bus_groups,
     "project.connect": _connect,
     "project.disconnect": _disconnect,
+    "project.toggleInvert": _toggle_invert,
+    "project.setConcat": _set_concat,
     "project.setTieOff": _set_tie_off,
     "project.setFloating": _set_floating,
     "project.promoteToTop": _promote_to_top,

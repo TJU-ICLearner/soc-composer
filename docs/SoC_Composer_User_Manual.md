@@ -66,23 +66,31 @@ The full [peripheral subsystem spec](../examples/subsys_demo/peri_subsys_top.sti
 | `inout` | `TOP:gpio_io <-> u_spi.gpio_io` | Joins bidirectional endpoints in one net with equal widths. |
 | `tie` | `u_sram.test_en = 1'b0` | Drives an instance input with a constant HDL literal. |
 
-For a mapped pin, set `mapping` on the same item as the rule. Use `msb` and `lsb` for a part select, `lsb` for a bit index, or `pad` for custom extension. Use `net` to name the internal wire.
+For a mapped pin, set `mapping` on the same item as the rule. Use `msb` and `lsb` for a part select, `lsb` for a bit index, or `pad` for custom extension. Use `net` to name the internal wire. Set `invert: true` on a directed connection to apply bitwise `~` to its mapped source expression. Omit `invert` to use the source as mapped.
 
 | Key | Shape and meaning |
 | --- | --- |
 | `float` | Sequence of instance output refs that are intentionally open. An entry creates an endpoint-scoped `FLOATING_OUTPUT` waiver with reason `Intentional NC`. The canvas shows **⊘ NC**. |
-| `concats` | Multi-source bindings. Each binding identifies a sink (`target`) and an ordered list of driver endpoints (`sources`). Source widths must add up to the sink width, with the first source occupying its most significant bits. |
-| `nets` | Derived from `connect`. A normal net has one driver and its sinks, and an inout net groups peer endpoints. To name a net in the spec, set `net` on its connection or use **Rename Net** on a wire. Instance names, top ports, and internal net names share the wrapper's HDL namespace. |
+| `concats` | Sequence of bindings with a sink endpoint (`target`), an ordered list of driver endpoints (`sources`), and an optional `comment`. Source widths must add up to the sink width, with the first source occupying its most significant bits. |
+| `connect[].net` | Net name on a connection rule. The backend derives the net graph from `connect`. A normal net has one driver and its sinks, and an inout net groups peer endpoints. Instance names, top ports, and internal net names share the wrapper's HDL namespace. |
 | `layout` | Map of canvas node IDs to finite numeric `{x, y}` positions. For example, `u_dma: {x: 480, y: 120}` under `layout` records that instance's position. The positions affect the diagram. |
 | `waivers` | Sequence of maps with `rule` and `reason`. Optional `instance` and `port` default to `*`. Use `instance: TOP` for wrapper ports. Scope the waiver to the narrowest endpoint that justifies it. |
 
-This fragment uses the subsystem demo's existing address mapping and waiver. The coordinate applies to the corresponding IP card.
+This fragment combines the subsystem demo's address mapping and waiver with an inverted input and a new two-bit IRQ output. The coordinate applies to the DMA card.
 
 ```yaml
+top_ports:
+  - {name: uart_rx, dir: INPUT, width: 1}
+  - {name: irq_pair, dir: OUTPUT, width: 2}
 connect:
   - pin: u_apb_xbar.m0_paddr -> u_dma.paddr
     mapping: EXTEND_ZERO
     net: dma_addr
+  - pin: TOP:uart_rx -> u_uart.uart_rx
+    invert: true
+concats:
+  - target: TOP:irq_pair
+    sources: [u_uart.uart_irq, u_dma.dma_irq]
 layout:
   u_dma: {x: 480, y: 120}
 waivers:

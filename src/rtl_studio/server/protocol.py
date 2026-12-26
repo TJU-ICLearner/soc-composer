@@ -278,6 +278,7 @@ class _Canvas:
         for conn in self.project.connections.values():
             self.edges_by_pin[conn.source].append(conn)
             self.edges_by_pin[conn.destination].append(conn)
+        self.concat_pins = {ref for binding in self.project.concats.values() for ref in (binding.target, *binding.sources)}
 
     def _line(self, document, *keys):
         index = self.positions[document]
@@ -314,13 +315,14 @@ class _Canvas:
                 self.handles[ref] = handle
                 self.pin_nodes[ref] = node
                 connections = self.edges_by_pin[ref]
+                connected = bool(connections) or ref in self.concat_pins
                 yaml, verilog = self._pin_positions(ref)
                 self._index("yaml", yaml, node)
                 self._index("verilog", verilog, node)
                 tie = self.project.tie_offs.get(ref, "")
                 stale = any(self._stale(conn) for conn in connections)
                 port = self.project.get_endpoint(ref)
-                floating = (not connections and port.direction == PortDirection.OUTPUT
+                floating = (not connected and port.direction == PortDirection.OUTPUT
                             and node in self.project.instances
                             and has_intentional_float_waiver(self.project, node, pin.port_name))
                 flags = _flags(self.endpoint_flags[ref])
@@ -330,7 +332,7 @@ class _Canvas:
                 kinds = [pin_kind, *(self._connection_kind(conn, bundled=bundled) for conn in connections)]
                 payloads.append({
                     "endpoint": ref, "portName": pin.port_name, "direction": pin.direction,
-                    "width": pin.width, "range": port.effective_range, "connected": bool(connections),
+                    "width": pin.width, "range": port.effective_range, "connected": connected,
                     "tieOff": tie, "isFloating": floating, "stale": stale, "yamlLine": yaml, "verilogLine": verilog,
                     "signalKind": min(kinds, key=_SIGNAL_PRIORITY.index),
                     **flags,
@@ -406,9 +408,10 @@ class _Canvas:
             if conn.destination.startswith("TOP:"):
                 target_line = self._line("verilog", "assignment:" + conn.destination[4:]) or target_line
             net_line = self._line("verilog", f"net:{net_record.net_name}") if net_record else 0
+            label = _mapping_label(conn)
             members.append({
                 "yamlLine": yaml, "verilogLine": target_line or net_line or source_line,
-                "widthMapping": str(conn.width_mapping), "mappingLabel": _mapping_label(conn),
+                "widthMapping": str(conn.width_mapping), "mappingLabel": f"~ {label}".rstrip() if conn.invert else label,
             })
             member = f"{edge}/{conn.conn_id}" if bundled else edge
             self._index("yaml", yaml, source, edge, member, target, conn.source, conn.destination)
@@ -429,6 +432,7 @@ class _Canvas:
                 "mappingMsb": first.mapping_msb, "mappingLsb": first.mapping_lsb,
                 "mappingCustom": first.mapping_custom or "",
                 "allowedMappings": allowed_width_mappings(source_port, target_port),
+                "invert": bool(first.invert),
             }
         return {
             "id": edge, "netId": first.net_id, "netName": name, "sourceNode": source, "sourceHandle": source_handle,
@@ -457,7 +461,7 @@ class _Canvas:
             kind = self._connection_kind(conn, bundled=True)
             if (bundle_buses and "::bus:" in source and "::bus:" in target and
                     not self._stale(conn) and self.project.nets.get(conn.net_id) and
-                    conn.width_mapping == WidthMapping.FULL and
+                    conn.width_mapping == WidthMapping.FULL and not conn.invert and
                     kind not in ("inout", "clock", "reset")):
                 key = (source, target)
             else:

@@ -17,7 +17,7 @@ from pyslang import ast, syntax
 from rtl_studio.checker.drc import DrcChecker, DrcReport
 from rtl_studio.core.connection_engine import ConnectionValidationError
 from rtl_studio.core.models import (
-    Connection, ConnectionStatus, IpPackage, NetType, PortDirection, ProjectSettings, Waiver, WidthMapping,
+    ConcatBinding, Connection, ConnectionStatus, IpPackage, NetType, PortDirection, ProjectSettings, Waiver, WidthMapping,
     make_inst_ref, make_top_ref, parse_endpoint_ref,
 )
 from rtl_studio.core.naming import (
@@ -428,15 +428,17 @@ def connect_bus(project, source, target, *, replace_existing=False):
     return [conn for key, conn in project.connections.items() if key not in previous]
 
 
-def _declare_connection(project, source, target, mapping, msb, lsb, pad, *, inout):
+def _declare_connection(project, source, target, mapping, msb, lsb, pad, *, inout, invert):
     """Retain declarative bindings when an existing port's width or type changes."""
     engine = project.connection_engine
     source_port = project.get_endpoint(source)
     if inout and (source_port is None or source_port.direction != PortDirection.INOUT):
         raise ValueError("An inout rule requires two inout endpoints")
-    verdict = engine.validate(source, target, mapping, msb, lsb, pad)
+    if invert and source_port is not None and source_port.direction == PortDirection.INOUT:
+        raise ValueError("Inout connections cannot be inverted")
+    verdict = engine.validate(source, target, mapping, msb, lsb, pad, invert=invert)
     if verdict.ok:
-        return engine.connect(source, target, mapping, msb, lsb, pad)
+        return engine.connect(source, target, mapping, msb, lsb, pad, invert=invert)
     if verdict.error_code not in ("WIDTH_MISMATCH", "TYPE_MISMATCH", "UNKNOWN_WIDTH", "UNRESOLVED_TYPE", "INOUT_CONFLICT"):
         raise ConnectionValidationError(verdict)
     if source_port.direction == PortDirection.INOUT:
@@ -449,7 +451,7 @@ def _declare_connection(project, source, target, mapping, msb, lsb, pad, *, inou
     conn_id = _identity("conn_", source, target)
     conn = Connection(
         conn_id, source, target, net.net_id, mapping, msb, lsb, pad, engine.connection_type(source, target),
-        ConnectionStatus.STALE, verdict.message,
+        ConnectionStatus.STALE, verdict.message, invert=invert,
     )
     project.connections[conn_id] = conn
     return conn
@@ -483,13 +485,18 @@ def _wiring(project, entry, line):
     if not isinstance(expression, str) or separator not in expression:
         raise ValueError(f"Expected {separator!r} in {kind} rule")
     source, targets = (token.strip() for token in expression.split(separator, 1))
+    invert = _boolean(entry.get("invert", False))
     if kind == "tie":
+        if invert:
+            raise ValueError("Tie-offs cannot be inverted")
         engine.set_tie_off(source, targets)
         return []
     if kind == "bus":
         connections = connect_bus(project, source, targets)
         if not connections:
             raise ValueError(f"No compatible bus signals for {expression!r}")
+        for connection in connections:
+            connection.invert = invert
     else:
         destinations = _inline(targets, line).plain() if targets.startswith("[") else [targets]
         if not destinations:
@@ -498,11 +505,31 @@ def _wiring(project, entry, line):
         msb = int(entry["msb"]) if "msb" in entry else None
         lsb = int(entry["lsb"]) if "lsb" in entry else None
         connections = [_declare_connection(project, source, target, mapping, msb, lsb, entry.get("pad", ""),
-                                            inout=kind == "inout") for target in destinations]
+                                            inout=kind == "inout", invert=invert) for target in destinations]
     if entry.get("net"):
         for net_id in dict.fromkeys(conn.net_id for conn in connections):
             rename_stitch_net(project, net_id, entry["net"], allow_port_alias=True)
     return connections
+
+
+def _declare_concat(project, row):
+    target, sources = row["target"], row["sources"]
+    comment = row.get("comment", "")
+    if (not isinstance(target, str) or not isinstance(sources, list) or
+            any(not isinstance(ref, str) for ref in sources) or not isinstance(comment, str)):
+        raise ValueError("Expected a concat target, a list of source endpoints, and an optional text comment")
+    if target in project.concats:
+        raise ValueError(f"Duplicate concatenation for {target!r}")
+    engine = project.connection_engine
+    verdict = engine.validate_concat(target, sources)
+    if verdict.ok:
+        return engine.set_concat(target, sources, comment=comment)
+    # Reopening a spec after re-elaboration should retain its width-invalid binding for DRC.
+    if verdict.error_code in ("WIDTH_MISMATCH", "UNKNOWN_WIDTH"):
+        binding = ConcatBinding(target, sources, comment)
+        project.concats[target] = binding
+        return binding
+    raise ConnectionValidationError(verdict)
 
 
 def _identity(prefix, *parts):
@@ -622,6 +649,11 @@ def _load_yaml(text, path):
                     lines[f"conn:{conn.source}->{conn.destination}"] = node.line
                 if "tie" in entry:
                     lines["tie:" + entry["tie"].split("=", 1)[0].strip()] = node.line
+            except (KeyError, TypeError, ValueError) as error:
+                raise ValueError(f"Line {node.line}: {error}") from error
+        for node in doc.sequence("concats"):
+            try:
+                _declare_concat(project, _mapping(node))
             except (KeyError, TypeError, ValueError) as error:
                 raise ValueError(f"Line {node.line}: {error}") from error
         for node in doc.sequence("waivers"):
@@ -1024,6 +1056,8 @@ def _connect_rows(project):
             row["lsb"] = conn.mapping_lsb
         if conn.mapping_custom:
             row["pad"] = conn.mapping_custom
+        if conn.invert:
+            row["invert"] = True
         name = explicit.get(conn.net_id)
         if name is not None and (name not in project.top_ports or make_top_ref(name) in (conn.source, conn.destination)):
             # A wrapper port becomes a legal net alias when its own connection is added.
@@ -1080,6 +1114,11 @@ def _sections(project, base):
         "ips": ips,
         "top_ports": {port.port_name: _port_row(port) for port in project.top_ports.values()},
         "connect": _connect_rows(project),
+        "concats": {
+            target: {"target": target, "sources": binding.sources,
+                     **({"comment": binding.comment} if binding.comment else {})}
+            for target, binding in project.concats.items()
+        } or None,
         "waivers": {
             waiver.waiver_id: {"rule": waiver.rule_id, "instance": waiver.instance, "port": waiver.port,
                                "reason": waiver.reason}
@@ -1218,6 +1257,9 @@ def _original_entries(doc, section, loaded, original):
     elif section == "float":
         for node in doc.sequence(section):
             yield node, [node.plain()]
+    elif section == "concats":
+        for node in doc.sequence(section):
+            yield node, [node.value["target"].plain()]
     elif section == "connect":
         by_line = {}
         for key in original:

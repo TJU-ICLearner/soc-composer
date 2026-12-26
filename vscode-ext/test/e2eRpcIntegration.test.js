@@ -1,5 +1,5 @@
 const assert = require("node:assert/strict");
-const { cp, mkdtemp, readFile, rm } = require("node:fs/promises");
+const { cp, mkdtemp, readFile, rm, writeFile } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
 const { basename, dirname, join } = require("node:path");
 const { test } = require("node:test");
@@ -9,6 +9,33 @@ const repo = join(__dirname, "../..");
 const python = process.env.SOC_COMPOSER_TEST_PYTHON || process.env.RTL_STITCH_TEST_PYTHON || (process.platform === "win32"
   ? join(repo, ".venv", "Scripts", "python.exe")
   : join(repo, ".venv", "bin", "python"));
+
+async function subsystemProject(t) {
+  const workspace = await mkdtemp(join(tmpdir(), "soc-composer-v2-rpc-"));
+  const subsys = join(workspace, "subsys_demo");
+  const filePath = join(subsys, "peri_subsys_top.stitch.yaml");
+  const rpc = new RpcClient({ cwd: workspace, pythonPath: python, log: (line) => t.diagnostic(line) });
+  t.after(async () => {
+    rpc.dispose();
+    await rm(workspace, { recursive: true, force: true });
+  });
+  await cp(join(repo, "examples", "subsys_demo"), subsys, { recursive: true });
+  const request = (method, params = {}) => rpc.request(`project.${method}`, { filePath, ...params });
+  return { filePath, subsys, request };
+}
+
+async function generateAndLintSubsystem(request, text) {
+  const generated = await request("generateWrapper", { text });
+  assert.equal(basename(generated.outputPath), "peri_subsys_top.sv");
+  const code = await readFile(generated.outputPath, "utf8");
+  assert.equal(code, generated.wrapperCode);
+  const lint = await request("runVerilator", { text });
+  assert.equal(lint.available, true);
+  assert.match(lint.version, /^Verilator 5\.050\b/);
+  assert.equal(lint.exitCode, 0, lint.stderr);
+  assert.equal(lint.passed, true, lint.stderr);
+  return code;
+}
 
 test("the real Python backend loads, fixes, connects, generates and lints the acceptance design", { timeout: 60_000 }, async (t) => {
   const workspace = await mkdtemp(join(tmpdir(), "soc-composer-rpc-"));
@@ -323,4 +350,164 @@ test("the real Python backend classifies subsystem signals and inspects and prom
   const inspectedAgain = await rpc.request("project.inspectHierarchy", dmaParams);
   assert.equal(inspectedAgain.mode, "editable");
   assert.equal(inspectedAgain.subSpecPath, promoted.subSpecPath);
+});
+
+test("v2 RPCs edit instances, persist layout, and generate a renamed net", { timeout: 60_000 }, async (t) => {
+  const { filePath, request } = await subsystemProject(t);
+  const original = await request("load", { bundleBuses: false });
+  const instances = (result) => result.state.designHierarchy.instances;
+  const updated = await request("updateInstance", {
+    instanceName: "u_uart", newName: "u_console", params: { CLKS_PER_BIT: "12" },
+  });
+  assert.ok(!instances(updated).some(({ instance }) => instance === "u_uart"));
+  assert.deepEqual(instances(updated).find(({ instance }) => instance === "u_console").params, { CLKS_PER_BIT: "12" });
+  assert.match(updated.state.wrapperCode, /\.CLKS_PER_BIT\s*\(12\)/);
+  assert.equal(updated.state.stats.drcErrors, 0);
+
+  const duplicate = await request("duplicateInstance", { text: updated.yamlText, instanceName: "u_console" });
+  assert.equal(duplicate.instanceName, "u_console_1");
+  assert.deepEqual(instances(duplicate).find(({ instance }) => instance === duplicate.instanceName).params,
+    { CLKS_PER_BIT: "12" });
+  assert.equal(duplicate.state.stats.connections, updated.state.stats.connections);
+  const removed = await request("removeInstance", { text: duplicate.yamlText, instanceName: duplicate.instanceName });
+  assert.deepEqual(instances(removed), instances(updated));
+  assert.equal(removed.state.wrapperCode, updated.state.wrapperCode);
+
+  const positions = { u_console: { x: -12.5, y: 80 }, u_dma: { x: 420, y: 120 } };
+  const saved = await request("saveLayout", { text: removed.yamlText, positions });
+  assert.deepEqual(saved.state.savedPositions, positions);
+  await writeFile(filePath, saved.yamlText);
+  assert.deepEqual((await request("load")).state.savedPositions, positions);
+  const cleared = await request("clearLayout");
+  assert.deepEqual(cleared.state.savedPositions, {});
+  assert.doesNotMatch(cleared.yamlText, /^layout:/m);
+  await writeFile(filePath, cleared.yamlText);
+  assert.deepEqual((await request("load")).state.savedPositions, {});
+
+  const clock = original.state.edges.find((edge) => edge.sourceEndpoint === "u_clk_rst.sys_clk");
+  assert.ok(clock);
+  const renamed = await request("renameNet", { netId: clock.netId, newName: "fabric_clock", bundleBuses: false });
+  assert.match(renamed.yamlText, /net: fabric_clock/);
+  const fanout = renamed.state.edges.filter((edge) => edge.netId === clock.netId);
+  assert.ok(fanout.length > 1 && fanout.every((edge) => edge.netName === "fabric_clock"));
+  const code = await generateAndLintSubsystem(request, renamed.yamlText);
+  assert.match(code, /logic fabric_clock;/);
+  assert.match(code, /\.sys_clk\s+\(fabric_clock\)/);
+});
+
+test("v2 connectBus wires an unplaced timer through its APB adapter in both directions", { timeout: 60_000 }, async (t) => {
+  const { subsys, request } = await subsystemProject(t);
+  const original = await request("load");
+  assert.ok(original.state.ipTree.some((ip) => ip.topModule === "timer_top" && !ip.inCanvas));
+
+  // The demo's timer exposes counter controls. Add an APB front end in this temporary fixture.
+  const timer = join(subsys, "ip", "timer_ip");
+  await writeFile(join(timer, "apb.f"), "-f filelist.f\ntimer_apb.sv\n");
+  await writeFile(join(timer, "timer_apb.sv"), `
+module timer_apb (
+    input logic sys_clk, sys_rst_n,
+    input logic [15:0] paddr,
+    input logic psel, penable, pwrite,
+    input logic [31:0] pwdata,
+    output logic [31:0] prdata,
+    output logic pready, pslverr, timer_irq
+);
+    logic selected;
+    assign selected = psel && penable && paddr == 16'h0000;
+    assign pready = 1'b1;
+    assign pslverr = psel && penable && !selected;
+    timer_top u_timer (
+        .sys_clk(sys_clk), .sys_rst_n(sys_rst_n), .enable(1'b1),
+        .load(selected && pwrite), .reload(pwdata), .count(prdata), .timer_irq(timer_irq)
+    );
+endmodule
+`);
+  const signals = [
+    ["paddr", "INPUT", 16], ["psel", "INPUT", 1], ["penable", "INPUT", 1], ["pwrite", "INPUT", 1],
+    ["pwdata", "INPUT", 32], ["prdata", "OUTPUT", 32], ["pready", "OUTPUT", 1], ["pslverr", "OUTPUT", 1],
+  ];
+  const ports = signals.map(([name, dir, width]) => `  - {name: s3_${name}, dir: ${dir}, width: ${width}}\n`);
+  const text = original.yamlText
+    .replace("from: ip/timer_ip/filelist.f\n    top: timer_top", "from: ip/timer_ip/apb.f\n    top: timer_apb")
+    .replace("top_ports:\n", `top_ports:\n${ports.join("")}  - {name: timer_irq, dir: OUTPUT, width: 1}\n`);
+  const placed = await request("instantiateIp", { text, moduleName: "timer_apb", instanceName: "u_timer" });
+  assert.ok(placed.state.designHierarchy.instances.find(({ instance }) => instance === "u_timer")
+    .children.some(({ module }) => module === "timer_top"));
+  const wired = await request("connectBus", {
+    text: placed.yamlText, sourceGroup: "TOP_INPUTS::bus:apb:s3", targetGroup: "u_timer::bus:apb", bundleBuses: false,
+  });
+  assert.equal(wired.applied, signals.length);
+  assert.equal(wired.skipped, 0);
+  assert.deepEqual(wired.widthMismatches, []);
+  const edges = new Set(wired.state.edges.flatMap((edge) => edge.signals));
+  for (const [name, dir] of signals) {
+    const top = `TOP:s3_${name}`;
+    const pin = `u_timer.${name}`;
+    assert.ok(edges.has(dir === "INPUT" ? `${top} -> ${pin}` : `${pin} -> ${top}`));
+  }
+  const complete = wired.yamlText.replace("connect:\n", `connect:
+  - pin: u_clk_rst.sys_clk -> u_timer.sys_clk
+  - pin: u_clk_rst.sys_rst_n -> u_timer.sys_rst_n
+  - pin: u_timer.timer_irq -> TOP:timer_irq
+`);
+  assert.equal((await request("load", { text: complete })).state.stats.drcErrors, 0);
+  await generateAndLintSubsystem(request, complete);
+});
+
+test("v2 glue RPCs persist inversion and ordered concatenation and emit lintable RTL", { timeout: 60_000 }, async (t) => {
+  const { filePath, request } = await subsystemProject(t);
+  const original = await request("load", { bundleBuses: false });
+  const serial = original.state.edges.find((edge) => edge.targetEndpoint === "u_uart.uart_rx");
+  assert.equal(serial.invert, false);
+  const [connId] = serial.connIds;
+  const inverted = await request("toggleInvert", { connId, invert: true });
+  assert.match(inverted.yamlText, /uart_rx -> u_uart\.uart_rx\n    invert: true/);
+  const wire = inverted.state.edges.find((edge) => edge.id === serial.id);
+  assert.equal(wire.invert, true);
+  assert.match(wire.mappingLabel, /~/);
+
+  const target = "u_dma.paddr";
+  const address = original.state.edges.find((edge) => edge.targetEndpoint === target);
+  const open = await request("disconnect", { text: inverted.yamlText, connIds: address.connIds });
+  const sources = ["u_apb_xbar.m0_paddr", "u_apb_xbar.m1_paddr"];
+  const concatenated = await request("setConcat", { text: open.yamlText, target, sources });
+  assert.match(concatenated.yamlText, /concats:\n  - target: u_dma\.paddr\n    sources: \[u_apb_xbar\.m0_paddr, u_apb_xbar\.m1_paddr\]/);
+  await writeFile(filePath, concatenated.yamlText);
+  const reloaded = await request("load");
+  assert.equal(reloaded.state.stats.drcErrors, 0);
+  assert.equal(reloaded.state.wrapperCode, concatenated.state.wrapperCode);
+  const code = await generateAndLintSubsystem(request, reloaded.yamlText);
+  assert.match(code, /\.uart_rx\s+\(~uart_rx\)/);
+  assert.match(code, /\.paddr\s+\(\{m0_paddr, m1_paddr\}\)/);
+
+  const unbound = await request("setConcat", { target, sources: [] });
+  assert.doesNotMatch(unbound.yamlText, /^concats:/m);
+  const reverted = await request("toggleInvert", { text: unbound.yamlText, connId, invert: false });
+  assert.doesNotMatch(reverted.yamlText, /^\s+invert:/m);
+  assert.match(reverted.state.wrapperCode, /\.uart_rx\s+\(uart_rx\)/);
+});
+
+test("v2 table RPCs round-trip the subsystem connections through CSV and YAML", { timeout: 60_000 }, async (t) => {
+  const { filePath, request } = await subsystemProject(t);
+  const original = await request("load", { bundleBuses: false });
+  const graph = (result) => result.state.edges.map((edge) => (
+    [edge.sourceEndpoint, edge.targetEndpoint, edge.netName, edge.widthMapping]
+  )).sort();
+  const blank = original.yamlText.slice(0, original.yamlText.indexOf("top_ports:")) +
+    "top_ports: []\nconnect: []\n" + original.yamlText.slice(original.yamlText.indexOf("waivers:"));
+  for (const format of ["csv", "yaml"]) {
+    const tablePath = `connections.${format}`;
+    const table = await request("exportTable", { outputPath: tablePath, format, text: original.yamlText });
+    assert.equal(table.ok, true);
+    assert.equal(table.outputPath, join(dirname(original.state.yamlPath), tablePath));
+    assert.match(await readFile(table.outputPath, "utf8"), /u_sram\.test_en/);
+    const imported = await request("importTable", { tablePath, text: blank, bundleBuses: false });
+    assert.equal(imported.imported, table.rows);
+    assert.equal(imported.skipped, 0);
+    assert.deepEqual(imported.errors, []);
+    assert.deepEqual(graph(imported), graph(original));
+    assert.equal(imported.state.stats.drcErrors, 0);
+    await writeFile(filePath, imported.yamlText);
+    assert.deepEqual(graph(await request("load", { bundleBuses: false })), graph(original));
+  }
 });

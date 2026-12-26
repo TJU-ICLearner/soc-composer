@@ -7,6 +7,7 @@ from shutil import copytree
 
 import pytest
 
+from rtl_studio.server.yaml_spec import dump_stitch_yaml, load_stitch_yaml
 from test_rpc_server_and_yaml import rpc
 
 
@@ -246,6 +247,70 @@ def test_connect_bus_can_replace_existing_tie_off(project_rpc):
     assert wired["applied"] == 1
     assert _signals(wired) == _signals(original)
     assert not _pins(wired, "u_sram")["mem_req"]["tieOff"]
+
+
+def test_toggle_invert_expands_only_the_edited_bus_rule(project_rpc):
+    file, call = project_rpc("subsys_demo")
+    data = call("load", bundleBuses=False)
+    edge = next(edge for edge in data["state"]["edges"] if edge["targetEndpoint"] == "u_uart.pwrite")
+    conn_id, = edge["connIds"]
+    assert edge["invert"] is False
+    call("toggleInvert", connId="missing", invert=True, error=-32602)
+    call("toggleInvert", connId=conn_id, invert="false", error=-32602)
+    inout = next(edge for edge in data["state"]["edges"] if edge["isInout"])
+    call("toggleInvert", connId=inout["connIds"][0], invert=True, error=-32602)
+
+    inverted = call("toggleInvert", connId=conn_id, invert=True)
+    wire = next(edge for edge in inverted["state"]["edges"] if edge["connIds"] == [conn_id])
+    assert wire["invert"] is True and wire["mappingLabel"] == "~"
+    assert _signals(inverted) == _signals(data)
+    assert "bus: u_apb_xbar.m2 <-> u_spi.apb" in inverted["yamlText"]
+    assert "pin: u_apb_xbar.m1_pwrite -> u_uart.pwrite\n    invert: true" in inverted["yamlText"]
+    assert re.search(r"\.pwrite\s+\(~m1_pwrite\)", inverted["state"]["wrapperCode"])
+
+    loaded = load_stitch_yaml(file, text_override=inverted["yamlText"])
+    reloaded = load_stitch_yaml(file, text_override=dump_stitch_yaml(loaded.project))
+    assert reloaded.project.connections[conn_id].invert is True
+    file.write_text(inverted["yamlText"], encoding="utf-8")
+    cleared = call("toggleInvert", connId=conn_id, invert=False, bundleBuses=False)
+    assert "invert:" not in cleared["yamlText"]
+    assert next(edge for edge in cleared["state"]["edges"] if edge["connIds"] == [conn_id])["invert"] is False
+    assert cleared["state"]["wrapperCode"] == data["state"]["wrapperCode"]
+
+
+@pytest.mark.parametrize("suffix", ["stitch", "soc"])
+def test_concat_yaml_round_trip_clear_and_reject_invalid_edits(project_rpc, rpc, suffix):
+    original_file, call = project_rpc("subsys_demo")
+    file = original_file.with_name(f"peri_subsys_top.{suffix}.yaml")
+    text = call("load")["yamlText"].replace(
+        "top_ports:\n", "top_ports:\n  - {name: irq_pair, dir: OUTPUT, width: 2}\n",
+    )
+    file.write_text(text, encoding="utf-8")
+
+    def set_concat(target, sources, **params):
+        return rpc("project.setConcat", filePath=str(file), target=target, sources=sources, **params)
+
+    target = "TOP:irq_pair"
+    sources = ["u_uart.uart_irq", "u_dma.dma_irq"]
+    assert set_concat(target, sources[:1], error=-32602)["data"]["reason"] == "WIDTH_MISMATCH"
+    assert set_concat("TOP:uart_irq", sources[:1], error=-32602)["data"]["reason"] == "MULTIPLE_DRIVERS"
+    set_concat(target, "u_uart.uart_irq", error=-32602)
+    bound = set_concat(target, sources)
+    assert f"concats:\n  - target: {target}\n    sources: [{', '.join(sources)}]" in bound["yamlText"]
+    assert "assign irq_pair = {uart_irq, dma_irq};" in bound["state"]["wrapperCode"]
+    assert _pins(bound, "TOP_OUTPUTS")["irq_pair"]["connected"] is True
+
+    loaded = load_stitch_yaml(file, text_override=bound["yamlText"])
+    reloaded = load_stitch_yaml(file, text_override=dump_stitch_yaml(loaded.project))
+    assert reloaded.project.concats[target].sources == sources
+    assert "assign irq_pair = {uart_irq, dma_irq};" in reloaded.wrapper_code
+    reordered = set_concat(target, sources[::-1], text=bound["yamlText"])
+    assert "assign irq_pair = {dma_irq, uart_irq};" in reordered["state"]["wrapperCode"]
+    file.write_text(reordered["yamlText"], encoding="utf-8")
+    cleared = set_concat(target, [])
+    assert "concats:" not in cleared["yamlText"]
+    assert "assign irq_pair" not in cleared["state"]["wrapperCode"]
+    assert _pins(cleared, "TOP_OUTPUTS")["irq_pair"]["connected"] is False
 
 
 @pytest.mark.parametrize("example", PROJECTS)
