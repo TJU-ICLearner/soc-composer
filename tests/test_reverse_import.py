@@ -47,7 +47,7 @@ def test_acceptance_wrapper_round_trip(tmp_path, language, extension):
     assert nets["gpio"].net_type == NetType.INOUT
     assert set(nets["gpio"].inout_members) == {"TOP:gpio", "u_gpio.gpio"}
     assert project.tie_offs == {"u_fifo.wr_en": "1'b0", "u_fifo.rd_en": "1'b0", "u_fifo.din": "32'b0"}
-    assert report.to_dict() == {
+    counts = {
         "top_module": "acceptance_top",
         "imported_top_ports": 23,
         "imported_instances": 7,
@@ -56,6 +56,10 @@ def test_acceptance_wrapper_round_trip(tmp_path, language, extension):
         "unmapped_expressions": [],
         "warnings": [],
     }
+    payload = report.to_dict()
+    assert {key: payload[key] for key in counts} == counts
+    assert payload["lossless"] and payload["issues"] == []
+    assert list(payload["port_ranges"]) == list(project.top_ports)
     assert "35 connections" in report.summary()
     assert not project.dirty and project.undo_label is None
     assert before == {path: (path.stat().st_mtime_ns, path.read_bytes()) for path in files}

@@ -1,7 +1,8 @@
 """Read-only SystemVerilog analysis using pyslang's syntax and semantic APIs."""
 
+from collections import defaultdict
 from dataclasses import dataclass, field
-from hashlib import sha256
+from hashlib import file_digest
 from os import fstat
 from pathlib import Path
 
@@ -19,6 +20,7 @@ from rtl_studio.core.models import (
 )
 
 from .dependency import HEADER_SUFFIXES
+from .filelist import library_candidates
 
 
 @dataclass
@@ -26,11 +28,12 @@ class ParseResult:
     modules: dict[str, ModuleDefinition] = field(default_factory=dict)
     diagnostics: list[str] = field(default_factory=list)
     file_fingerprints: dict[str, tuple[float, str]] = field(default_factory=dict)
+    source_paths: list[str] = field(default_factory=list)
 
 
 def source_fingerprint(path) -> tuple[float, str]:
     with Path(path).open("rb") as stream:
-        digest = sha256(stream.read()).hexdigest()
+        digest = file_digest(stream, "sha256").hexdigest()
         return fstat(stream.fileno()).st_mtime, digest
 
 
@@ -48,15 +51,16 @@ def _line_at(manager, location):
 def _preprocess_options(files, include_paths, defines):
     options = parsing.PreprocessorOptions()
     options.additionalIncludePaths = list(dict.fromkeys(
-        [str(Path(file).parent) for file in files] + [str(Path(path).resolve()) for path in include_paths]
+        [str(Path(path).resolve()) for path in include_paths] + [str(Path(file).parent) for file in files]
     ))
     options.predefines = [define.removeprefix("-D") for define in defines]
     return slang.Bag([options])
 
 
-def _compile(trees, tops=()):
+def _compile(trees, tops=(), overrides=()):
     options = ast.CompilationOptions()
     options.topModules = set(tops)
+    options.paramOverrides = list(overrides)
     options.flags |= (
         ast.CompilationFlags.IgnoreUnknownModules
         | ast.CompilationFlags.AllowInvalidTop
@@ -68,23 +72,27 @@ def _compile(trees, tops=()):
     return compilation
 
 
-def _read_sources(rtl_files, include_paths, defines):
+def _read_sources(rtl_files, include_paths, defines, *, manager=None, admit=None):
     files = list(dict.fromkeys(str(Path(file).resolve()) for file in rtl_files))
     options = _preprocess_options(files, include_paths, defines)
-    manager = slang.SourceManager()
+    if manager is None:
+        manager = slang.SourceManager()
     trees = []
     diagnostics = []
     fingerprints = {}
     included = set()
+    source_paths = []
 
     def read(path):
         try:
+            if admit is not None and not admit(Path(path), 0):
+                return
             fingerprints[path] = source_fingerprint(path)
             tree = syntax.SyntaxTree.fromFile(path, manager, options)
         except (OSError, RuntimeError, ValueError) as error:
             diagnostics.append(f"{path}: {error}")
             return
-        trees.append(tree)
+        usable = True
         for directive in tree.getIncludeDirectives():
             if not directive.buffer:
                 continue
@@ -94,17 +102,128 @@ def _read_sources(rtl_files, include_paths, defines):
             included.add(included_path)
             if included_path not in fingerprints:
                 try:
+                    depth = 1
+                    location = manager.getIncludedFrom(directive.buffer.id)
+                    while location and manager.isIncludedFileLoc(location):
+                        depth += 1
+                        location = manager.getIncludedFrom(location.buffer)
+                    if admit is not None and not admit(Path(included_path), depth):
+                        usable = False
+                        continue
                     fingerprints[included_path] = source_fingerprint(included_path)
                 except OSError as error:
                     diagnostics.append(f"{included_path}: {error}")
+        if usable:
+            trees.append(tree)
+            source_paths.append(path)
 
+    header_suffixes = HEADER_SUFFIXES | {".h"}
     for path in files:
-        if Path(path).suffix.lower() not in HEADER_SUFFIXES:
+        if Path(path).suffix.lower() not in header_suffixes:
             read(path)
     for path in files:
-        if Path(path).suffix.lower() in HEADER_SUFFIXES and path not in included:
+        if Path(path).suffix.lower() in header_suffixes and path not in included:
             read(path)
-    return manager, trees, options, ParseResult(diagnostics=diagnostics, file_fingerprints=fingerprints)
+    return manager, trees, options, ParseResult(
+        diagnostics=diagnostics, file_fingerprints=fingerprints, source_paths=source_paths,
+    )
+
+
+_DECLARATIONS = (
+    syntax.SyntaxKind.ModuleDeclaration, syntax.SyntaxKind.InterfaceDeclaration, syntax.SyntaxKind.PackageDeclaration,
+)
+
+
+@dataclass
+class _SyntaxSource:
+    path: str
+    tree: syntax.SyntaxTree
+    context: tuple
+    declarations: dict
+    references: set
+
+
+def _syntax_source(path, tree, context):
+    declarations = defaultdict(list)
+    references = set()
+
+    def declare(node):
+        declarations[node.header.name.valueText].append(node)
+
+    def scoped(node):
+        if isinstance(node.left, syntax.IdentifierNameSyntax):
+            references.add(node.left.identifier.valueText)
+
+    def named_type(node):
+        if isinstance(node.name, syntax.IdentifierNameSyntax):
+            references.add(node.name.identifier.valueText)
+
+    tree.root.visit(lookup_table={
+        **dict.fromkeys(_DECLARATIONS, declare),
+        syntax.SyntaxKind.HierarchyInstantiation: lambda node: references.add(node.type.valueText),
+        syntax.SyntaxKind.PackageImportItem: lambda node: references.add(node.package.valueText),
+        syntax.SyntaxKind.ScopedName: scoped,
+        syntax.SyntaxKind.InterfacePortHeader: lambda node: references.add(node.nameOrKeyword.valueText),
+        syntax.SyntaxKind.NamedType: named_type,
+    })
+    return _SyntaxSource(path, tree, context, dict(declarations), references)
+
+
+class _LibrarySearch:
+    """Resolve module providers in filelist library order, caching parsed library files."""
+
+    def __init__(self, filelist, load):
+        self.filelist = filelist
+        self.load = load
+        self.by_name = {}
+        self.by_path = {}
+        if filelist and filelist.lib_files:
+            for source in load(filelist.lib_files):
+                self.by_path[source.path] = source
+                for name in source.declarations:
+                    self.by_name.setdefault(name, source)
+
+    def find(self, name):
+        if self.filelist is None or name in self.by_name:
+            return self.by_name.get(name)
+        for path in library_candidates([name], self.filelist.lib_dirs, self.filelist.lib_exts):
+            if path not in self.by_path:
+                self.by_path[path] = next(iter(self.load([path])), None)
+            source = self.by_path[path]
+            if source is not None and name in source.declarations:
+                return source
+        return None
+
+
+def filelist_compilation_files(filelist, additional_sources=()):
+    """Return ordered filelist sources and only the library files they reference."""
+    files = dict.fromkeys(filelist.rtl_files)
+    if not (filelist.lib_dirs or filelist.lib_files):
+        return list(files)
+    manager = slang.SourceManager()
+    context = (filelist.include_paths, filelist.defines)
+
+    def load(paths):
+        _, trees, _, read = _read_sources(paths, *context, manager=manager)
+        return [_syntax_source(path, tree, context) for path, tree in zip(read.source_paths, trees)]
+
+    sources = load([*files, *additional_sources])
+    if not any(source.declarations or source.references for source in sources):
+        for path in filelist.resolve_library_files():
+            files[path] = None
+        return list(files)
+    library = _LibrarySearch(filelist, load)
+    known = {name for source in sources for name in source.declarations}
+    checked = set()
+    for source in sources:
+        for name in sorted(source.references - known - checked):
+            checked.add(name)
+            provider = library.find(name)
+            if provider is not None and provider.path not in files:
+                files[provider.path] = None
+                sources.append(provider)
+                known.update(provider.declarations)
+    return list(files)
 
 
 def _module_definitions(compilation):
@@ -112,6 +231,36 @@ def _module_definitions(compilation):
         definition.name: definition for definition in compilation.getDefinitions()
         if definition.definitionKind == ast.DefinitionKind.Module
     }
+
+
+def _declared_modules(trees):
+    """Keep every module declaration, including duplicate names rejected by elaboration."""
+    declarations = {}
+
+    def record(node):
+        if node.header.moduleKeyword.kind == parsing.TokenKind.ModuleKeyword:
+            declarations.setdefault(node.header.name.valueText, []).append(node)
+
+    for tree in trees:
+        tree.root.visit(lookup_table={syntax.SyntaxKind.ModuleDeclaration: record})
+    return declarations
+
+
+def _diagnostic_issues(manager, diagnostics):
+    engine = slang.DiagnosticEngine(manager)
+    issues = []
+    for diagnostic in diagnostics:
+        issue = {
+            "code": str(diagnostic.code).removeprefix("DiagCode(").removesuffix(")"),
+            "severity": "error" if diagnostic.isError() else "warning",
+            "message": engine.formatMessage(diagnostic),
+        }
+        location = diagnostic.location
+        path = _path_at(manager, location)
+        if path and Path(path).is_absolute():
+            issue.update(path=path, line=_line_at(manager, location))
+        issues.append(issue)
+    return issues
 
 
 def _param_initializer(node):
@@ -140,6 +289,41 @@ def _parameter_info(parameter, manager):
         parameter.name, _expanded(value_node).strip() if value_node is not None else "", value_int,
         _line_at(manager, parameter.location), value_node is not None,
     )
+
+
+def _parameter_value(parameter):
+    if isinstance(parameter, ast.TypeParameterSymbol):
+        return str(parameter.targetType.type)
+    value = parameter.value
+    integer = value.value
+    if isinstance(integer, slang.SVInt) and not integer.hasUnknown:
+        return str(int(integer))
+    return str(value)
+
+
+def _parameter_metadata(body, manager):
+    result = []
+    for parameter in body.parameters:
+        if parameter.syntax is None:
+            continue
+        info = _parameter_info(parameter, manager)
+        declaration = parameter.syntax.parent
+        result.append({
+            "name": parameter.name, "defaultExpr": info.default_value,
+            "effective": _parameter_value(parameter), "overridable": not parameter.isLocalParam,
+            "sourceLine": info.source_line,
+            "path": _path_at(manager, parameter.location),
+            "declaration": str(declaration).strip(),
+        })
+    return result
+
+
+def _port_range_expressions(port):
+    symbol = getattr(port, "internalSymbol", None)
+    declared = symbol.declaredType if symbol is not None else None
+    return "".join(str(dimension).strip() for dimension in getattr(
+        declared.typeSyntax if declared is not None else None, "dimensions", (),
+    ))
 
 
 _DIRECTIONS = {

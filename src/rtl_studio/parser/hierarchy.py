@@ -1,6 +1,7 @@
 """Read-only top module detection and elaborated RTL hierarchy reports."""
 
-from collections.abc import Iterable, Iterator, Sequence
+import re
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -9,7 +10,17 @@ from pyslang import ast, syntax
 
 from rtl_studio.core.project import Project
 
-from .slang_parser import _compile, _line_at, _module_definitions, _path_at, _read_sources
+from .slang_parser import (
+    _compile,
+    _diagnostic_issues,
+    _line_at,
+    _module_definitions,
+    _parameter_metadata,
+    _parameter_value,
+    _path_at,
+    _read_sources,
+    _safe_override,
+)
 
 
 @dataclass
@@ -25,6 +36,12 @@ class HierarchyNode:
     port_count: int = 0
     is_blackbox: bool = False
     children: list["HierarchyNode"] = field(default_factory=list)
+    path_segments: list[str] = field(default_factory=list)
+    instance_source_file: str = ""
+    instance_source_line: int = 0
+    parameter_details: list[dict] = field(default_factory=list)
+    inactive_instances: list[dict] = field(default_factory=list)
+    truncated: bool = False
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -53,6 +70,8 @@ class HierarchyReport:
     diagnostics: list[str]
     total_instances: int
     max_depth: int
+    truncated: bool = False
+    issues: list[dict] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -75,23 +94,57 @@ def _top_candidates(definitions: dict[str, ast.DefinitionSymbol]) -> list[str]:
 
 def _child_instances(
     members: Iterable[ast.Symbol],
+    *,
+    inactive: list | None = None,
 ) -> Iterator[ast.InstanceSymbol | ast.UninstantiatedDefSymbol]:
     for member in members:
-        if isinstance(member, (ast.InstanceSymbol, ast.UninstantiatedDefSymbol)):
+        if isinstance(member, ast.UninstantiatedDefSymbol) or (
+            isinstance(member, ast.InstanceSymbol) and member.isModule
+        ):
             yield member
         elif isinstance(member, (ast.GenerateBlockSymbol, ast.GenerateBlockArraySymbol)):
             if not member.isUninstantiated:
-                yield from _child_instances(member)
+                yield from _child_instances(member, inactive=inactive)
+            elif inactive is not None:
+                inactive.extend(_child_instances(member, inactive=inactive))
         elif isinstance(member, ast.InstanceArraySymbol):
-            yield from _child_instances(member.elements)
+            yield from _child_instances(member.elements, inactive=inactive)
 
 
-def _parameter_value(parameter: ast.ParameterSymbol) -> str:
-    value = parameter.value
-    integer = value.value
-    if isinstance(integer, slang.SVInt) and not integer.hasUnknown:
-        return str(int(integer))
-    return str(value)
+_SEGMENTS = re.compile(r"\\\S+ ?|[^.\\]+")
+
+
+def _path_segments(path):
+    # Slang renders escaped identifiers with a trailing delimiter and retains array indices.
+    return _SEGMENTS.findall(path)
+
+
+def _instance_location(instance, manager):
+    location = instance.location
+    if location:
+        location = manager.getFullyExpandedLoc(location)
+    return {
+        "path_segments": _path_segments(instance.hierarchicalPath),
+        "instance_source_file": _path_at(manager, location),
+        "instance_source_line": _line_at(manager, location),
+    }
+
+
+def _override_arguments(instance, overrides, options, *, qualified=False):
+    parameters = {parameter.name: parameter for parameter in instance.body.parameters if not parameter.isLocalParam}
+    prefix = instance.hierarchicalPath + "." if qualified else ""
+    arguments = []
+    for name, value in overrides.items():
+        parameter = parameters.get(name)
+        if parameter is None:
+            raise ValueError(f"Unknown overridable parameter {name!r} in {instance.definition.name}")
+        if isinstance(parameter, ast.TypeParameterSymbol):
+            raise ValueError(f"Type parameter {name!r} requires an explicit RTL parameter binding")
+        spelling = parameter.syntax.name.rawText
+        if spelling.startswith("\\"):
+            spelling += " "
+        arguments.append(f"{prefix}{spelling}={_safe_override(str(value), False, options)}")
+    return arguments
 
 
 def _hierarchy_node(
@@ -105,10 +158,11 @@ def _hierarchy_node(
     name = path.removeprefix(parent_path + ".") if parent_path else instance.name
     if isinstance(instance, ast.UninstantiatedDefSymbol):
         unresolved.add(instance.definitionName)
+        location = _instance_location(instance, manager)
         return HierarchyNode(
             name, instance.definitionName, path,
-            _path_at(manager, instance.location), _line_at(manager, instance.location),
-            is_blackbox=True,
+            location["instance_source_file"], location["instance_source_line"],
+            is_blackbox=True, **location,
         )
 
     definition = instance.definition
@@ -122,12 +176,22 @@ def _hierarchy_node(
         name, definition.name, path,
         _path_at(manager, definition.location), _line_at(manager, definition.location),
         parameters=parameters, port_count=len(body.portList),
+        parameter_details=_parameter_metadata(body, manager), **_instance_location(instance, manager),
     )
+    inactive = []
+    children = list(_child_instances(body, inactive=inactive))
+    node.inactive_instances = [
+        {**_instance_location(child, manager), "module_name": (
+            child.definitionName if isinstance(child, ast.UninstantiatedDefSymbol) else child.definition.name
+        )}
+        for child in inactive
+    ]
     if remaining_depth > 1:
         node.children = [
             _hierarchy_node(child, manager, path, remaining_depth - 1, unresolved)
-            for child in _child_instances(body)
+            for child in children
         ]
+    node.truncated = (remaining_depth <= 1 and bool(children)) or any(child.truncated for child in node.children)
     return node
 
 
@@ -138,11 +202,17 @@ def analyze_hierarchy(
     defines: Sequence[str] = (),
     top_modules: Sequence[str] = (),
     max_depth: int = 32,
+    overrides: Mapping[str, str] | None = None,
 ) -> HierarchyReport:
     """Load RTL read-only and elaborate selected tops, counting each root at depth one."""
-    manager, trees, _, sources = _read_sources(rtl_files, include_paths, defines)
-    diagnostics = sources.diagnostics
-    definitions = _module_definitions(_compile(trees))
+    manager, trees, options, sources = _read_sources(rtl_files, include_paths, defines)
+    return _analyze_hierarchy(manager, trees, options, sources.diagnostics, top_modules, max_depth, overrides)
+
+
+def _analyze_hierarchy(manager, trees, options, diagnostics, top_modules=(), max_depth=32, overrides=None):
+    diagnostics = list(diagnostics)
+    initial = _compile(trees)
+    definitions = _module_definitions(initial)
     candidates = _top_candidates(definitions)
     modules = sorted(definitions)
     selected = list(dict.fromkeys(top_modules)) or candidates
@@ -152,15 +222,24 @@ def analyze_hierarchy(
 
     roots = []
     unresolved = set()
+    issues = []
     if trees:
         compilation = _compile(trees, selected)
         instances = {instance.name: instance for instance in compilation.getRoot().topInstances}
+        if overrides:
+            if len(selected) != 1 or selected[0] not in instances:
+                raise ValueError("Parameter overrides require one known top module")
+            arguments = _override_arguments(instances[selected[0]], overrides, options)
+            compilation = _compile(trees, selected, arguments)
+            instances = {instance.name: instance for instance in compilation.getRoot().topInstances}
         if max_depth > 0:
             roots = [
                 _hierarchy_node(instances[name], manager, "", max_depth, unresolved)
                 for name in selected if name in instances
             ]
-        messages = slang.DiagnosticEngine.reportAll(manager, compilation.getAllDiagnostics()).strip()
+        compiler_diagnostics = compilation.getAllDiagnostics()
+        messages = slang.DiagnosticEngine.reportAll(manager, compiler_diagnostics).strip()
+        issues.extend(_diagnostic_issues(manager, compiler_diagnostics))
         if messages:
             diagnostics.append(messages)
         if not modules and not diagnostics:
@@ -172,6 +251,7 @@ def analyze_hierarchy(
         roots, candidates, modules, sorted(unresolved), diagnostics,
         sum(node.total_instances for node in roots),
         max((node.max_depth for node in roots), default=0),
+        (max_depth <= 0 and bool(selected)) or any(node.truncated for node in roots), issues,
     )
 
 
