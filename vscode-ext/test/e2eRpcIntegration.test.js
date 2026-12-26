@@ -1,4 +1,5 @@
 const assert = require("node:assert/strict");
+const { existsSync } = require("node:fs");
 const { cp, mkdtemp, readFile, rm, writeFile } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
 const { basename, dirname, join } = require("node:path");
@@ -6,9 +7,11 @@ const { test } = require("node:test");
 const { RpcClient } = require("../out/rpcClient");
 
 const repo = join(__dirname, "../..");
-const python = process.env.SOC_COMPOSER_TEST_PYTHON || process.env.RTL_STITCH_TEST_PYTHON || (process.platform === "win32"
+const defaultVenvPython = process.platform === "win32"
   ? join(repo, ".venv", "Scripts", "python.exe")
-  : join(repo, ".venv", "bin", "python"));
+  : join(repo, ".venv", "bin", "python");
+const python = process.env.SOC_COMPOSER_TEST_PYTHON || process.env.RTL_STITCH_TEST_PYTHON
+  || (existsSync(defaultVenvPython) ? defaultVenvPython : undefined);
 
 async function subsystemProject(t) {
   const workspace = await mkdtemp(join(tmpdir(), "soc-composer-v2-rpc-"));

@@ -70,3 +70,28 @@ test("offers native actions with their original finding and ignores unrelated di
     projectPath: yamlPath, finding: baseFinding, fix: { ...baseFinding.quickFixes[0], title: "Tie-off 0" },
   }]);
 });
+
+test("keeps text parse errors separate from DRC and restricts read-only quick fixes to locate", (t) => {
+  const manager = new DrcDiagnosticsManager();
+  t.after(() => manager.dispose());
+  const yamlUri = vscode.Uri.file(yamlPath);
+  const previewUri = vscode.Uri.from({ scheme: "soc-composer-preview", path: "/sess-1/soc_top.v" });
+  const ctx = { sessionId: "sess-1", revision: 2, instancePath: [] };
+  const finding = { ...baseFinding, id: "finding-1" };
+
+  manager.showTextError(yamlUri, "Line 3: bad yaml", 3);
+  manager.update({ yamlPath, wrapperPath, drcFindings: [finding] }, ctx, { wrapperUri: previewUri, editable: false });
+  assert.equal(diagnosticsByUri.get(yamlPath)[0].message, "Line 3: bad yaml");
+
+  const previewDiagnostics = diagnosticsByUri.get(previewUri.fsPath);
+  assert.equal(previewDiagnostics.length, 1);
+  const provider = new SocComposerCodeActionProvider(manager);
+  const actions = provider.provideCodeActions({ uri: previewUri }, undefined, { diagnostics: previewDiagnostics });
+  assert.deepEqual(actions.map((action) => action.title), ["Locate in IP Canvas"]);
+  assert.deepEqual(actions[0].command.arguments[0].ctx, ctx);
+  assert.equal(actions[0].command.arguments[0].findingId, "finding-1");
+
+  manager.clearTextError(yamlUri);
+  assert.equal(diagnosticsByUri.has(yamlPath), false);
+  assert.equal(diagnosticsByUri.get(previewUri.fsPath).length, 1);
+});

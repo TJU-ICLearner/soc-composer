@@ -1,22 +1,22 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { access, stat } from "node:fs/promises";
-import { constants } from "node:fs";
-import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
-import type { RpcMethods, RpcRequest } from "./types";
-
-export interface LaunchCommand {
-  executable: string;
-  args: string[];
-}
+import { backendCandidates, configuredBackend, type LaunchCommand } from "./backendResolver";
+import type { RpcMethods, RpcRequest, ScanProgress } from "./types";
 
 interface RpcClientOptions {
   cwd: string;
-  projectDirectory?: string;
+  configuredPathBase?: string;
+  allowFallback?: (executable: string, error: string) => Promise<boolean>;
+  requireMethods?: (keyof RpcMethods)[];
+  onScanProgress?: (progress: ScanProgress) => void;
+  env?: NodeJS.ProcessEnv;
+  handshakeTimeoutMs?: number;
   pythonPath?: string;
   command?: LaunchCommand;
   timeoutMs?: number;
   log?: (message: string) => void;
+  preferredLaunch?: LaunchCommand;
+  readOnlyScan?: boolean;
 }
 
 interface PendingRequest {
@@ -33,65 +33,23 @@ export class RpcError extends Error {
   }
 }
 
-async function executableExists(path: string): Promise<boolean> {
-  try {
-    await access(path, constants.X_OK);
-    return (await stat(path)).isFile();
-  } catch {
-    return false;
-  }
-}
-
-export async function resolvePython(
-  cwd: string,
-  pythonPath = "",
-  env = process.env,
-  projectDirectory = cwd,
-): Promise<LaunchCommand> {
-  const configured = pythonPath.trim();
-  if (configured) {
-    const executable = !isAbsolute(configured) && /[\\/]/.test(configured)
-      ? resolve(cwd, configured)
-      : configured;
-    return { executable, args: [] };
-  }
-
-  const windows = process.platform === "win32";
-  const python = windows ? join("Scripts", "python.exe") : join("bin", "python");
-  const searched = new Set<string>();
-  for (const start of [projectDirectory, cwd]) {
-    let directory = resolve(start);
-    for (let depth = 0; depth <= 4; depth++) {
-      const venv = join(directory, ".venv", python);
-      if (!searched.has(venv) && await executableExists(venv)) {
-        return { executable: venv, args: [] };
-      }
-      searched.add(venv);
-      const parent = dirname(directory);
-      if (parent === directory) break;
-      directory = parent;
-    }
-  }
-  const candidates = (env.PATH ?? "").split(delimiter).filter(Boolean);
-  for (const name of ["rtl-studio", "uv"]) {
-    for (const directory of candidates) {
-      const executable = join(directory, name + (windows ? ".exe" : ""));
-      if (await executableExists(executable)) {
-        return { executable, args: name === "rtl-studio" ? ["serve-rpc"] : ["run", "python"] };
-      }
-    }
-  }
-  return { executable: "python3", args: [] };
-}
-
 export class RpcClient {
   private child?: ChildProcessWithoutNullStreams;
   private starting?: Promise<ChildProcessWithoutNullStreams>;
   private readonly pending = new Map<number, PendingRequest>();
   private nextId = 1;
   private disposed = false;
+  private launch?: LaunchCommand;
+
+  connect(): Promise<void> {
+    return this.getChild().then(() => undefined);
+  }
 
   constructor(private readonly options: RpcClientOptions) {}
+
+  get verifiedLaunch(): LaunchCommand | undefined {
+    return this.launch;
+  }
 
   async request<M extends keyof RpcMethods>(
     method: M,
@@ -101,9 +59,19 @@ export class RpcClient {
     if (this.disposed) {
       throw new Error("SoC Composer RPC is disposed.");
     }
+    if (this.options.readOnlyScan && method !== "workspace.inspectTargets" && method !== "project.openSmart") {
+      throw new Error("This backend connection is reserved for read-only Smart Open.");
+    }
     const child = await this.getChild();
-    if (this.disposed || child !== this.child) {
-      throw new Error("SoC Composer backend is disconnected.");
+    return this.send(child, method, params, timeoutMs);
+  }
+
+  private send<M extends keyof RpcMethods>(
+    child: ChildProcessWithoutNullStreams, method: M, params: RpcMethods[M]["params"], timeoutMs: number,
+  ): Promise<RpcMethods[M]["result"]> {
+    if (this.disposed) return Promise.reject(new Error("SoC Composer RPC was disposed."));
+    if (child !== this.child) {
+      return Promise.reject(new Error("SoC Composer backend is disconnected."));
     }
     const id = this.nextId++;
     const request: RpcRequest<M> = { jsonrpc: "2.0", id, method, params };
@@ -134,9 +102,9 @@ export class RpcClient {
   }
 
   private getChild(): Promise<ChildProcessWithoutNullStreams> {
-    if (this.child) {
-      return Promise.resolve(this.child);
-    }
+    if (this.disposed) return Promise.reject(new Error("SoC Composer RPC is disposed."));
+    if (this.starting) return this.starting;
+    if (this.child) return Promise.resolve(this.child);
     this.starting ??= this.start().finally(() => {
       this.starting = undefined;
     });
@@ -144,21 +112,80 @@ export class RpcClient {
   }
 
   private async start(): Promise<ChildProcessWithoutNullStreams> {
-    const { cwd, projectDirectory, pythonPath, command, log } = this.options;
-    const launch = command ?? await resolvePython(cwd, pythonPath, process.env, projectDirectory);
-    const args = command || launch.args[0] === "serve-rpc"
-      ? launch.args : [...launch.args, "-m", "rtl_studio.server.rpc_server"];
-    const env: NodeJS.ProcessEnv = { ...process.env, PYTHONUNBUFFERED: "1" };
-    const sourceDirectory = join(cwd, "src");
-    const source = await stat(sourceDirectory).catch(() => undefined);
-    if (source?.isDirectory()) {
-      env.PYTHONPATH = [sourceDirectory, env.PYTHONPATH].filter(Boolean).join(delimiter);
-    }
-    if (this.disposed) {
-      throw new Error("SoC Composer RPC was disposed.");
-    }
+    const { command, cwd, configuredPathBase, log, pythonPath, requireMethods } = this.options;
+    if (command) return this.spawn(command);
+    const failed: string[] = [];
+    const tryLaunch = async (launch: LaunchCommand): Promise<ChildProcessWithoutNullStreams | undefined> => {
+      let stderr = "";
+      const child = this.spawn(launch, (chunk) => { stderr = (stderr + chunk).slice(-2000); });
+      const timeout = this.options.handshakeTimeoutMs ?? 3_000;
+      try {
+        let methods: string[] | undefined;
+        try {
+          const info = await this.send(child, "backend.capabilities", {}, timeout);
+          if (info?.api !== 1 || info.canvas !== 2 || !info.pyslang || !info.backendVersion
+            || !Array.isArray(info.methods) || info.methods.some((method) => typeof method !== "string")
+            || !info.methods.includes("project.load")) {
+            throw new Error("Incompatible SoC Composer backend capabilities.");
+          }
+          methods = info.methods;
+        } catch (error) {
+          if (!(error instanceof RpcError) || error.code !== -32601) throw error;
+          const ping = await this.send(child, "ping", undefined, timeout);
+          if (!ping?.ok || !ping.pyslang || !ping.version) throw new Error("Incompatible legacy backend.");
+        }
+        if (requireMethods?.some((method) => !methods?.includes(method))) {
+          throw new Error("Backend lacks Smart Open. Install a v2.1-compatible rtl-studio backend.");
+        }
+        if (child !== this.child || this.disposed) throw new Error("SoC Composer RPC was disposed.");
+        this.launch = launch;
+        log?.(`[SoC Composer] Backend ready: ${launch.executable}\n`);
+        return child;
+      } catch (error) {
+        const detail = stderr.trim() || (error instanceof Error ? error.message : String(error));
+        failed.push(`${launch.executable}: ${detail}`);
+        this.stopChild(child, new Error(detail));
+      }
+    };
 
-    const child = spawn(launch.executable, args, { cwd, env, stdio: "pipe", windowsHide: true });
+    const attempted = new Set<string>();
+    const attempt = (launch: LaunchCommand) => {
+      attempted.add(launch.executable);
+      return tryLaunch(launch);
+    };
+    const preferred = this.launch ?? this.options.preferredLaunch;
+    if (preferred) {
+      const child = await attempt(preferred);
+      if (child) return child;
+    }
+    if (pythonPath?.trim()) {
+      const configured = configuredBackend(pythonPath, configuredPathBase ?? cwd);
+      if (!attempted.has(configured.executable)) {
+        const child = await attempt(configured);
+        if (child) return child;
+      }
+      if (this.disposed || !await this.options.allowFallback?.(configured.executable, failed.at(-1) ?? "")) {
+        throw new Error(`The configured SoC Composer Python failed: ${failed.at(-1)}`);
+      }
+    }
+    for await (const launch of backendCandidates(cwd, this.options.env)) {
+      if (this.disposed) break;
+      if (attempted.has(launch.executable)) continue;
+      const child = await attempt(launch);
+      if (child) return child;
+    }
+    if (this.disposed) throw new Error("SoC Composer RPC was disposed.");
+    throw new Error(["No compatible SoC Composer backend found. Install rtl-studio or set socComposer.pythonPath.",
+      ...failed].join("\n"));
+  }
+
+  private spawn(launch: LaunchCommand, captureStderr?: (chunk: string) => void): ChildProcessWithoutNullStreams {
+    if (this.disposed) throw new Error("SoC Composer RPC was disposed.");
+    const { PYTHONPATH, PYTHONHOME, ...env } = this.options.env ?? process.env;
+    const child = spawn(launch.executable, launch.args, {
+      cwd: this.options.cwd, env: { ...env, PYTHONUNBUFFERED: "1", PYTHONSAFEPATH: "1", PYTHONDONTWRITEBYTECODE: "1" },
+      stdio: "pipe", windowsHide: true,
+    });
     this.child = child;
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
     lines.on("line", (line) => {
@@ -166,7 +193,10 @@ export class RpcClient {
         this.receive(line);
       }
     });
-    child.stderr.setEncoding("utf8").on("data", (chunk: string) => log?.(chunk));
+    child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+      captureStderr?.(chunk);
+      this.options.log?.(chunk);
+    });
     child.stdin.on("error", (error) => this.stopChild(child, error));
     child.on("error", (error) => this.stopChild(child, error));
     child.once("close", (code, signal) => {
@@ -187,7 +217,13 @@ export class RpcClient {
       this.options.log?.("SoC Composer backend sent an invalid JSON line.\n");
       return;
     }
-    if (!response || typeof response !== "object" || !("id" in response) || typeof response.id !== "number") {
+    if (!response || typeof response !== "object") return;
+    if ("jsonrpc" in response && response.jsonrpc === "2.0" && "method" in response
+      && response.method === "workspace.scanProgress" && "params" in response) {
+      this.options.onScanProgress?.(response.params as ScanProgress);
+      return;
+    }
+    if (!("id" in response) || typeof response.id !== "number") {
       return;
     }
     const pending = this.pending.get(response.id);
@@ -227,9 +263,7 @@ export class RpcClient {
     this.pending.clear();
     child.stdin.end();
     if (child.exitCode === null && child.signalCode === null) {
-      const timer = setTimeout(() => child.kill(), 1_000);
-      timer.unref();
-      child.once("close", () => clearTimeout(timer));
+      child.kill("SIGKILL");
     }
   }
 }

@@ -1,19 +1,29 @@
-import { basename, dirname, extname, join, resolve } from "node:path";
-import { readFile, readdir, realpath, stat } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
+import { lstat, readFile, realpath, stat } from "node:fs/promises";
 import * as vscode from "vscode";
 import { CanvasView } from "./canvasView";
 import { DrcDiagnosticsManager, quickFixesFor, type QuickFixRequest } from "./diagnostics";
 import { IpTreeProvider } from "./ipTreeProvider";
 import { isMissing, isProjectUri, workspaceRoot, writeTextAtomically } from "./projectPaths";
-import { RpcClient, RpcError, resolvePython } from "./rpcClient";
+import { RpcClient, RpcError } from "./rpcClient";
+import {
+  assertManagedOutput, PREVIEW_SCHEME, PreviewStore, readOutput, rejectExisting, sameContext, saveDraftAs,
+  type ManagedOutput,
+} from "./sessionStore";
+import type { LaunchCommand } from "./backendResolver";
+import type { AddTarget } from "./smartOpen";
 import type {
   CanvasState, CanvasTheme, DiagramFormat, FileKind, HierarchyContext, HierarchyNode, HostMessage, InspectHierarchyResponse,
-  Language, MutationResponse, ProjectResult, RpcMethods, ThemeSetting, VerilatorResult, WidthMismatchResult, WorkspaceScanResult,
+  Choice, Doc, Issue, Language, MutationResponse, Plan, ProjectResult, RequestContext, RpcMethods, ScanProgress,
+  Scope, SessionContext, SessionMode, SmartSession, Snapshot, ThemeSetting, VerilatorResult, WidthMismatchResult,
+  WorkspaceScanResult,
 } from "./types";
 
 interface ProjectSnapshot {
   yamlText: string;
   wrapperCode: string;
+  originalWrapperText?: string;
 }
 
 interface HistoryEntry extends ProjectSnapshot {
@@ -28,7 +38,23 @@ interface ActiveProject {
   state?: CanvasState;
   undo: HistoryEntry[];
   redo: HistoryEntry[];
-  pendingWrapperSave?: { document: vscode.TextDocument; version: number };
+  id: string;
+  mode: SessionMode;
+  lossless: boolean;
+  originalRtl?: string;
+  originalWrapperText?: string;
+  revision: number;
+  fingerprint?: string;
+  inputPaths?: string[];
+  previewUri?: vscode.Uri;
+  yamlPreview?: vscode.Uri;
+  managed?: ManagedOutput;
+  pendingWrapperSave?: { path: string; text: string };
+  wrapperSyncStatus?: "pending" | "conflict" | "failed";
+  overlay?: CanvasState;
+  hasOverlayError?: boolean;
+  children?: Map<string, ActiveProject>;
+
 }
 
 type MutationMethod =
@@ -41,6 +67,17 @@ type MutationMethod =
   | "project.importTable";
 type CursorMessage = { type: "cursorChanged"; fileKind: FileKind; line: number };
 
+const historyLimit = 100;
+const blocked = (state: CanvasState) => (state.stats?.drcErrors ?? 0) > 0
+  || state.drcFindings.some((finding) => finding.severity === "ERROR" && !finding.waived)
+  || state.issues?.some((issue) => issue.severity === "error");
+
+function issueFor(error: unknown): Issue[] {
+  if (error instanceof RpcError && error.data && typeof error.data === "object" && "issues" in error.data
+    && Array.isArray(error.data.issues) && error.data.issues.length) return error.data.issues as Issue[];
+  return [{ code: error instanceof RpcError ? String(error.code) : "HOST_ERROR", severity: "error", message: errorMessage(error) }];
+}
+
 const rpcProjectTimeout = 120_000;
 const tableFilters = { CSV: ["csv"], YAML: ["yaml", "yml"], JSON: ["json"] };
 const sameUri = (a: vscode.Uri, b: vscode.Uri) => a.toString() === b.toString();
@@ -50,7 +87,11 @@ const isMethodNotFound = (error: unknown): boolean =>
   || (error instanceof Error && /method not found/i.test(error.message));
 
 export class CanvasPanel implements vscode.Disposable {
-  private readonly view: CanvasView;
+  private readonly primaryView: CanvasView;
+  private view: CanvasView;
+  private primaryProject?: ActiveProject;
+  private readonly smartViews = new Map<ActiveProject, CanvasView>();
+  private readonly viewVersions = new WeakMap<CanvasView, number>();
   private readonly decoration = vscode.window.createTextEditorDecorationType({
     isWholeLine: true,
     backgroundColor: "rgba(34, 211, 238, 0.20)",
@@ -60,36 +101,45 @@ export class CanvasPanel implements vscode.Disposable {
   });
   private readonly listeners: vscode.Disposable[];
   private readonly clients = new Map<string, RpcClient>();
+  private readonly previews = new PreviewStore();
+  private readonly sessions = new Map<string, ActiveProject>();
+  private readonly plans = new Map<string, { ctx: SessionContext; scope: Scope; plan: Plan }>();
+  private instancePreview?: {
+    ctx: SessionContext;
+    params: Omit<RpcMethods["project.updateInstance"]["params"], "filePath" | "text" | "bundleBuses">;
+    result: Snapshot;
+    baseFingerprint?: string;
+  };
+  private cancelOpen?: (scanId: string) => void;
+
   private readonly highlightTimers = new Map<vscode.TextEditor, NodeJS.Timeout>();
   private project?: ActiveProject;
-  private readonly subProjects = new Map<string, ActiveProject>();
+  private subProjects = new Map<string, ActiveProject>();
   private hierarchyPath: string[] = [];
   private activeViewMode: HierarchyContext["mode"] = "editable";
   private activeSubSpecPath?: string;
   private activeRtlPath?: string;
   private inspectedState?: CanvasState;
   private pendingOperation: Promise<unknown> = Promise.resolve();
-  private textTimer?: NodeJS.Timeout;
+  private readonly textTimers = new Map<ActiveProject, NodeJS.Timeout>();
   private cursorTimer?: NodeJS.Timeout;
-  private wrapperWrite?: vscode.TextDocument;
-  private readonly generatedVersions = new WeakMap<vscode.TextDocument, number>();
   private bundleBuses = true;
   private cursor?: CursorMessage;
   private lintResult?: VerilatorResult;
   private disposed = false;
 
   constructor(
-    extensionUri: vscode.Uri,
+    private readonly extensionUri: vscode.Uri,
     private readonly tree: IpTreeProvider,
     private readonly diagnostics: DrcDiagnosticsManager,
     private readonly output: vscode.OutputChannel,
     private readonly onLanguage: (language: Language) => void,
   ) {
-    this.view = new CanvasView(extensionUri, (message) => this.receive(message), () => this.postSnapshot());
+    this.view = this.primaryView = this.createView();
     this.listeners = [
+      vscode.workspace.registerTextDocumentContentProvider(PREVIEW_SCHEME, this.previews),
       vscode.window.onDidChangeActiveTextEditor((editor) => {
-        if (editor && isProjectUri(editor.document.uri) && this.projectPath !== editor.document.uri.fsPath
-          && this.activeSubSpecPath !== editor.document.uri.fsPath) {
+        if (editor && !this.view.isOpen && isProjectUri(editor.document.uri) && this.projectPath !== editor.document.uri.fsPath) {
           this.watchProject(editor.document.uri);
         } else if (editor) {
           this.selectionChanged(editor);
@@ -102,7 +152,13 @@ export class CanvasPanel implements vscode.Disposable {
       vscode.workspace.onDidChangeTextDocument((event) => this.documentChanged(event)),
       vscode.workspace.onDidSaveTextDocument((document) => this.documentSaved(document)),
       vscode.workspace.onDidOpenTextDocument((document) => this.updateDocumentDiagnostics(document)),
-      vscode.workspace.onDidCloseTextDocument((document) => this.updateDocumentDiagnostics(document)),
+      vscode.workspace.onDidCloseTextDocument((document) => {
+        this.updateDocumentDiagnostics(document);
+        if (sameUri(document.uri, this.activeProject?.uri ?? document.uri) && this.activeProject?.overlay) {
+          this.runInBackground(this.refresh());
+        }
+        this.updateCanAdd();
+      }),
       vscode.workspace.onDidChangeConfiguration((event) => {
         if (event.affectsConfiguration("socComposer.language", this.project?.uri)) {
           this.publishLanguage();
@@ -121,6 +177,7 @@ export class CanvasPanel implements vscode.Disposable {
     ];
     this.bundleBuses = this.configuration().get<boolean>("bundleBuses", true);
     this.publishLanguage();
+    this.updateCanAdd();
   }
 
   get projectPath(): string | undefined {
@@ -133,7 +190,7 @@ export class CanvasPanel implements vscode.Disposable {
   }
 
   private get activeState(): CanvasState | undefined {
-    return this.activeProject?.state ?? this.inspectedState;
+    return this.activeProject?.overlay ?? this.activeProject?.state ?? this.inspectedState;
   }
 
   private get language(): Language {
@@ -168,81 +225,183 @@ export class CanvasPanel implements vscode.Disposable {
   private updateDocumentDiagnostics(document: vscode.TextDocument): void {
     const state = this.activeState;
     if (state && (document.uri.fsPath === state.yamlPath || document.uri.fsPath === this.activeRtlPath)) {
-      this.diagnostics.update(state);
+      this.updateDiagnostics(state);
     }
   }
 
-  private client(root: string, uri = vscode.Uri.file(root)): RpcClient {
-    const projectDirectory = isProjectUri(uri) ? dirname(uri.fsPath) : root;
-    const pythonPath = this.configuration(uri).get<string>("pythonPath");
-    const key = JSON.stringify([root, projectDirectory, pythonPath]);
+  private backendOptions(resource: vscode.Uri, configuredPathBase: string) {
+    return {
+      cwd: this.extensionUri.fsPath,
+      configuredPathBase,
+      pythonPath: this.configuration(resource).get<string>("pythonPath"),
+      timeoutMs: rpcProjectTimeout,
+      log: (message: string) => this.output.append(message),
+      allowFallback: async (_executable: string, error: string) => {
+        const choice = await vscode.window.showWarningMessage(`SoC Composer Python could not start. ${error}`,
+          "Try Auto-Discovery", "Open Settings");
+        if (choice === "Open Settings") await vscode.commands.executeCommand("workbench.action.openSettings", "socComposer.pythonPath");
+        return choice === "Try Auto-Discovery";
+      },
+    };
+  }
+
+  private client(root: string, uri = vscode.Uri.file(root), launch?: LaunchCommand): RpcClient {
+    const options = this.backendOptions(uri, root);
+    const python = options.pythonPath?.trim() ?? "";
+    const key = JSON.stringify([launch, python, /[\\/]/.test(python) && !isAbsolute(python) ? root : ""]);
     let rpc = this.clients.get(key);
     if (!rpc) {
-      rpc = new RpcClient({
-        cwd: root,
-        projectDirectory,
-        pythonPath,
-        timeoutMs: rpcProjectTimeout,
-        log: (message) => this.output.append(message),
-      });
+      rpc = new RpcClient({ ...options, preferredLaunch: launch,
+        ...(launch && { requireMethods: ["project.openSmart", "project.prepareSaveAs"] }) });
       this.clients.set(key, rpc);
-      void this.probeBackend(rpc, root, projectDirectory, pythonPath);
     }
     return rpc;
   }
 
-  private async probeBackend(rpc: RpcClient, cwd: string, projectDirectory: string, pythonPath?: string): Promise<void> {
-    try {
-      const launch = await resolvePython(cwd, pythonPath, process.env, projectDirectory);
-      const command = [launch.executable, ...launch.args].join(" ");
-      this.output.appendLine(`[SoC Composer] Backend Python: ${command}`);
-      const info = await rpc.request("ping", undefined);
-      const methods = Array.isArray(info.methods) ? info.methods : [];
-      this.output.appendLine(
-        `[SoC Composer] Backend ready: rtl_studio ${info.version} (pyslang ${info.pyslang}, verilator ${info.verilator || "unavailable"}, ${methods.length} methods)`,
-      );
-      if (methods.length === 0 || !methods.includes("project.clearLayout") || !methods.includes("project.saveLayout")) {
-        this.output.appendLine(
-          "[SoC Composer] Backend Python environment is outdated; reload window or point socComposer.pythonPath to soc-composer/.venv/bin/python",
-        );
+  createScanClient(resource: vscode.Uri, onScanProgress: (progress: ScanProgress) => void): RpcClient {
+    return new RpcClient({
+      ...this.backendOptions(resource, workspaceRoot(resource) ?? dirname(resource.fsPath)),
+      requireMethods: ["workspace.inspectTargets", "project.openSmart"],
+      readOnlyScan: true,
+      onScanProgress,
+    });
+  }
+
+  setOpenCanceller(cancel: (scanId: string) => void): void {
+    this.cancelOpen = cancel;
+  }
+
+  publishOpenProgress(progress: ScanProgress): void {
+    this.view.post({ type: "openProgress", ...progress });
+  }
+
+  finishOpenProgress(scanId: string): void {
+    for (const view of [this.primaryView, ...this.smartViews.values()]) view.clearOpenProgress(scanId);
+    this.postState();
+  }
+
+  get context(): SessionContext | undefined {
+    const root = this.project;
+    return root ? { sessionId: root.id, revision: root.revision, instancePath: [...this.hierarchyPath] } : undefined;
+  }
+
+  private editable(project = this.activeProject): boolean {
+    return Boolean(project?.state && project.lossless && project.yamlText && !project.overlay && !project.hasOverlayError
+      && !project.pendingWrapperSave && (project.mode !== "existing" || !openDocument(project.uri)?.isDirty));
+  }
+
+  private updateCanAdd(): void {
+    const project = this.activeProject;
+    const rtlDirty = project?.mode === "existing" && project.state && openDocument(vscode.Uri.file(project.state.wrapperPath))?.isDirty;
+    void vscode.commands.executeCommand("setContext", "socComposer.canAdd", this.view.isOpen && this.editable(project) && !rtlDirty);
+  }
+
+  getAddTarget(): AddTarget | undefined {
+    const project = this.activeProject;
+    const ctx = this.context;
+    if (!this.view.isOpen || !this.editable(project) || !ctx || !project) return;
+    const state = this.requireState(project);
+    if (project.managed && openDocument(vscode.Uri.file(project.managed.path))?.isDirty) return;
+    return { ctx, doc: this.doc(project), title: state.topModule,
+      instanceCount: state.nodes.filter((node) => node.kind === "ip").length };
+  }
+
+  async acceptSmart(
+    result: SmartSession, draftPath: string, add?: AddTarget, token?: vscode.CancellationToken, launch?: LaunchCommand,
+  ): Promise<void> {
+    await this.enqueue(async () => {
+      if (token?.isCancellationRequested) return;
+      if (add) {
+        this.assertContext(add.ctx);
+        const project = this.requireActiveProject(add.doc.filePath);
+        if (!this.getAddTarget()) throw new Error("The receiving canvas is no longer editable.");
+        if (result.issues.some((issue) => issue.severity === "error")) throw new Error("Resolve target conflicts before adding IP.");
+        await this.syncProject(project);
+        this.assertContext(add.ctx);
+        this.checkEditable(project, this.requireState(project));
+        if (project.mode === "inspect" && result.lossless === false) {
+          throw new Error("The merge could not preserve the inspected RTL model.");
+        }
+        await this.commitEdit(project, this.snapshot(project), result);
+        return;
       }
-    } catch (error) {
-      if (!this.disposed) {
-        this.output.appendLine(`[SoC Composer] Backend startup probe: ${errorMessage(error)}`);
+      if (result.mode === "existing") {
+        if (!isProjectUri(vscode.Uri.file(result.state.yamlPath))) throw new Error("The backend did not return a project file.");
+        const uri = vscode.Uri.file(result.state.yamlPath);
+        const loaded = await this.loadProject(uri, result, token, launch);
+        if (!loaded || token?.isCancellationRequested) return;
+      } else {
+        if ((result.mode !== "draft" && result.mode !== "inspect") || result.state.yamlPath !== draftPath) {
+          throw new Error("The backend returned an invalid Smart Open session.");
+        }
+        const uri = vscode.Uri.file(draftPath);
+        const rpc = this.client(workspaceRoot(uri) ?? dirname(draftPath), uri, launch);
+        const project = this.newProject(uri, draftPath, result.mode, rpc);
+        project.originalRtl = result.originalRtl;
+        project.lossless = result.lossless;
+        const state = this.validateState(project, result.state, result.state.hierarchyContext);
+        this.activateProject(project, true);
+        this.publish(project, state, result.yamlText, result);
       }
-    }
+      await this.showActiveRtl(false);
+      await this.view.open(true);
+      this.updateCanAdd();
+    });
   }
 
   scan(root: string): Promise<WorkspaceScanResult> {
-    return this.client(root).request("workspace.scan", { workspaceRoot: root });
+    const client = this.client(root);
+    return client.request("workspace.scan", { workspaceRoot: root });
   }
 
-  async projectForWrapper(uri: vscode.Uri): Promise<vscode.Uri | undefined> {
-    const path = await realpath(uri.fsPath).catch(() => uri.fsPath);
-    for (const wrapper of [this.activeRtlPath, this.project?.state?.wrapperPath]) {
-      if (wrapper && path === await realpath(wrapper).catch(() => wrapper)) return this.project?.uri;
-    }
-    const directory = dirname(uri.fsPath);
-    const stem = basename(uri.fsPath, extname(uri.fsPath));
-    const names = await readdir(directory).catch((error): string[] => {
-      if (isMissing(error)) return [];
-      throw error;
-    });
-    for (const suffix of [".soc.yaml", ".composer.yaml", ".stitch.yaml"]) {
-      const sibling = `${stem}${suffix}`;
-      if (names.includes(sibling)) return vscode.Uri.file(join(directory, sibling));
-    }
-    for (const name of names.sort()) {
-      const candidate = vscode.Uri.file(join(directory, name));
-      if (!isProjectUri(candidate)) continue;
-      try {
-        const rpc = this.client(workspaceRoot(candidate) ?? directory, candidate);
-        const { state } = await rpc.request("project.load", { filePath: candidate.fsPath, text: await this.readSpec(candidate) });
-        if (state.wrapperPath === path) return candidate;
-      } catch (error) {
-        this.output.appendLine(`${name}: ${errorMessage(error)}`);
+  private createView(): CanvasView {
+    const view = new CanvasView(this.extensionUri, (message) => {
+      if (view === this.view) this.receive(message);
+    }, () => {
+      if (view === this.view) this.postSnapshot();
+    }, () => {
+      const owner = view === this.primaryView ? this.primaryProject
+        : [...this.smartViews].find(([, candidate]) => candidate === view)?.[0];
+      if (owner && view.isActive && view !== this.view) {
+        this.runInBackground(this.enqueue(async () => {
+          if (!view.isActive || this.view === view) return;
+          this.activateProject(owner);
+          this.publish(owner, this.requireState(owner), this.snapshot(owner).yamlText);
+          await this.showActiveRtl(true);
+        }));
       }
-    }
+      this.updateCanAdd();
+    }, () => this.canvasClosed(view));
+    return view;
+  }
+
+  private canvasClosed(view: CanvasView): void {
+    this.viewVersions.delete(view);
+    this.updateCanAdd();
+    const project = [...this.smartViews].find(([, item]) => item === view)?.[0]
+      ?? (view === this.primaryView ? this.primaryProject : undefined);
+    if (this.disposed || !project || project.mode === "existing" || !project.yamlText) return;
+    void Promise.resolve(vscode.window.showInformationMessage("This canvas has an unsaved draft.", "Save As", "Keep Draft", "Discard"))
+      .then(async (choice) => {
+        if (choice === "Save As") {
+          await this.open(project.uri);
+          await this.saveDraft();
+        } else if (choice === "Discard" && !view.isOpen) {
+          this.sessions.delete(project.uri.fsPath);
+          this.smartViews.delete(project);
+          if (project === this.project) {
+            this.project = undefined;
+            this.resetHierarchy();
+            this.tree.setProject();
+            this.diagnostics.clear();
+          }
+        }
+      }).catch((error) => this.output.appendLine(errorMessage(error)));
+  }
+
+  storedDrafts(): { uri: vscode.Uri; name: string }[] {
+    return [...this.sessions.values()].filter((project) => project.mode !== "existing" && project.yamlText)
+      .map((project) => ({ uri: project.uri, name: project.state?.topModule ?? "Draft" }));
   }
 
   watchProject(uri: vscode.Uri): void {
@@ -267,11 +426,14 @@ export class CanvasPanel implements vscode.Disposable {
       }
       await this.showActiveRtl(preserveFocus && this.hierarchyPath.length > 0);
       await this.view.open(preserveFocus);
+      this.updateCanAdd();
     });
   }
 
-  async refresh(): Promise<void> {
+  async refresh(bundleBuses?: boolean, expectedContext?: SessionContext): Promise<void> {
     await this.enqueue(async () => {
+      this.assertContext(expectedContext);
+      if (bundleBuses !== undefined) this.bundleBuses = bundleBuses;
       const root = this.project;
       if (!root) return;
       await this.syncProject(root, true);
@@ -284,8 +446,9 @@ export class CanvasPanel implements vscode.Disposable {
     });
   }
 
-  async drillToPath(instancePath: string[]): Promise<void> {
+  async drillToPath(instancePath: string[], expectedContext?: SessionContext): Promise<void> {
     await this.enqueue(async () => {
+      this.assertContext(expectedContext);
       if (instancePath.length) {
         await this.drillInto(instancePath);
       } else {
@@ -303,39 +466,42 @@ export class CanvasPanel implements vscode.Disposable {
 
   private async drillInto(instancePath: string[]): Promise<void> {
     const root = this.requireProject();
-    const text = await this.readSpec(root.uri);
+    const text = await this.readSpec(root);
     const response = await root.rpc.request("project.inspectHierarchy", {
       filePath: root.uri.fsPath, text, instancePath, bundleBuses: this.bundleBuses,
     });
-    if (await this.readSpec(root.uri) !== text) {
+    if (await this.readSpec(root) !== text) {
       throw new Error("The project changed while inspecting the hierarchy. Try again.");
     }
     await this.showHierarchy(root, instancePath, response);
   }
 
   private async showHierarchy(root: ActiveProject, instancePath: string[], response: InspectHierarchyResponse): Promise<void> {
-    const { mode, breadcrumb } = response;
+    const { breadcrumb } = response;
+    const mode = root.mode !== "existing" ? "readonly_rtl" : response.mode;
     const base = dirname(root.uri.fsPath);
     const subSpecPath = response.subSpecPath ? resolve(base, response.subSpecPath) : undefined;
     const rtlFile = response.rtlFile ? resolve(base, response.rtlFile)
       : resolve(subSpecPath ? dirname(subSpecPath) : base, response.state.wrapperPath);
-    const hierarchyContext = response.state.hierarchyContext ?? {
-      mode, breadcrumb, rtlFile, specPath: subSpecPath, canPromoteEditable: mode === "readonly_rtl",
+    const hierarchyContext = {
+      ...response.state.hierarchyContext, mode, breadcrumb, rtlFile, specPath: subSpecPath,
+      canPromoteEditable: mode === "readonly_rtl" && root.mode === "existing",
     };
     let state: CanvasState = { ...response.state, hierarchyContext };
     let subProject: ActiveProject | undefined;
     let yamlText: string | undefined;
-    if (mode === "editable") {
+    if (mode === "editable" && root.mode === "existing") {
       if (!subSpecPath) throw new Error("The editable sub-canvas spec is missing.");
       const uri = vscode.Uri.file(subSpecPath);
       const backendPath = await realpath(subSpecPath);
       if (backendPath === root.backendPath) throw new Error("The sub-canvas resolves to the root spec.");
-      subProject = this.subProjects.get(subSpecPath) ?? { uri, backendPath, rpc: root.rpc, undo: [], redo: [] };
+      subProject = this.subProjects.get(subSpecPath) ?? this.newProject(uri, backendPath, "existing", root.rpc);
       state = this.validateState(subProject, state, hierarchyContext);
       yamlText = response.yamlText ?? await readFile(backendPath, "utf8");
     } else if (state.protocolVersion !== 2) {
       throw new Error("The SoC Composer backend must support canvas protocol version 2.");
     }
+    if (subProject && !subProject.state) await this.captureOutput(subProject, state, response.inputPaths);
     const editor = await this.showRtl(rtlFile, true, subProject, state);
     this.hierarchyPath = [...instancePath];
     this.activeViewMode = mode;
@@ -344,13 +510,11 @@ export class CanvasPanel implements vscode.Disposable {
     this.inspectedState = mode === "readonly_rtl" ? state : undefined;
     this.resetCanvasCursor();
     if (subProject && yamlText !== undefined) {
-      if (subProject.yamlText !== yamlText) {
-        subProject.undo.length = 0;
-        subProject.redo.length = 0;
-      }
+
       this.subProjects.set(subProject.uri.fsPath, subProject);
-      this.publish(subProject, state, yamlText);
+      this.publish(subProject, state, yamlText, response);
     } else {
+      this.advanceRevision();
       this.publishCanvas(state);
     }
     this.publishRtlCursor(editor);
@@ -365,19 +529,32 @@ export class CanvasPanel implements vscode.Disposable {
     }
     const root = await this.syncProject(this.requireProject());
     const state = this.requireState(root);
-    const editor = await this.showRtl(state.wrapperPath, true, root, state);
+    const editor = await this.showRtl(root.originalRtl ?? state.wrapperPath, true, root, state);
     this.resetHierarchy();
-    this.activeRtlPath = state.wrapperPath;
+    this.activeRtlPath = root.originalRtl ?? state.wrapperPath;
+    this.advanceRevision();
     this.publishCanvas(state);
     this.publishRtlCursor(editor);
   }
 
   private async promoteSubProject(): Promise<void> {
+    if (!this.hierarchyPath.length && this.activeProject?.mode === "inspect") {
+      const project = this.activeProject;
+      this.checkSpecEditable(project);
+      const result = await project.rpc.request("project.load", this.doc(project));
+      const state = this.validateState(project, result.state, result.state.hierarchyContext);
+      if (result.lossless === false) throw new Error("This RTL model cannot be edited losslessly.");
+      project.mode = "draft";
+      this.publish(project, state, result.yamlText, result);
+      await this.showActiveRtl(true);
+      return;
+    }
     if (this.activeViewMode !== "readonly_rtl" || !this.hierarchyPath.length) return;
     const root = this.requireProject();
+    if (root.mode !== "existing") throw new Error("Open the RTL instance in its own draft to edit it.");
     const instancePath = this.hierarchyPath;
     const response = await root.rpc.request("project.promoteSubProject", {
-      filePath: root.uri.fsPath, text: await this.readSpec(root.uri), instancePath, bundleBuses: this.bundleBuses,
+      filePath: root.uri.fsPath, text: await this.readSpec(root), instancePath, bundleBuses: this.bundleBuses,
     });
     if (response.mode !== "editable" || !response.subSpecPath) {
       throw new Error("The backend could not create an editable sub-canvas.");
@@ -390,25 +567,44 @@ export class CanvasPanel implements vscode.Disposable {
     method: M,
     params: Omit<RpcMethods[M]["params"], "filePath" | "text" | "bundleBuses">,
     expectedPath = this.activeProject?.uri.fsPath,
-  ): Promise<void> {
+    expectedContext?: SessionContext,
+  ): Promise<{ applied?: number; issues?: Issue[] } | undefined> {
     const layoutOnly = method === "project.saveLayout" || method === "project.clearLayout";
-    if (this.reportReadonly(layoutOnly)) return;
-    await this.enqueue(async () => {
-      if (this.reportReadonly(layoutOnly)) return;
+    return this.enqueue(async () => {
+      this.assertContext(expectedContext);
+      if (this.reportReadonly(layoutOnly && !expectedContext)) {
+        if (expectedContext) throw new Error("The canvas is read-only.");
+        return;
+      }
       const project = await this.syncProject(this.requireActiveProject(expectedPath));
+      this.assertContext(expectedContext);
       const previous = this.snapshot(project);
       if (layoutOnly) this.checkSpecEditable(project);
       else this.checkEditable(project, this.requireState(project));
+      if (project.mode === "inspect") await this.validateFork(project);
       let result: MutationResponse | WidthMismatchResult;
       try {
-        result = await project.rpc.request(method, {
-          ...params, filePath: project.uri.fsPath, text: previous.yamlText, bundleBuses: this.bundleBuses,
-        } as RpcMethods[M]["params"]);
+        const change = method === "project.updateInstance"
+          ? params as Omit<RpcMethods["project.updateInstance"]["params"], "filePath" | "text" | "bundleBuses">
+          : undefined;
+        const preview = change && this.instancePreview && change.instanceName === this.instancePreview.params.instanceName
+          && change.params !== undefined ? this.instancePreview : undefined;
+        if (preview && expectedContext && change) {
+          if (!sameContext(preview.ctx, this.context) || change.instanceName !== preview.params.instanceName
+            || change.newName !== preview.params.newName || !this.sameParameters(change.params, preview.params.params)) {
+            throw new Error("Instance edits changed. Preview the new values first.");
+          }
+          const base = await project.rpc.request("project.load", this.doc(project));
+          if (base.fingerprint !== preview.baseFingerprint || await this.readSpec(project) !== previous.yamlText) {
+            throw new Error("Instance preview is stale. Preview the updated design again.");
+          }
+          result = preview.result;
+        } else {
+          result = await project.rpc.request(method, { ...params, ...this.doc(project) } as RpcMethods[M]["params"]);
+        }
       } catch (error) {
-        if (layoutOnly && isMethodNotFound(error)) {
-          this.output.appendLine(
-            `[SoC Composer] ${method} failed with Method not found. Backend Python environment is outdated; reload window or point socComposer.pythonPath to soc-composer/.venv/bin/python`,
-          );
+        if (layoutOnly && isMethodNotFound(error) && !expectedContext) {
+          this.output.appendLine(`[SoC Composer] ${method} failed with Method not found. Backend Python environment is outdated; reload window or point socComposer.pythonPath to an updated backend`);
           return;
         }
         throw error;
@@ -418,10 +614,7 @@ export class CanvasPanel implements vscode.Disposable {
         this.view.post({ type: "widthMismatch", prompt: { ...prompt, screenX: 0, screenY: 0 } });
         return;
       }
-      if (await this.applyMutation(project, previous, result, layoutOnly)) {
-        project.undo.push({ ...previous, layoutOnly });
-        project.redo.length = 0;
-      }
+      await this.commitEdit(project, previous, result, layoutOnly);
       const widthMismatches = result.widthMismatches ?? [];
       if (method === "project.smartConnect" || (method === "project.connectBus" && widthMismatches.length > 0)) {
         this.view.post({
@@ -431,7 +624,32 @@ export class CanvasPanel implements vscode.Disposable {
           this.output.appendLine(`Smart Connect skipped ${widthMismatches.length} connection(s) due to width mismatches.`);
         }
       }
+      return { applied: result.applied, issues: result.issues };
     });
+  }
+
+  private sameParameters(left: Record<string, string> = {}, right: Record<string, string> = {}): boolean {
+    return Object.keys(left).length === Object.keys(right).length
+      && Object.keys(left).every((key) => Object.hasOwn(right, key) && right[key] === left[key]);
+  }
+
+  private async validateFork(project: ActiveProject): Promise<void> {
+    const base = await project.rpc.request("project.load", this.doc(project));
+    this.validateState(project, base.state);
+    if (base.lossless === false) throw new Error("The inspected RTL cannot be edited losslessly.");
+  }
+
+  private async commitEdit(project: ActiveProject, previous: ProjectSnapshot, result: ProjectResult, layoutOnly = false): Promise<void> {
+    await this.applyMutation(project, previous, result, layoutOnly, () => {
+      this.pushHistory(project.undo, { ...previous, layoutOnly });
+      project.redo.length = 0;
+      if (project.mode === "inspect") project.mode = "draft";
+    });
+  }
+
+  private pushHistory(history: HistoryEntry[], entry: HistoryEntry): void {
+    history.push(entry);
+    if (history.length > historyLimit) history.shift();
   }
 
   async exportTable(): Promise<void> {
@@ -451,7 +669,7 @@ export class CanvasPanel implements vscode.Disposable {
     const { outputPath } = await this.enqueue(async () => {
       const active = await this.syncProject(this.requireActiveProject(project.uri.fsPath));
       return active.rpc.request("project.exportTable", {
-        filePath: active.uri.fsPath, text: this.snapshot(active).yamlText, outputPath: destination.fsPath, format,
+        filePath: active.uri.fsPath, text: await this.readSpec(active), outputPath: destination.fsPath, format,
       });
     });
     void vscode.window.showInformationMessage(`Exported connection table to ${basename(outputPath)}.`);
@@ -472,11 +690,15 @@ export class CanvasPanel implements vscode.Disposable {
     await this.mutate("project.importTable", { tablePath: table.fsPath }, project.uri.fsPath);
   }
 
-  requestDiagramExport(format: DiagramFormat): void {
+  async requestDiagramExport(format: DiagramFormat): Promise<void> {
+    this.requireProject();
+    await this.view.open();
     this.view.post({ type: "requestExportDiagram", format });
   }
 
-  openSearch(): void {
+  async openSearch(): Promise<void> {
+    this.requireProject();
+    await this.view.open();
     this.view.post({ type: "openSearch" });
   }
 
@@ -494,33 +716,22 @@ export class CanvasPanel implements vscode.Disposable {
     if (!destination) return;
     const bytes = format === "svg" ? Buffer.from(content, "utf8")
       : Buffer.from(content.replace(/^data:image\/png;base64,/i, ""), "base64");
-    await vscode.workspace.fs.writeFile(destination, bytes);
-  }
-
-  async reverseImport(sources: string[], topModule: string, destination: vscode.Uri): Promise<void> {
-    await this.enqueue(async () => {
-      const exists = await vscode.workspace.fs.stat(destination).then(() => true, (error) => {
-        if (error instanceof vscode.FileSystemError && error.code === "FileNotFound") {
-          return false;
-        }
-        throw error;
-      });
-      if (exists) {
-        throw new Error("Choose a new filename for the reverse-imported project.");
-      }
-      const rpc = this.client(workspaceRoot(destination) ?? dirname(destination.fsPath), destination);
-      const result = await rpc.request("project.reverseImport", {
-        sources, topModule, outputYamlPath: destination.fsPath, bundleBuses: this.bundleBuses,
-      });
-      this.output.appendLine(JSON.stringify(result.report, null, 2));
-    });
-    await this.open(destination);
+    if (destination.scheme !== "file" || extname(destination.fsPath).toLowerCase() !== `.${format}`) {
+      throw new Error(`Choose a local .${format} file.`);
+    }
+    if (format === "svg") await writeTextAtomically(destination.fsPath, content);
+    else await writeTextAtomically(destination.fsPath, bytes);
   }
 
   async applyQuickFix(request: QuickFixRequest): Promise<void> {
+    this.assertContext(request.ctx);
+    const active = this.activeState;
+    const current = active?.drcFindings.some((finding) => finding.ruleId === request.finding.ruleId
+      && finding.endpoint === request.finding.endpoint && finding.net === request.finding.net
+      && !finding.waived && (!request.findingId || finding.id === request.findingId));
+    if (!current || active?.yamlPath !== request.projectPath) throw new Error("The diagnostic belongs to an older canvas revision.");
     if (request.fix.action === "locate") {
-      const path = request.projectPath || this.requireProject().uri.fsPath;
-      await this.open(vscode.Uri.file(path), false);
+      await this.view.open(false);
       const line = request.finding.verilogLine || this.findHighlightLine(request.finding.endpoint);
       if (line) this.setCursor("verilog", line);
       return;
@@ -542,7 +753,7 @@ export class CanvasPanel implements vscode.Disposable {
       endpoint: request.fix.endpoint ?? request.finding.endpoint,
       ruleId: request.fix.ruleId ?? request.finding.ruleId,
       reason: reason?.trim(),
-    }, request.projectPath);
+    }, request.projectPath, request.ctx);
   }
 
   async switchLanguage(language: Language = this.language === "en" ? "zh" : "en"): Promise<void> {
@@ -564,24 +775,78 @@ export class CanvasPanel implements vscode.Disposable {
   }
 
   async openSpecYaml(uri = this.activeProject?.uri): Promise<void> {
-    if (uri) {
-      await vscode.window.showTextDocument(uri, { viewColumn: vscode.ViewColumn.One, preview: false });
-    }
+    if (!uri) return;
+    const project = this.activeProject;
+    const resource = project && project.mode !== "existing" && sameUri(uri, project.uri) ? project.yamlPreview : uri;
+    if (resource) await vscode.window.showTextDocument(resource, { viewColumn: vscode.ViewColumn.One, preview: false });
+  }
+
+  async showWrapperPreview(): Promise<void> {
+    const project = this.activeProject;
+    const state = this.activeState;
+    if (!project || !state) throw new Error("Open a SoC Composer canvas to preview its RTL wrapper.");
+    const code = project.mode === "inspect" && project.yamlText
+      ? (await project.rpc.request("project.load", this.doc(project))).state : state;
+    const uri = this.previews.update(project.id, code.wrapperPath, code.wrapperCode);
+    await vscode.window.showTextDocument(uri, { viewColumn: vscode.ViewColumn.One, preview: false });
+  }
+
+  async saveDraft(expectedContext = this.context): Promise<void> {
+    const project = this.requireActiveProject(this.activeProject?.uri.fsPath);
+    if (project.mode === "existing" || !project.yamlText) throw new Error("Open a serializable draft to save it as .soc.yaml.");
+    const destination = await vscode.window.showSaveDialog({
+      title: "Save Draft as .soc.yaml",
+      defaultUri: vscode.Uri.file(join(dirname(project.uri.fsPath), `${this.requireState(project).topModule}.soc.yaml`)),
+      filters: { "SoC Composer YAML": ["yaml"] },
+    });
+    if (!destination) return;
+    await this.enqueue(async () => {
+      this.assertContext(expectedContext);
+      if (project !== this.activeProject || project.mode === "existing") throw new Error("The active draft changed.");
+      const doc = this.doc(project);
+      const { result, destination: path } = await saveDraftAs(destination, doc, (path) =>
+        project.rpc.request("project.prepareSaveAs", { ...doc, destination: path,
+          ...(project.originalRtl && { originalRtl: project.originalRtl }) }));
+      const oldPath = project.uri.fsPath;
+      project.uri = vscode.Uri.file(path);
+      project.backendPath = path;
+      project.mode = "existing";
+      project.originalRtl = undefined;
+      project.undo.length = 0;
+      project.redo.length = 0;
+      this.sessions.delete(oldPath);
+      this.sessions.set(path, project);
+      this.publish(project, this.validateState(project, result.state), result.yamlText, result);
+      await this.showActiveRtl(true);
+      void vscode.window.showInformationMessage(`Saved ${basename(path)}.`);
+    });
   }
 
   async generateWrapper(): Promise<void> {
     const projectPath = this.activeProject?.uri.fsPath;
     await this.enqueue(async () => {
       if (this.reportReadonly()) return;
-      const project = await this.syncProject(this.requireActiveProject(projectPath));
-      const outputPath = await this.generate(project);
-      void vscode.window.showInformationMessage(`Generated ${basename(outputPath)}.`);
+      const project = await this.syncProject(this.requireActiveProject(projectPath), true);
+      if (project.mode !== "existing") throw new Error("Save the draft before generating an RTL file.");
+      const state = this.requireState(project);
+      this.checkEditable(project, state);
+      if (blocked(state)) throw new Error("Resolve blocking design findings before generating the RTL wrapper.");
+      await this.checkWrapperTarget(project, state, project.inputPaths);
+      if (project.managed) {
+        await this.writeWrapper(project, state, project.managed);
+      } else {
+        await rejectExisting(state.wrapperPath);
+        await writeTextAtomically(state.wrapperPath, state.wrapperCode, undefined, () => this.checkSpecEditable(project));
+        project.managed = await readOutput(state.wrapperPath);
+      }
+      void vscode.window.showInformationMessage(`Generated ${basename(state.wrapperPath)}.`);
     });
   }
 
-  async runVerilator(): Promise<void> {
+  async runVerilator(expectedContext?: SessionContext): Promise<void> {
     const projectPath = this.activeProject?.uri.fsPath;
     await this.enqueue(async () => {
+      this.assertContext(expectedContext);
       if (this.reportReadonly()) return;
       try {
         const project = await this.syncProject(this.requireActiveProject(projectPath));
@@ -591,6 +856,7 @@ export class CanvasPanel implements vscode.Disposable {
         this.output.appendLine([result.message, result.stderr].filter(Boolean).join("\n"));
         this.lintResult = { type: "verilatorResult", passed: result.passed, walltimeMs: result.walltimeMs, message: result.message };
       } catch (error) {
+        if (expectedContext) throw error;
         this.lintResult = { type: "verilatorResult", passed: false, message: errorMessage(error) };
       }
       this.view.post(this.lintResult);
@@ -606,29 +872,33 @@ export class CanvasPanel implements vscode.Disposable {
     });
   }
 
-  async moveHistory(from: "undo" | "redo"): Promise<void> {
+  async moveHistory(from: "undo" | "redo", expectedContext = this.context): Promise<void> {
     const projectPath = this.activeProject?.uri.fsPath;
     await this.enqueue(async () => {
+      this.assertContext(expectedContext);
       if (!this.project || this.reportReadonly()) return;
       const project = await this.syncProject(this.requireActiveProject(projectPath));
+      this.assertContext(expectedContext);
       const target = project[from].at(-1);
       if (!target) return;
       const previous = this.snapshot(project);
       if (target.layoutOnly) this.checkSpecEditable(project);
       else this.checkEditable(project, this.requireState(project));
-      const { state } = await project.rpc.request("project.updateText", {
-        filePath: project.uri.fsPath, text: target.yamlText, bundleBuses: this.bundleBuses,
+      const result = await project.rpc.request("project.updateText", {
+        ...this.doc(project), text: target.yamlText,
       });
       await this.applyMutation(project, previous, {
-        state: { ...state, wrapperCode: target.wrapperCode }, yamlText: target.yamlText,
-      }, target.layoutOnly);
-      project[from].pop();
-      project[from === "undo" ? "redo" : "undo"].push({ ...previous, layoutOnly: target.layoutOnly });
+        ...result, state: { ...result.state, wrapperCode: target.wrapperCode }, yamlText: target.yamlText,
+      }, target.layoutOnly, () => {
+        project[from].pop();
+        this.pushHistory(project[from === "undo" ? "redo" : "undo"], { ...previous, layoutOnly: target.layoutOnly });
+        project.originalWrapperText = target.originalWrapperText;
+      });
     });
   }
 
-  async revealRtl(path: string, line: number, wrapperLine?: number): Promise<void> {
-    await this.reveal(vscode.Uri.file(path), line);
+  async revealRtl(path: string | vscode.Uri, line: number, wrapperLine?: number): Promise<void> {
+    await this.reveal(typeof path === "string" ? vscode.Uri.file(path) : path, line);
     if (!this.hierarchyPath.length && wrapperLine && wrapperLine > 0) {
       clearTimeout(this.cursorTimer);
       this.setCursor("verilog", wrapperLine);
@@ -670,75 +940,139 @@ export class CanvasPanel implements vscode.Disposable {
   }
 
   private reportReadonly(silent = false): boolean {
-    if (this.activeViewMode === "editable") return false;
-    if (!silent) {
-      void vscode.window.showInformationMessage("This RTL canvas is read-only. Create an editable sub-canvas to make changes.");
-    }
+    if (this.activeViewMode === "editable" && this.activeProject?.lossless !== false) return false;
+    if (!silent) void vscode.window.showInformationMessage("This RTL canvas is read-only. Save a serializable model as a separate project to continue.");
     return true;
   }
 
-  private async resetClients(): Promise<void> {
-    for (const rpc of this.clients.values()) {
-      rpc.dispose();
-    }
-    this.clients.clear();
-    if (this.project) {
-      const uri = this.project.uri;
-      const instancePath = this.hierarchyPath;
-      this.project = undefined;
-      await this.sync(uri);
-      if (instancePath.length) await this.drillInto(instancePath);
+  private assertContext(expected?: SessionContext): void {
+    if (expected && !sameContext(expected, this.context)) {
+      throw new RpcError(-32010, "The canvas changed. Review the latest revision and retry.");
     }
   }
 
-  private readSpec(uri: vscode.Uri): Promise<string> {
-    const document = openDocument(uri);
-    return document?.isDirty ? Promise.resolve(document.getText()) : readFile(uri.fsPath, "utf8");
+  private advanceRevision(): void {
+    if (this.project) this.project.revision++;
+    this.plans.clear();
+    this.instancePreview = undefined;
+  }
+
+  private async resetClients(): Promise<void> {
+    for (const rpc of this.clients.values()) rpc.dispose();
+    this.clients.clear();
+    for (const project of this.sessions.values()) {
+      project.rpc = this.client(workspaceRoot(project.uri) ?? dirname(project.uri.fsPath), project.uri);
+      for (const child of project.children?.values() ?? []) child.rpc = project.rpc;
+    }
+  }
+
+  private doc(project: ActiveProject): Doc {
+    return { filePath: project.uri.fsPath, text: this.snapshot(project).yamlText, bundleBuses: this.bundleBuses };
+  }
+
+  private readSpec(project: ActiveProject): Promise<string> {
+    if (project.mode !== "existing") return Promise.resolve(project.yamlText ?? "");
+    const document = openDocument(project.uri);
+    return document?.isDirty ? Promise.resolve(document.getText()) : readFile(project.backendPath, "utf8");
+  }
+
+  private newProject(uri: vscode.Uri, backendPath: string, mode: SessionMode, rpc?: RpcClient): ActiveProject {
+    return {
+      uri, backendPath, mode, id: randomUUID(), revision: 0, lossless: true, undo: [], redo: [],
+      rpc: rpc ?? this.client(workspaceRoot(uri) ?? dirname(uri.fsPath), uri),
+    };
+  }
+
+  private activateProject(project: ActiveProject, standalone = false): void {
+    if (standalone && !this.smartViews.has(project)) this.smartViews.set(project, this.createView());
+    const view = this.smartViews.get(project) ?? this.primaryView;
+    if (this.project === project && this.view === view) return;
+    this.view = view;
+    if (view === this.primaryView) this.primaryProject = project;
+    this.project = project;
+    this.sessions.set(project.uri.fsPath, project);
+    this.subProjects = project.children ??= new Map();
+    this.bundleBuses = this.configuration(project.uri).get<boolean>("bundleBuses", true);
+    this.resetHierarchy();
+    this.advanceRevision();
+    this.diagnostics.clear();
+    this.publishLanguage();
   }
 
   private async sync(uri: vscode.Uri): Promise<ActiveProject> {
-    const changedProject = !this.project || !sameUri(this.project.uri, uri);
-    if (changedProject) {
-      clearTimeout(this.textTimer);
-      this.project = {
-        uri,
-        rpc: this.client(workspaceRoot(uri) ?? dirname(uri.fsPath), uri),
-        backendPath: await realpath(uri.fsPath),
-        undo: [], redo: [],
-      };
-      this.subProjects.clear();
-      this.resetHierarchy();
-      this.diagnostics.clear();
-      this.tree.setProject();
-      this.publishLanguage();
+    const project = await this.loadProject(uri);
+    if (!project) throw new Error("SoC Composer could not load the project.");
+    return project;
+  }
+
+  private async loadProject(
+    uri: vscode.Uri, smart?: Snapshot, token?: vscode.CancellationToken, launch?: LaunchCommand,
+  ): Promise<ActiveProject | undefined> {
+    const existing = this.sessions.get(uri.fsPath);
+    if (existing) {
+      await this.syncProject(existing, Boolean(smart));
+      if (token?.isCancellationRequested) return;
+      if (existing !== this.project || smart && !this.smartViews.has(existing)) {
+        if (launch) existing.rpc = this.client(workspaceRoot(uri) ?? dirname(uri.fsPath), uri, launch);
+        this.activateProject(existing, Boolean(smart));
+        this.publish(existing, this.requireState(existing), this.snapshot(existing).yamlText);
+      }
+      return existing;
     }
-    return this.syncProject(this.requireProject());
+    const rpc = this.client(workspaceRoot(uri) ?? dirname(uri.fsPath), uri, launch);
+    const project = this.newProject(uri, await realpath(uri.fsPath), "existing", rpc);
+    project.originalRtl = smart && "originalRtl" in smart ? smart.originalRtl as string | undefined : undefined;
+    const text = await readFile(project.backendPath, "utf8");
+    const bundleBuses = this.configuration(uri).get<boolean>("bundleBuses", true);
+    const result = smart?.yamlText === text ? smart : await project.rpc.request("project.load", {
+      filePath: uri.fsPath, text, bundleBuses,
+    });
+    const state = this.validateState(project, result.state, result.state.hierarchyContext);
+    if (await readFile(project.backendPath, "utf8") !== text || await realpath(uri.fsPath) !== project.backendPath) {
+      throw new Error("The project changed during loading. Try again.");
+    }
+    await this.captureOutput(project, state, result.inputPaths);
+    if (token?.isCancellationRequested) return;
+    this.activateProject(project, Boolean(smart));
+    this.publish(project, state, text, result);
+    if (openDocument(uri)?.isDirty) await this.syncProject(project);
+    return project;
   }
 
   private async syncProject(project: ActiveProject, force = false): Promise<ActiveProject> {
     const { uri } = project;
-    const text = await this.readSpec(uri);
-    if (!force && project.state && project.yamlText === text) return project;
+    const text = await this.readSpec(project);
+    const dirty = project.mode === "existing" && Boolean(openDocument(uri)?.isDirty);
+    if (!force && project.state && !project.overlay && !project.hasOverlayError && project.yamlText === text && !dirty) return project;
+    if (!text && project.mode === "inspect") return project;
     try {
-      const result = await project.rpc.request(
-        project.state ? "project.updateText" : "project.load", { filePath: uri.fsPath, text, bundleBuses: this.bundleBuses },
-      );
+      const result = await project.rpc.request("project.updateText", { filePath: uri.fsPath, text, bundleBuses: this.bundleBuses });
       const state = this.validateState(project, result.state);
-      if (await this.readSpec(uri) !== text) {
+      if (await this.readSpec(project) !== text || Boolean(openDocument(uri)?.isDirty) !== dirty) {
         throw new Error("The project changed during synchronization.");
       }
-      if (project.yamlText !== text) {
-        project.undo.length = 0;
-        project.redo.length = 0;
+      this.diagnostics.clearTextError(uri);
+      project.hasOverlayError = false;
+      if (dirty) {
+        project.overlay = state;
+        if (project === this.activeProject) {
+          this.advanceRevision();
+          this.publishCanvas(state);
+        }
+      } else {
+        const previous = project.state && this.snapshot(project);
+        if (previous && project.yamlText !== text) {
+          this.pushHistory(project.undo, { ...previous, layoutOnly: false });
+          project.redo.length = 0;
+        }
+        this.publish(project, state, text, result);
       }
-      this.publish(project, state, text);
     } catch (error) {
       if (openDocument(uri) && error instanceof RpcError) {
         const line = /^Line (\d+):/i.exec(error.message);
+        project.hasOverlayError = true;
         this.diagnostics.showTextError(uri, error.message, line ? Number(line[1]) : 1);
-      }
-      if (project === this.activeProject && !project.state) {
-        this.postState();
+        this.updateCanAdd();
       }
       throw error;
     }
@@ -772,84 +1106,115 @@ export class CanvasPanel implements vscode.Disposable {
     this.resetCanvasCursor();
   }
 
-  private publish(project: ActiveProject, state: CanvasState, yamlText: string): void {
-    const previousWrapperPath = project.state?.wrapperPath;
+  private publish(project: ActiveProject, state: CanvasState, yamlText: string, result?: Partial<ProjectResult>): void {
     project.state = state;
     project.yamlText = yamlText;
-    if (project.pendingWrapperSave && project.pendingWrapperSave.document.uri.fsPath !== state.wrapperPath) {
-      project.pendingWrapperSave = undefined;
-    }
-    if (project === this.project) {
-      this.tree.setProject(state.ipTree, state.yamlPath, state.designHierarchy);
-    }
+    project.overlay = undefined;
+    if (result?.fingerprint !== undefined) project.fingerprint = result.fingerprint;
+    if (result?.inputPaths !== undefined) project.inputPaths = result.inputPaths;
+    if (result?.lossless !== undefined) project.lossless = project.lossless && result.lossless;
+    if (result?.issues !== undefined) state.issues = result.issues;
     if (project === this.activeProject) {
-      if (project === this.project || this.activeRtlPath === previousWrapperPath) {
-        this.activeRtlPath = state.wrapperPath;
-      }
+      this.activeRtlPath = project.mode === "inspect" && project.originalRtl ? project.originalRtl : state.wrapperPath;
+      this.advanceRevision();
       this.publishCanvas(state);
     }
   }
 
   private publishCanvas(state: CanvasState): void {
-    this.diagnostics.update(state);
+    const project = this.activeProject;
+    if (project) {
+      project.previewUri = this.previews.update(project.id, state.wrapperPath, state.wrapperCode);
+      if (project.mode !== "existing" && project.yamlText) {
+        project.yamlPreview = this.previews.update(project.id, project.uri.fsPath, project.yamlText);
+      }
+    }
+    const ctx = this.context;
+    this.tree.setProject(state.ipTree, state.yamlPath, state.designHierarchy, ctx, {
+      wrapperUri: project?.mode === "inspect" && project.originalRtl ? vscode.Uri.file(project.originalRtl) : undefined,
+      issues: state.issues, editable: this.editable(project),
+    });
+    this.updateDiagnostics(state);
     const topModule = this.project?.state?.topModule;
     const title = [topModule, ...this.hierarchyPath].filter(Boolean).join(" › ");
     this.view.setTitle(title ? `SoC Composer — ${title}` : "SoC Composer");
     this.postState();
+    this.updateCanAdd();
+  }
+
+  private updateDiagnostics(state: CanvasState): void {
+    const project = this.activeProject;
+    const preview = project && (project.mode === "draft" || !project.originalRtl && !project.originalWrapperText && !project.managed)
+      ? project.previewUri : undefined;
+    this.diagnostics.update(state, this.context, {
+      wrapperUri: preview ?? (this.activeRtlPath ? vscode.Uri.file(this.activeRtlPath) : undefined),
+      yamlUri: project?.mode !== "existing" ? project?.yamlPreview : undefined,
+      editable: this.editable(project),
+    });
   }
 
   private postState(): void {
-    if (!this.project) {
-      return;
-    }
-    const state: CanvasState = this.activeState ?? {
-      protocolVersion: 2, topModule: "", language: "", yamlPath: this.project.uri.fsPath,
-      wrapperPath: "", wrapperCode: "",
-      stats: { ips: 0, modules: 0, connections: 0, topPorts: 0, drcErrors: 0, drcWarnings: 0 },
-      ipTree: [], nodes: [], edges: [], drcFindings: [], lineIndex: { yaml: {}, verilog: {} },
-    };
-    this.view.post({ type: "state", state, language: this.language, bundleBuses: this.bundleBuses, theme: this.theme });
+    const state = this.activeState;
+    const ctx = this.context;
+    if (!state || !ctx) return;
+    const project = this.activeProject;
+    this.view.post({
+      type: "state", state, ctx, language: this.language, bundleBuses: this.bundleBuses, theme: this.theme,
+      mode: project?.mode ?? "inspect", lossless: project?.lossless ?? false,
+      dirty: Boolean(project && (project.mode === "draft" || project.overlay)),
+      canUndo: this.editable(project) && Boolean(project?.undo.length),
+      canRedo: this.editable(project) && Boolean(project?.redo.length),
+    });
   }
 
   private postSnapshot(): void {
     this.postState();
-    if (this.cursor) {
-      this.view.post(this.cursor);
-    }
-    if (this.lintResult) {
-      this.view.post(this.lintResult);
-    }
+    if (this.cursor) this.view.post(this.cursor);
+    if (this.lintResult) this.view.post(this.lintResult);
   }
 
   private async applyMutation(
     project: ActiveProject,
     previous: ProjectSnapshot,
     result: ProjectResult,
-    layoutOnly = false,
-  ): Promise<boolean> {
+    layoutOnly: boolean,
+    onChanged: () => void,
+    fromWrapper = false,
+  ): Promise<void> {
     const state = this.validateState(project, result.state);
     if (layoutOnly) {
       state.wrapperCode = previous.wrapperCode;
       state.wrapperPath = this.requireState(project).wrapperPath;
     }
-    const yamlText = await this.persistSpec(project, previous.yamlText, result.yamlText);
+    if (result.issues) state.issues = result.issues;
+    const managed = !layoutOnly && !fromWrapper && project.mode === "existing" && project.lossless
+      && result.lossless !== false && !blocked(state) && state.wrapperPath === project.managed?.path
+      ? project.managed : undefined;
+    if (managed) {
+      await this.checkWrapperTarget(project, state, result.inputPaths ?? project.inputPaths);
+      await assertManagedOutput(managed);
+    }
+    const spec = project.mode === "existing" ? await readOutput(project.backendPath) : undefined;
+    const yamlText = spec ? await this.persistSpec(project, spec, previous.yamlText, result.yamlText) : result.yamlText;
     const changed = yamlText !== previous.yamlText || state.wrapperCode !== previous.wrapperCode;
     try {
-      if (!layoutOnly && changed) {
-        await this.writeWrapper(project, state);
-      }
+      if (managed && changed) await this.writeWrapper(project, state, managed);
     } catch (error) {
-      if (yamlText !== previous.yamlText) {
+      if (spec && yamlText !== previous.yamlText) {
         try {
-          await writeTextAtomically(project.backendPath, previous.yamlText, yamlText);
+          await writeTextAtomically(spec.path, previous.yamlText, yamlText, () => this.checkSpecEditable(project));
         } catch (rollbackError) {
           throw new Error(`${errorMessage(error)} Could not restore the spec: ${errorMessage(rollbackError)}`);
         }
       }
       throw error;
     }
-    this.publish(project, state, yamlText);
-    return changed;
+    if (changed) onChanged();
+    this.publish(project, state, yamlText, result);
+    if (changed && project.mode === "draft" && project.originalRtl && !fromWrapper
+      && !vscode.workspace.textDocuments.some((document) => project.previewUri && sameUri(document.uri, project.previewUri))) {
+      await this.showActiveRtl(true).catch((error) => this.output.appendLine(errorMessage(error)));
+    }
   }
 
   private requireState(project: ActiveProject): CanvasState {
@@ -860,56 +1225,78 @@ export class CanvasPanel implements vscode.Disposable {
   private snapshot(project: ActiveProject): ProjectSnapshot {
     const state = this.requireState(project);
     if (project.yamlText === undefined) throw new Error("Load the SoC Composer project first.");
-    return { yamlText: project.yamlText, wrapperCode: state.wrapperCode };
+    return { yamlText: project.yamlText, wrapperCode: state.wrapperCode, originalWrapperText: project.originalWrapperText };
   }
 
   private checkEditable(project: ActiveProject, state: CanvasState): void {
     this.checkSpecEditable(project);
-    if (project.pendingWrapperSave || openDocument(vscode.Uri.file(state.wrapperPath))?.isDirty) {
-      throw new Error("Save a valid RTL wrapper before editing the canvas.");
+    if (project.pendingWrapperSave || (project.mode === "existing" && openDocument(vscode.Uri.file(state.wrapperPath))?.isDirty)) {
+      throw new Error("Save or revert the RTL wrapper before editing the canvas.");
     }
   }
 
   private checkSpecEditable(project: ActiveProject): void {
-    if (openDocument(project.uri)?.isDirty) {
-      throw new Error("Save the spec YAML before editing the canvas.");
+    if (!project.lossless || !project.yamlText) throw new Error("This canvas is read-only.");
+    if (project.mode === "existing" && (project.hasOverlayError || openDocument(project.uri)?.isDirty)) {
+      throw new Error("Save or revert the spec YAML before editing the canvas.");
     }
   }
 
-  private async persistSpec(project: ActiveProject, previous: string, revised: string): Promise<string> {
-    if (openDocument(project.uri)?.isDirty) {
-      throw new Error("Save the spec YAML before updating it from the workbench.");
+  private async persistSpec(project: ActiveProject, spec: ManagedOutput, previous: string, revised: string): Promise<string> {
+    this.checkSpecEditable(project);
+    if (spec.text !== previous || await realpath(project.uri.fsPath) !== project.backendPath) {
+      throw new Error("The spec YAML changed on disk. Retry the workbench action.");
     }
     const text = previous.includes("\r\n") ? revised.replace(/\r?\n/g, "\r\n") : revised;
     if (text !== previous) {
-      await writeTextAtomically(project.backendPath, text, previous);
-    } else if (await readFile(project.backendPath, "utf8") !== previous) {
-      throw new Error("The spec YAML changed on disk. Retry the workbench action.");
+      await writeTextAtomically(spec.path, text, previous, async () => {
+        await assertManagedOutput(spec);
+        this.checkSpecEditable(project);
+      });
     }
     return text;
   }
 
-  private checkWrapperTarget(project: ActiveProject, state: CanvasState): void {
+  private async checkWrapperTarget(project: ActiveProject, state: CanvasState, inputPaths?: string[]): Promise<void> {
+    const path = state.wrapperPath;
     const base = dirname(state.yamlPath);
-    const matches = (path: string) => Boolean(path) && resolve(base, path) === state.wrapperPath;
-    const includesTarget = (nodes: HierarchyNode[]): boolean =>
-      nodes.some((node) => matches(node.sourceFile) || includesTarget(node.children));
-    if (state.wrapperPath === project.backendPath || state.nodes.some((node) => matches(node.sourceFile))
-      || state.ipTree.some((ip) => matches(ip.sourcePath) || includesTarget(ip.hierarchy))
-      || state.designHierarchy?.instances.some((instance) => matches(instance.sourceFile) || includesTarget(instance.children))) {
-      throw new Error("Wrapper output would overwrite a project input. Choose a separate output path.");
+    if (!/\.(?:v|sv)$/i.test(path) || path === project.backendPath || await realpath(dirname(path)) !== dirname(path)) {
+      throw new Error("Choose a separate local RTL output for the wrapper.");
+    }
+    const sources = new Set(inputPaths ?? []);
+    function collect(nodes: HierarchyNode[]): void {
+      for (const node of nodes) {
+        if (node.sourceFile) sources.add(node.sourceFile);
+        collect(node.children);
+      }
+    }
+    for (const node of state.nodes) if (node.sourceFile) sources.add(node.sourceFile);
+    for (const ip of state.ipTree) {
+      if (ip.sourcePath) sources.add(ip.sourcePath);
+      collect(ip.hierarchy ?? []);
+    }
+    for (const instance of state.designHierarchy?.instances ?? []) {
+      if (instance.sourceFile) sources.add(instance.sourceFile);
+      collect(instance.children);
+    }
+    for (const source of sources) {
+      const absolute = resolve(base, source);
+      if (absolute === path || await realpath(absolute).catch(() => absolute) === path) {
+        throw new Error("Wrapper output would overwrite a project input. Choose a separate output path.");
+      }
     }
   }
 
-  private async ensureWrapper(project: ActiveProject, state: CanvasState): Promise<void> {
+  private async captureOutput(project: ActiveProject, state: CanvasState, inputPaths?: string[]): Promise<void> {
     try {
-      await stat(state.wrapperPath);
+      const output = await readOutput(state.wrapperPath);
+      project.originalWrapperText = output.text;
+      if (inputPaths && output.text.replace(/\r\n/g, "\n") === state.wrapperCode.replace(/\r\n/g, "\n")) {
+        await this.checkWrapperTarget(project, state, inputPaths);
+        project.managed = output;
+      }
     } catch (error) {
-      if (!isMissing(error)) throw error;
-      this.checkWrapperTarget(project, state);
-      await writeTextAtomically(state.wrapperPath, state.wrapperCode).catch((writeError) => {
-        if (writeError.code !== "EEXIST") throw writeError;
-      });
+      if (!isMissing(error)) this.output.appendLine(errorMessage(error));
     }
   }
 
@@ -920,9 +1307,19 @@ export class CanvasPanel implements vscode.Disposable {
     this.publishRtlCursor(editor);
   }
 
+  private async rtlUri(path: string, project?: ActiveProject, state?: CanvasState): Promise<vscode.Uri> {
+    if (project && state?.wrapperPath === path) {
+      const exists = project.mode !== "draft" && await stat(path).then((info) => info.isFile(), (error: unknown) => {
+        if (isMissing(error)) return false;
+        throw error;
+      });
+      if (!exists) return project.previewUri = this.previews.update(project.id, path, state.wrapperCode);
+    }
+    return vscode.Uri.file(path);
+  }
+
   private async showRtl(path: string, preserveFocus: boolean, project?: ActiveProject, state?: CanvasState): Promise<vscode.TextEditor> {
-    if (project && state?.wrapperPath === path) await this.ensureWrapper(project, state);
-    return vscode.window.showTextDocument(vscode.Uri.file(path), {
+    return vscode.window.showTextDocument(await this.rtlUri(path, project, state), {
       viewColumn: vscode.ViewColumn.One, preview: false, preserveFocus,
     });
   }
@@ -932,87 +1329,68 @@ export class CanvasPanel implements vscode.Disposable {
     this.setCursor("verilog", editor.selection.active.line + 1);
   }
 
-  private async writeWrapper(project: ActiveProject, state: CanvasState): Promise<void> {
-    this.checkEditable(project, state);
-    this.checkWrapperTarget(project, state);
-    await this.ensureWrapper(project, state);
-    const document = await vscode.workspace.openTextDocument(vscode.Uri.file(state.wrapperPath));
-    this.checkEditable(project, state);
-    const original = document.getText();
-    const eol = document.eol === vscode.EndOfLine.CRLF ? "\r\n" : "\n";
-    const text = state.wrapperCode.replace(/\r?\n/g, eol);
-    if (text === original) return;
-
-    this.wrapperWrite = document;
-    try {
-      await this.replaceText(document, original, text);
-      if (!await document.save()) {
-        throw new Error("VS Code could not save the generated RTL wrapper.");
-      }
-      if (!document.isDirty) this.generatedVersions.set(document, document.version);
-    } catch (error) {
-      if (document.isDirty && document.getText() === text) {
-        await this.replaceText(document, text, original);
-      }
-      throw error;
-    } finally {
-      this.wrapperWrite = undefined;
+  private async writeWrapper(project: ActiveProject, state: CanvasState, expected: ManagedOutput): Promise<void> {
+    const text = expected.text.includes("\r\n") ? state.wrapperCode.replace(/\r?\n/g, "\r\n") : state.wrapperCode;
+    const validate = async () => {
+      await assertManagedOutput(expected);
+      this.checkEditable(project, state);
+    };
+    await validate();
+    if (text !== expected.text) {
+      await writeTextAtomically(expected.path, text, expected.text, validate);
+      project.managed = await readOutput(expected.path);
+      if (project.managed.text !== text) project.managed = undefined;
     }
-  }
-
-  private async replaceText(document: vscode.TextDocument, original: string, text: string): Promise<void> {
-    const edit = new vscode.WorkspaceEdit();
-    edit.replace(document.uri, new vscode.Range(document.positionAt(0), document.positionAt(original.length)), text);
-    if (!await vscode.workspace.applyEdit(edit) || document.getText() !== text) {
-      throw new Error("VS Code could not update the generated RTL wrapper.");
-    }
-  }
-
-  private async generate(project: ActiveProject): Promise<string> {
-    this.checkEditable(project, this.requireState(project));
-    const { outputPath } = await project.rpc.request("project.generateWrapper", {
-      filePath: project.uri.fsPath, text: project.yamlText,
-    });
-    return outputPath;
+    project.originalWrapperText = text;
   }
 
   private documentChanged(event: vscode.TextDocumentChangeEvent): void {
     const { document } = event;
-    const project = [this.activeProject, this.project].find((candidate) => candidate && sameUri(document.uri, candidate.uri));
-    if (!project || !event.contentChanges.length) return;
-    clearTimeout(this.textTimer);
-    this.textTimer = setTimeout(() => {
+    if (!event.contentChanges.length) return;
+    const project = [this.activeProject, this.project].find((candidate) => candidate?.mode === "existing"
+      && (sameUri(document.uri, candidate.uri) || document.uri.fsPath === candidate.state?.wrapperPath));
+    if (!project) return;
+    this.updateCanAdd();
+    if (!sameUri(document.uri, project.uri)) return;
+    clearTimeout(this.textTimers.get(project));
+    const timer = setTimeout(() => {
+      this.textTimers.delete(project);
       this.runInBackground(this.enqueue(async () => {
-        if (this.isCurrentProject(project) && !document.isClosed) {
-          await this.syncProject(project);
-        }
+        if (this.isCurrentProject(project) && !document.isClosed) await this.syncProject(project);
       }));
     }, 250);
+    this.textTimers.set(project, timer);
   }
 
   private documentSaved(document: vscode.TextDocument): void {
-    if (this.activeViewMode === "readonly_rtl" && document.uri.fsPath === this.activeRtlPath) return;
-    const project = [this.activeProject, this.project].find((candidate) => candidate
+    if (document.uri.scheme !== "file") return;
+    const project = [this.activeProject, this.project].find((candidate) => candidate?.mode === "existing"
       && (sameUri(document.uri, candidate.uri) || document.uri.fsPath === candidate.state?.wrapperPath));
     if (!project) return;
-    const savedVersion = document.version;
     if (document.uri.fsPath === project.state?.wrapperPath) {
-      if (this.wrapperWrite === document || this.generatedVersions.get(document) === savedVersion) return;
-      const save = { document, version: savedVersion };
+      if (project.managed?.text === document.getText() || project.originalWrapperText === document.getText()) return;
+      const save = { path: document.uri.fsPath, text: document.getText() };
       project.pendingWrapperSave = save;
+      project.wrapperSyncStatus = "pending";
+      project.managed = undefined;
+      this.updateCanAdd();
       this.runInBackground(this.enqueue(() => this.syncFromWrapper(project, save)));
       return;
     }
-    if (!sameUri(document.uri, project.uri)) return;
+    clearTimeout(this.textTimers.get(project));
+    this.textTimers.delete(project);
     this.runInBackground(this.enqueue(async () => {
-      if (this.isCurrentProject(project) && document.version === savedVersion) {
-        await this.syncProject(project);
-        if (this.configuration().get("autoGenerateWrapper", true)) {
-          await this.writeWrapper(project, this.requireState(project));
-        }
-        if (this.activeProject === project && this.configuration().get("autoVerilatorOnSave", false)) {
-          this.runInBackground(this.runVerilator());
-        }
+      if (!this.isCurrentProject(project) || document.isDirty) return;
+      await this.syncProject(project);
+      const state = this.requireState(project);
+      const managed = project.managed;
+      if (managed && managed.path === state.wrapperPath && project.lossless && !blocked(state)
+        && this.configuration(project.uri).get("autoGenerateWrapper", true)) {
+        await this.checkWrapperTarget(project, state, project.inputPaths);
+        await this.writeWrapper(project, state, managed);
+      }
+      if (this.activeProject === project && this.configuration(project.uri).get("autoVerilatorOnSave", false)) {
+        this.runInBackground(this.runVerilator());
       }
     }));
   }
@@ -1022,48 +1400,54 @@ export class CanvasPanel implements vscode.Disposable {
   }
 
   private async syncFromWrapper(project: ActiveProject, save: NonNullable<ActiveProject["pendingWrapperSave"]>): Promise<void> {
-    const { document, version } = save;
     const current = () => this.isCurrentProject(project) && project.pendingWrapperSave === save
-      && project.state?.wrapperPath === document.uri.fsPath && document.version === version;
-    if (!current()) return;
+      && project.state?.wrapperPath === save.path;
     try {
-      const text = await readFile(project.backendPath, "utf8");
-      if (!current()) return;
-      const wrapperText = document.getText();
-      const result = await project.rpc.request("project.syncFromWrapper", {
-        filePath: project.uri.fsPath, wrapperText, text, bundleBuses: this.bundleBuses,
-      });
-      if (!current()) return;
-      project.pendingWrapperSave = undefined;
-      try {
-        // The backend returns line numbers for the generated wrapper.
-        await this.applyMutation(project, { yamlText: text, wrapperCode: wrapperText }, result);
-      } catch (error) {
-        project.pendingWrapperSave ??= save;
-        throw error;
+      if (!current() || !project.lossless) return;
+      const previous = this.snapshot(project);
+      const spec = await readOutput(project.backendPath);
+      if (spec.text !== previous.yamlText || openDocument(project.uri)?.isDirty) {
+        throw new RpcError(-32012, "The project YAML also changed. Save it and retry the RTL sync.");
       }
-      project.undo.length = 0;
-      project.redo.length = 0;
-      if (this.activeProject === project && this.configuration().get("autoVerilatorOnSave", false)) {
+      const result = await project.rpc.request("project.syncFromWrapper", { ...this.doc(project), wrapperText: save.text });
+      if (!current()) return;
+      if (await readFile(save.path, "utf8") !== save.text) throw new RpcError(-32012, "The wrapper changed again during synchronization.");
+      if (result.lossless === false) throw new Error("The saved RTL cannot be mapped losslessly.");
+      await this.applyMutation(project, previous, result, false, () => {
+        this.pushHistory(project.undo, { ...previous, layoutOnly: false });
+        project.redo.length = 0;
+      }, true);
+      project.originalWrapperText = save.text;
+      project.wrapperSyncStatus = undefined;
+      if (this.activeProject === project && this.configuration(project.uri).get("autoVerilatorOnSave", false)) {
         this.runInBackground(this.runVerilator());
       }
     } catch (error) {
       if (!current()) return;
-      this.output.appendLine(`Could not sync ${basename(document.uri.fsPath)} to the canvas. ${errorMessage(error)}`);
+      project.wrapperSyncStatus = error instanceof RpcError && error.code === -32012 ? "conflict" : "failed";
+      this.output.appendLine(`Could not sync ${basename(save.path)} to the canvas. ${errorMessage(error)}`);
       vscode.window.setStatusBarMessage("Check the SoC Composer output, then fix and save the wrapper again.", 8000);
+    } finally {
+      if (project.pendingWrapperSave === save) {
+        project.pendingWrapperSave = undefined;
+        if (project.wrapperSyncStatus === "pending") project.wrapperSyncStatus = undefined;
+        if (this.activeProject === project) this.publishCanvas(this.activeState ?? this.requireState(project));
+      }
     }
   }
 
   private selectionChanged(editor: vscode.TextEditor): void {
-    const path = editor.document.uri.fsPath;
-    const kind = path === this.activeProject?.uri.fsPath ? "yaml" : path === this.activeRtlPath ? "verilog" : undefined;
+    const uri = editor.document.uri;
+    const project = this.activeProject;
+    const kind = (project && (sameUri(uri, project.uri) || (project.yamlPreview && sameUri(uri, project.yamlPreview)))) ? "yaml"
+      : uri.fsPath === this.activeRtlPath || (project?.previewUri && sameUri(uri, project.previewUri)) ? "verilog" : undefined;
     if (!kind) {
       return;
     }
     clearTimeout(this.cursorTimer);
     const line = editor.selection.active.line + 1;
     this.cursorTimer = setTimeout(() => {
-      if ((kind === "yaml" ? this.activeProject?.uri.fsPath : this.activeRtlPath) === path) {
+      if (project === this.activeProject) {
         this.setCursor(kind, line);
       }
     }, 40);
@@ -1079,10 +1463,8 @@ export class CanvasPanel implements vscode.Disposable {
       return;
     }
     const project = [this.activeProject, this.project].find((candidate) => candidate?.state?.wrapperPath === uri.fsPath);
-    if (project?.state) {
-      await this.ensureWrapper(project, project.state);
-    }
-    const document = await vscode.workspace.openTextDocument(uri);
+    const resource = project?.state ? await this.rtlUri(uri.fsPath, project, this.activeState ?? project.state) : uri;
+    const document = await vscode.workspace.openTextDocument(resource);
     const row = document.lineAt(Math.min(line - 1, document.lineCount - 1));
     const position = row.range.start;
     const selection = new vscode.Selection(position, position);
@@ -1107,61 +1489,153 @@ export class CanvasPanel implements vscode.Disposable {
   }
 
   private receive(message: HostMessage): void {
-    void this.handleMessage(message).catch((error) => {
+    const request = this.requestContext(message);
+    const reply = (ok: boolean, issues: Issue[], applied?: number) => {
+      const ctx = this.context;
+      if (!request || !ctx || request.ctx.sessionId !== ctx.sessionId) return;
+      this.view.post({ type: "operationResult", ctx, requestId: request.requestId, ok, issues,
+        ...(applied !== undefined && { applied }) });
+    };
+    void this.handleMessage(message).then((result) => {
+      reply(true, result?.issues ?? [], result?.applied);
+    }, (error) => {
       this.output.appendLine(errorMessage(error));
-      void vscode.window.showErrorMessage(errorMessage(error));
+      if (request) {
+        if (request.ctx.sessionId === this.context?.sessionId) {
+          this.postState();
+          reply(false, issueFor(error));
+        }
+      } else {
+        void vscode.window.showErrorMessage(errorMessage(error));
+      }
     });
   }
 
-  private async handleMessage(message: HostMessage): Promise<void> {
+  private requestContext(message: HostMessage): RequestContext | undefined {
+    if (!message || !("ctx" in message) || !message.ctx || typeof message.ctx.sessionId !== "string"
+      || !Number.isInteger(message.ctx.revision) || !Array.isArray(message.ctx.instancePath)
+      || !message.ctx.instancePath.every((part) => typeof part === "string")
+      || typeof message.requestId !== "string" || !message.requestId) return;
+    return { ctx: message.ctx, requestId: message.requestId };
+  }
+
+  private async withVersionedProject<T>(
+    request: RequestContext, operation: (project: ActiveProject) => Promise<T>,
+  ): Promise<T> {
+    return this.enqueue(async () => {
+      this.assertContext(request.ctx);
+      const project = await this.syncProject(this.requireActiveProject(this.activeProject?.uri.fsPath));
+      this.assertContext(request.ctx);
+      this.checkEditable(project, this.requireState(project));
+      return operation(project);
+    });
+  }
+
+  private async planStitch(request: RequestContext, scope: Scope): Promise<{ issues: Issue[] }> {
+    return this.withVersionedProject(request, async (project) => {
+      const plan = await project.rpc.request("project.planStitch", { ...this.doc(project), scope });
+      if (this.plans.size >= 20) this.plans.delete(this.plans.keys().next().value!);
+      this.plans.set(plan.planId, { ctx: request.ctx, scope, plan });
+      this.view.post({ type: "stitchPlan", ...request, plan });
+      return { issues: plan.issues };
+    });
+  }
+
+  private async applyStitch(request: RequestContext, planId: string, selected: Choice[]): Promise<{ applied: number; issues: Issue[] }> {
+    return this.withVersionedProject(request, async (project) => {
+      const stored = this.plans.get(planId);
+      if (!stored || !sameContext(stored.ctx, request.ctx)) throw new RpcError(-32010, "The stitch plan is stale. Plan the connections again.");
+      if (!selected.length) return { applied: 0, issues: [] };
+      const previous = this.snapshot(project);
+      const result = await project.rpc.request("project.applyStitch", {
+        ...this.doc(project), scope: stored.scope, fingerprint: stored.plan.fingerprint, planId, selected,
+      });
+      if (result.applied > 0) await this.commitEdit(project, previous, result);
+      return { applied: result.applied, issues: result.issues };
+    });
+  }
+
+  private async previewInstance(
+    request: RequestContext, instanceName: string, newName: string | undefined, params: Record<string, string>,
+  ): Promise<{ issues: Issue[] }> {
+    return this.withVersionedProject(request, async (project) => {
+      this.instancePreview = undefined;
+      const changes = { instanceName, newName, params };
+      const base = await project.rpc.request("project.load", this.doc(project));
+      if (!base.fingerprint) throw new Error("Instance previews require a backend with snapshot fingerprints.");
+      const result = await project.rpc.request("project.previewInstance", { ...this.doc(project), ...changes });
+      const node = result.state.nodes.find((item) => item.id === (newName ?? instanceName));
+      this.instancePreview = { ctx: request.ctx, params: changes, baseFingerprint: base.fingerprint, result };
+      this.view.post({ type: "instancePreview", ...request,
+        parameters: node?.parameters ?? [], affectedConnIds: result.affectedConnIds, issues: result.issues });
+      return { issues: result.issues };
+    });
+  }
+
+  private async handleMessage(message: HostMessage): Promise<{ applied?: number; issues?: Issue[] } | undefined> {
+    if (!message || typeof message.type !== "string") return;
     const state = this.activeState;
     const specPath = this.activeProject?.uri.fsPath;
-    switch (message?.type) {
+    const request = this.requestContext(message);
+    const ctx = request?.ctx;
+    const versioned = !["ready", "cancelOpen", "toggleLanguage", "toggleTheme", "revealSource", "drillDown",
+      "navigateBreadcrumb", "toggleBundle", "openYaml", "runVerilator", "exportDiagram"].includes(message.type);
+    if (this.viewVersions.get(this.view) === 1 && versioned && !request) throw new Error("Refresh the canvas to obtain the current session context.");
+    this.assertContext(ctx);
+    switch (message.type) {
       case "ready":
+        this.viewVersions.set(this.view, message.api === 1 ? 1 : 0);
+        this.updateCanAdd();
         this.postSnapshot();
         break;
+      case "cancelOpen":
+        this.cancelOpen?.(message.scanId);
+        break;
+      case "saveDraft":
+        if (!request) throw new Error("Save As requires the active session and revision.");
+        await this.saveDraft(ctx);
+        break;
+      case "quickAdd": {
+        if (!request) throw new Error("Quick Add requires the active session and revision.");
+        const moduleName = state?.ipTree.find((entry) => entry.id === message.packageId)?.topModule;
+        if (!moduleName) throw new Error("This package has no selectable top in the active library.");
+        return this.mutate("project.instantiateIp", { moduleName, packageId: message.packageId, position: message.position }, specPath, ctx);
+      }
+      case "planStitch":
+        if (!request) throw new Error("Planning requires the active session and revision.");
+        return this.planStitch(request, message.scope);
+      case "applyStitch":
+        if (!request) throw new Error("Applying a stitch plan requires the active session and revision.");
+        return this.applyStitch(request, message.planId, message.selected);
+      case "previewInstance":
+        if (!request) throw new Error("Instance preview requires the active session and revision.");
+        return this.previewInstance(request, message.instanceName, message.newName, message.params);
       case "revealSource": {
-        if (!state) {
-          return;
-        }
+        if (!state) return;
         const path = message.file === "yaml" ? specPath
           : message.file === "rtl" && message.path ? message.path : this.activeRtlPath;
         if (path) {
           const base = dirname(state.yamlPath || this.requireProject().uri.fsPath);
-          await this.reveal(vscode.Uri.file(resolve(base, path)), message.line, this.hierarchyPath.length > 0);
+          const yamlPreview = message.file === "yaml" && this.activeProject?.mode !== "existing" ? this.activeProject?.yamlPreview : undefined;
+          await this.reveal(yamlPreview ?? vscode.Uri.file(resolve(base, path)), message.line, this.hierarchyPath.length > 0);
         }
         break;
       }
       case "drillDown":
-        await this.enqueue(() => this.drillInto([...this.hierarchyPath, message.instance]));
+        await this.enqueue(() => { this.assertContext(ctx); return this.drillInto([...this.hierarchyPath, message.instance]); });
         break;
       case "navigateBreadcrumb":
-        await this.enqueue(() => this.navigateBreadcrumb(message.depth));
+        await this.enqueue(() => { this.assertContext(ctx); return this.navigateBreadcrumb(message.depth); });
         break;
       case "promoteSubProject":
-        await this.enqueue(() => this.promoteSubProject());
+        if (!this.hierarchyPath.length && this.activeProject?.mode === "inspect" && !this.activeProject.lossless) {
+          await this.saveDraft(ctx);
+        } else {
+          await this.enqueue(() => { this.assertContext(ctx); return this.promoteSubProject(); });
+        }
         break;
-      case "connect": {
-        const { type, ...params } = message;
-        await this.mutate("project.connect", params, specPath);
-        break;
-      }
-      case "disconnect": {
-        const { type, ...params } = message;
-        await this.mutate("project.disconnect", params, specPath);
-        break;
-      }
-      case "setTieOff":
-        if (this.activeViewMode === "readonly_rtl") return;
-        await this.mutate("project.setTieOff", { endpoint: message.endpoint, value: message.value }, specPath);
-        break;
-      case "setFloating":
-        if (this.activeViewMode === "readonly_rtl") return;
-        await this.mutate("project.setFloating", { endpoint: message.endpoint, floating: message.floating }, specPath);
-        break;
-      case "smartConnect":
-        await this.mutate("project.smartConnect", {}, specPath);
-        break;
+      case "connect":
+      case "disconnect":
       case "promoteToTop":
       case "renameTopPort":
       case "removeTopPort":
@@ -1174,53 +1648,53 @@ export class CanvasPanel implements vscode.Disposable {
       case "connectBus":
       case "toggleInvert":
       case "setConcat": {
-        const { type, ...params } = message;
-        await this.mutate(`project.${type}`, params, specPath);
-        break;
+        const { type, ctx: _ctx, requestId: _requestId, ...params } = message;
+        return this.mutate(`project.${type}`, params, specPath, ctx);
       }
+      case "setTieOff":
+        return this.mutate("project.setTieOff", { endpoint: message.endpoint, value: message.value }, specPath, ctx);
+      case "setFloating":
+        return this.mutate("project.setFloating", { endpoint: message.endpoint, floating: message.floating }, specPath, ctx);
+      case "smartConnect":
+        return this.mutate("project.smartConnect", {}, specPath, ctx);
       case "undo":
       case "redo":
-        await this.moveHistory(message.type);
+        await this.moveHistory(message.type, ctx);
         break;
       case "exportDiagram":
         await this.exportDiagram(message);
         break;
       case "toggleTheme":
-        if (message.theme === "light" || message.theme === "dark") {
-          await this.toggleTheme(message.theme);
-        }
+        if (message.theme === "light" || message.theme === "dark") await this.toggleTheme(message.theme);
         break;
       case "openYaml":
         await this.openSpecYaml();
         break;
       case "toggleBundle":
-        this.bundleBuses = message.bundleBuses;
-        await this.refresh();
+        await this.refresh(message.bundleBuses, ctx);
         break;
       case "runVerilator":
-        await this.runVerilator();
+        await this.runVerilator(ctx);
         break;
       case "applyQuickFix": {
-        if (this.reportReadonly()) break;
+        if (!ctx && this.reportReadonly()) break;
         const finding = state?.drcFindings.find((item) => item.endpoint === message.endpoint
           && (!message.ruleId || item.ruleId === message.ruleId));
         const fix = finding && quickFixesFor(finding).find((item) => item.action === message.action);
-        if (specPath && finding && fix) {
-          await this.applyQuickFix({ projectPath: specPath, finding, fix });
-        }
+        if (!specPath || !finding || !fix) throw new Error("The diagnostic is no longer available.");
+        await this.applyQuickFix({ projectPath: specPath, finding, fix, ctx });
         break;
       }
       case "toggleLanguage":
-        if (message.language === "en" || message.language === "zh") {
-          await this.switchLanguage(message.language);
-        }
+        if (message.language === "en" || message.language === "zh") await this.switchLanguage(message.language);
         break;
     }
   }
 
   dispose(): void {
     this.disposed = true;
-    clearTimeout(this.textTimer);
+    for (const timer of this.textTimers.values()) clearTimeout(timer);
+    this.textTimers.clear();
     clearTimeout(this.cursorTimer);
     for (const timer of this.highlightTimers.values()) {
       clearTimeout(timer);
@@ -1231,7 +1705,9 @@ export class CanvasPanel implements vscode.Disposable {
     for (const rpc of this.clients.values()) {
       rpc.dispose();
     }
-    this.view.dispose();
+    this.primaryView.dispose();
+    for (const view of this.smartViews.values()) view.dispose();
+    this.previews.dispose();
     this.decoration.dispose();
   }
 }

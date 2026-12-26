@@ -25,6 +25,7 @@ export interface PinPort {
 }
 
 export interface BusGroup {
+  interfaceId?: string;
   id: string;
   label: string;
   protocol: string;
@@ -34,6 +35,7 @@ export interface BusGroup {
 }
 
 export interface CanvasNode {
+  parameters?: Parameter[];
   id: string;
   kind: 'top_input' | 'top_inout' | 'top_output' | 'ip';
   title: string;
@@ -51,6 +53,22 @@ export interface CanvasNode {
   subSpecPath?: string;
 }
 
+export interface EdgeMember {
+  connId?: string;
+  netId?: string;
+  netName?: string;
+  sourceEndpoint?: string;
+  targetEndpoint?: string;
+  signalKind?: SignalKind;
+  sourceWidth?: number | null;
+  targetWidth?: number | null;
+  invert?: boolean;
+  yamlLine: number | null;
+  verilogLine: number | null;
+  widthMapping: string;
+  mappingLabel: string;
+}
+
 export interface CanvasEdge {
   id: string;
   netId: string;
@@ -66,7 +84,7 @@ export interface CanvasEdge {
   label: string;
   signals: string[];
   connIds: string[];
-  members?: Pick<CanvasEdge, 'yamlLine' | 'verilogLine' | 'widthMapping' | 'mappingLabel'>[];
+  members?: EdgeMember[];
   widthMapping: string;
   mappingLabel: string;
   sourceWidth?: number | null;
@@ -101,6 +119,8 @@ export interface HierarchyContext {
 }
 
 export interface CanvasState {
+  issues?: Issue[];
+  concats?: { target: string; sources: string[]; verilogLine?: number }[];
   protocolVersion: 2;
   topModule: string;
   language: string;
@@ -179,6 +199,7 @@ export interface DesignHierarchy {
 }
 
 export interface DrcFinding {
+  id?: string;
   ruleId: string;
   severity: 'ERROR' | 'WARNING' | 'INFO';
   instance: string;
@@ -234,8 +255,51 @@ export type ConnectMessage = {
   replaceExisting?: boolean;
 };
 
-export type HostMessage =
-  | { type: 'ready' }
+export type Target = { path: string; kind: 'file' | 'folder'; explicit: boolean };
+export type Issue = {
+  code: string; severity: 'info' | 'warning' | 'error'; message: string;
+  path?: string; line?: number; expression?: string;
+};
+export type Intent = 'project' | 'wrapper' | 'composition' | 'leaf' | 'header';
+export type ScanIntent = Intent | 'choose' | 'empty';
+export type SessionMode = 'existing' | 'draft' | 'inspect';
+export type Candidate = {
+  id: string; kind: Intent; path: string; top?: string; line?: number;
+  unitId: string; children: number; unresolved: number; reasons: string[];
+};
+export type Doc = { filePath: string; text: string; bundleBuses: boolean };
+export type Snapshot = ProjectResult & {
+  fingerprint: string; inputPaths: string[]; issues: Issue[]; lossless: boolean;
+};
+export type SmartSession = Snapshot & { mode: SessionMode; originalRtl?: string };
+export type ScanProgress = { scanId: string; phase: 'walk' | 'parse' | 'elaborate'; done: number; total?: number };
+export type ScanResult = {
+  scanId: string; fingerprint: string; intent: ScanIntent; candidates: Candidate[];
+  selectedIds: string[]; issues: Issue[]; truncated: boolean;
+};
+export type Scope = {
+  mode: 'auto' | 'exact' | 'clk-rst' | 'bus'; owners: string[];
+  groups?: [string, string]; domains?: Record<string, string>;
+};
+export type StitchRow = {
+  id: string; source: string; target: string; rule: string; reason: string;
+  status: 'ready' | 'review' | 'blocked' | 'width' | 'already';
+  confidence: 'high' | 'medium' | 'low'; checked: boolean;
+  sourceWidth: number | null; targetWidth: number | null; allowedMappings: string[];
+};
+export type Choice = { id: string; widthMapping?: string; msb?: number; lsb?: number; customPad?: string };
+export type Plan = {
+  planId: string; fingerprint: string; rows: StitchRow[]; unmatched: string[];
+  planned: number; skipped: number; issues: Issue[];
+};
+export type Parameter = {
+  name: string; defaultExpr: string; effective: string; overridable: boolean; sourceLine?: number;
+};
+export type SessionContext = { sessionId: string; revision: number; instancePath: string[] };
+export type RequestContext = { ctx: SessionContext; requestId: string };
+
+type LegacyHostMessage =
+  | { type: 'ready'; api?: number }
   | { type: 'revealSource'; file: FileKind | 'rtl'; path?: string; line: number }
   | { type: 'drillDown'; instance: string; module: string }
   | { type: 'navigateBreadcrumb'; depth: number }
@@ -267,6 +331,16 @@ export type HostMessage =
   | { type: 'applyQuickFix'; action: string; endpoint: string; ruleId?: string }
   | { type: 'toggleLanguage'; language: Language };
 
+export type HostMessage = (LegacyHostMessage & Partial<RequestContext>)
+  | { type: 'cancelOpen'; scanId: string }
+  | (RequestContext & (
+    | { type: 'saveDraft' }
+    | { type: 'quickAdd'; packageId: string; position: { x: number; y: number } }
+    | { type: 'planStitch'; scope: Scope }
+    | { type: 'applyStitch'; planId: string; selected: Choice[] }
+    | { type: 'previewInstance'; instanceName: string; newName?: string; params: Record<string, string> }
+  ));
+
 export type VerilatorResult = { type: 'verilatorResult'; passed: boolean; walltimeMs?: number; message: string };
 export type SmartConnectResult = {
   type: 'smartConnectResult';
@@ -276,7 +350,12 @@ export type SmartConnectResult = {
 };
 
 export type CanvasMessage =
-  | { type: 'state'; state: CanvasState; language?: Language; bundleBuses?: boolean; theme: CanvasTheme }
+  | { type: 'state'; state: CanvasState; language?: Language; bundleBuses?: boolean; theme: CanvasTheme;
+      ctx: SessionContext; mode: SessionMode; dirty: boolean; lossless: boolean; canUndo: boolean; canRedo: boolean }
+  | ({ type: 'openProgress' } & ScanProgress)
+  | ({ type: 'stitchPlan'; plan: Plan } & RequestContext)
+  | ({ type: 'instancePreview'; parameters: Parameter[]; affectedConnIds: string[]; issues: Issue[] } & RequestContext)
+  | ({ type: 'operationResult'; ok: boolean; issues: Issue[]; applied?: number } & RequestContext)
   | { type: 'cursorChanged'; fileKind: FileKind; line: number }
   | { type: 'themeChanged'; theme: CanvasTheme }
   | { type: 'widthMismatch'; prompt: WidthMismatchPrompt }
@@ -289,6 +368,10 @@ export type CanvasMessage =
 export interface ProjectResult {
   state: CanvasState;
   yamlText: string;
+  fingerprint?: string;
+  inputPaths?: string[];
+  issues?: Issue[];
+  lossless?: boolean;
 }
 
 export interface MutationResponse extends ProjectResult {
@@ -304,6 +387,10 @@ export interface InspectHierarchyResponse {
   rtlFile: string;
   subSpecPath?: string;
   yamlText?: string;
+  inputPaths?: string[];
+  fingerprint?: string;
+  issues?: Issue[];
+  lossless?: boolean;
 }
 
 export type WidthMismatchResult = Omit<WidthMismatchPrompt, 'screenX' | 'screenY'> & { needsWidthMapping: true };
@@ -322,9 +409,37 @@ interface ProjectParams extends ProjectSource {
   bundleBuses?: boolean;
 }
 
-type ProjectMessageParams<T extends HostMessage['type']> = ProjectParams & Omit<Extract<HostMessage, { type: T }>, 'type'>;
+type ProjectMessageParams<T extends HostMessage['type']> = ProjectParams & Omit<Extract<LegacyHostMessage, { type: T }>, 'type'>;
 
 export interface RpcMethods {
+  'backend.capabilities': {
+    params: Record<string, never>;
+    result: { api: 1; canvas: 2; methods: string[]; pyslang: string; backendVersion: string };
+  };
+  'workspace.inspectTargets': {
+    params: { scanId: string; targets: Target[]; limits: { files: number; bytes: number; depth: number } };
+    result: ScanResult;
+  };
+  'project.openSmart': {
+    params: {
+      scanId: string; fingerprint: string; intent: Intent; candidateIds: string[]; draftPath: string;
+      bundleBuses: boolean; addTo?: Doc;
+    };
+    result: SmartSession;
+  };
+  'project.prepareSaveAs': {
+    params: Doc & { destination: string; originalRtl?: string };
+    result: Snapshot & { outputPath: string };
+  };
+  'project.planStitch': { params: Doc & { scope: Scope }; result: Plan };
+  'project.applyStitch': {
+    params: Doc & { scope: Scope; planId: string; fingerprint: string; selected: Choice[] };
+    result: Snapshot & { applied: number };
+  };
+  'project.previewInstance': {
+    params: Doc & { instanceName: string; newName?: string; params: Record<string, string> };
+    result: Snapshot & { affectedConnIds: string[] };
+  };
   ping: { params: undefined; result: { ok: boolean; version: string; pyslang: string; verilator: string; methods?: string[] } };
   'workspace.scan': { params: { workspaceRoot: string }; result: WorkspaceScanResult };
   'project.load': { params: ProjectParams; result: ProjectResult };
@@ -357,7 +472,7 @@ export interface RpcMethods {
     result: ProjectResult;
   };
   'project.instantiateIp': {
-    params: ProjectParams & { moduleName: string; instanceName?: string; params?: Record<string, string> };
+    params: ProjectParams & { moduleName: string; instanceName?: string; params?: Record<string, string>; packageId?: string; position?: { x: number; y: number } };
     result: ProjectResult;
   };
   'project.connect': {

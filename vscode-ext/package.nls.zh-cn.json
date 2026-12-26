@@ -1,0 +1,6 @@
+{
+  "command.openSmart": "用 SoC Composer 打开",
+  "command.addTargets": "添加到当前画布",
+  "command.saveDraft": "将草稿另存为 .soc.yaml",
+  "command.previewWrapper": "预览 RTL 封装"
+}

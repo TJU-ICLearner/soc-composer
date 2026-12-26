@@ -1,6 +1,6 @@
 import { dirname, resolve } from "node:path";
 import * as vscode from "vscode";
-import type { CanvasState, DrcFinding, QuickFix } from "./types";
+import type { CanvasState, DrcFinding, QuickFix, SessionContext } from "./types";
 
 const SOURCE = "SoC Composer";
 export const APPLY_QUICK_FIX = "socComposer.applyQuickFix";
@@ -9,11 +9,16 @@ export interface QuickFixRequest {
   projectPath: string;
   finding: DrcFinding;
   fix: QuickFix | { action: "locate"; title: string };
+  ctx?: SessionContext;
+  findingId?: string;
 }
 
 interface DiagnosticMetadata {
   projectPath: string;
   finding: DrcFinding;
+  ctx?: SessionContext;
+  findingId?: string;
+  editable?: boolean;
 }
 
 function diagnosticKey(uri: vscode.Uri, diagnostic: vscode.Diagnostic): string {
@@ -51,14 +56,17 @@ function lineRange(uri: vscode.Uri, line: number): vscode.Range {
 
 export class DrcDiagnosticsManager implements vscode.Disposable {
   private readonly collection = vscode.languages.createDiagnosticCollection(SOURCE);
+  private readonly text = vscode.languages.createDiagnosticCollection(`${SOURCE} Spec`);
   private diagnostics = new WeakMap<vscode.Diagnostic, DiagnosticMetadata>();
   private readonly metadataByKey = new Map<string, DiagnosticMetadata>();
 
-  update(state: CanvasState): void {
-    this.clear();
+  update(state: CanvasState, ctx?: SessionContext, options?: {
+    wrapperUri?: vscode.Uri; yamlUri?: vscode.Uri; editable: boolean;
+  }): void {
+    this.clearDrc();
     const groups = new Map<string, [vscode.Uri, vscode.Diagnostic[]]>();
-    const projectUri = vscode.Uri.file(state.yamlPath);
-    const wrapperUri = state.wrapperPath ? vscode.Uri.file(state.wrapperPath) : undefined;
+    const projectUri = options?.yamlUri ?? vscode.Uri.file(state.yamlPath);
+    const wrapperUri = options?.wrapperUri ?? (state.wrapperPath ? vscode.Uri.file(state.wrapperPath) : undefined);
     const yamlOpen = vscode.workspace.textDocuments.some((document) => document.uri.toString() === projectUri.toString());
     const add = (uri: vscode.Uri, line: number, finding: DrcFinding, severity: vscode.DiagnosticSeverity) => {
       const message = finding.endpoint && !finding.description.includes(finding.endpoint)
@@ -66,7 +74,8 @@ export class DrcDiagnosticsManager implements vscode.Disposable {
       const diagnostic = new vscode.Diagnostic(lineRange(uri, line), message, severity);
       diagnostic.code = finding.ruleId;
       diagnostic.source = SOURCE;
-      const metadata = { projectPath: state.yamlPath, finding };
+      const metadata = { projectPath: state.yamlPath, finding,
+        ...(ctx && { ctx, editable: options?.editable, ...(finding.id && { findingId: finding.id }) }) };
       this.diagnostics.set(diagnostic, metadata);
       this.metadataByKey.set(diagnosticKey(uri, diagnostic), metadata);
       const key = uri.toString();
@@ -101,10 +110,13 @@ export class DrcDiagnosticsManager implements vscode.Disposable {
   }
 
   showTextError(uri: vscode.Uri, message: string, line: number): void {
-    this.clear();
     const diagnostic = new vscode.Diagnostic(lineRange(uri, line), message, vscode.DiagnosticSeverity.Error);
-    diagnostic.source = SOURCE;
-    this.collection.set(uri, [diagnostic]);
+    diagnostic.source = `${SOURCE} Spec`;
+    this.text.set(uri, [diagnostic]);
+  }
+
+  clearTextError(uri: vscode.Uri): void {
+    this.text.delete(uri);
   }
 
   getMetadata(uri: vscode.Uri, diagnostic: vscode.Diagnostic): DiagnosticMetadata | undefined {
@@ -112,6 +124,11 @@ export class DrcDiagnosticsManager implements vscode.Disposable {
   }
 
   clear(): void {
+    this.clearDrc();
+    this.text.clear();
+  }
+
+  private clearDrc(): void {
     this.collection.clear();
     this.metadataByKey.clear();
     this.diagnostics = new WeakMap();
@@ -119,6 +136,7 @@ export class DrcDiagnosticsManager implements vscode.Disposable {
 
   dispose(): void {
     this.collection.dispose();
+    this.text.dispose();
   }
 }
 
@@ -140,10 +158,11 @@ export class SocComposerCodeActionProvider implements vscode.CodeActionProvider 
       if (!metadata) {
         return [];
       }
-      return quickFixesFor(metadata.finding).map((fix) => {
+      return quickFixesFor(metadata.finding).filter((fix) => metadata.editable !== false || fix.action === "locate").map((fix) => {
         const action = new vscode.CodeAction(fix.title, vscode.CodeActionKind.QuickFix);
         action.diagnostics = [diagnostic];
-        const request: QuickFixRequest = { ...metadata, fix };
+        const { editable, ...target } = metadata;
+        const request: QuickFixRequest = { ...target, fix };
         action.command = { command: APPLY_QUICK_FIX, title: fix.title, arguments: [request] };
         return action;
       });

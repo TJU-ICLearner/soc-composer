@@ -1,22 +1,25 @@
 const assert = require("node:assert/strict");
-const { dirname, join } = require("node:path");
+const { join } = require("node:path");
 const { test } = require("node:test");
 const { requireWithVscode, vscode } = require("./vscodeStub");
 const { CanvasPanel } = requireWithVscode("../out/canvasPanel");
 const { activate } = requireWithVscode("../out/extension");
 const { PROJECT_GLOB } = requireWithVscode("../out/projectPaths");
+const { SmartOpen } = requireWithVscode("../out/smartOpen");
 
 const workspace = { uri: vscode.Uri.file(join(__dirname, "../..")) };
 const file = (...segments) => vscode.Uri.file(join(workspace.uri.fsPath, ...segments));
 const acceptance = file("examples", "acceptance_example", "soc_top.stitch.yaml");
 const subsystem = file("examples", "subsys_demo", "peri_subsys_top.stitch.yaml");
 
-function activateCommands(t, { projects = [acceptance], loaded, showOpenDialog, showQuickPick, showInputBox, showWarningMessage } = {}) {
+function activateCommands(t, { projects = [acceptance], loaded, addTarget, drafts = [], showOpenDialog, showQuickPick, showInputBox, showWarningMessage } = {}) {
   const handlers = new Map();
   const opened = [];
   const mutations = [];
+  const smartCalls = [];
   const errors = [];
   const searches = [];
+  const contexts = [];
   const disposable = () => ({ dispose() {} });
   const context = { extensionUri: file("vscode-ext"), subscriptions: [] };
   Object.assign(vscode, {
@@ -24,6 +27,9 @@ function activateCommands(t, { projects = [acceptance], loaded, showOpenDialog, 
       registerCommand(id, handler) {
         handlers.set(id, handler);
         return disposable();
+      },
+      async executeCommand(id, ...args) {
+        contexts.push([id, ...args]);
       },
     },
     RelativePattern: class {
@@ -34,7 +40,8 @@ function activateCommands(t, { projects = [acceptance], loaded, showOpenDialog, 
     window: {
       createOutputChannel: () => ({ ...disposable(), appendLine() {} }),
       showErrorMessage: (message) => errors.push(message),
-      createTreeView: disposable,
+      showInformationMessage: () => undefined,
+      createTreeView: () => ({ ...disposable(), title: "" }),
       createTextEditorDecorationType: disposable,
       onDidChangeActiveTextEditor: disposable,
       onDidChangeTextEditorSelection: disposable,
@@ -67,97 +74,82 @@ function activateCommands(t, { projects = [acceptance], loaded, showOpenDialog, 
   });
   t.mock.getter(CanvasPanel.prototype, "projectPath", () => (opened.at(-1) ?? loaded)?.fsPath);
   t.mock.method(CanvasPanel.prototype, "open", async (uri) => { opened.push(uri); });
-  t.mock.method(CanvasPanel.prototype, "mutate", async (method, params) => { mutations.push([method, params]); });
-  t.mock.method(CanvasPanel.prototype, "projectForWrapper", async () => undefined);
+  t.mock.method(CanvasPanel.prototype, "mutate", async (method, params, _path, ctx) => { mutations.push([method, params, ctx]); });
+  t.mock.method(CanvasPanel.prototype, "getAddTarget", () => addTarget);
+  t.mock.method(CanvasPanel.prototype, "storedDrafts", () => drafts);
+  t.mock.method(SmartOpen.prototype, "open", async (clicked, selected, adding = false) => {
+    smartCalls.push({ clicked: clicked?.fsPath, selected: selected?.map((uri) => uri.fsPath), adding });
+  });
   activate(context);
   t.after(() => {
     for (const subscription of context.subscriptions) subscription.dispose();
     assert.deepEqual(errors, []);
   });
-  return { handlers, opened, mutations, searches };
+  return { handlers, opened, mutations, smartCalls, searches, contexts };
 }
 
-test("IP import treats sidebar context as a dialog request and passes the selected path to addIp", async (t) => {
-  const source = file("examples", "subsys_demo", "ip", "timer_ip", "filelist.f");
-  const dialogs = [];
-  const { handlers, opened, mutations } = activateCommands(t, {
-    async showOpenDialog(options) {
-      dialogs.push(options);
-      return [source];
-    },
-  });
-  const importIp = handlers.get("socComposer.importIpFilelist");
-  await importIp({ view: "socComposer.ipHierarchy" });
-  await importIp({ fsPath: "", scheme: "file" });
-  const expectedFilters = {
-    "IP Filelists & RTL (*.f, *.v, *.sv)": ["f", "v", "sv"],
-    "Filelist (*.f)": ["f"],
-    "Verilog / SystemVerilog (*.v, *.sv)": ["v", "sv"],
-  };
-  assert.deepEqual(dialogs.map((options) => ({ ...options, defaultUri: options.defaultUri.fsPath })), [
-    {
-      title: "Import IP Filelists & RTL Files (Multi-Select)", canSelectMany: true,
-      filters: expectedFilters, defaultUri: workspace.uri.fsPath,
-    },
-    {
-      title: "Import IP Filelists & RTL Files (Multi-Select)", canSelectMany: true,
-      filters: expectedFilters, defaultUri: dirname(acceptance.fsPath),
-    },
-  ]);
-  assert.deepEqual(opened.map((uri) => uri.fsPath), [acceptance.fsPath, acceptance.fsPath]);
-  assert.deepEqual(mutations, [
-    ["project.addIp", { sourcePath: source.fsPath, autoInstantiate: true }],
-    ["project.addIp", { sourcePath: source.fsPath, autoInstantiate: true }],
+test("Smart Open and Add Targets commands route Explorer selections and multi-selections to SmartOpen", async (t) => {
+  const folder = file("examples", "multi_ip_import_demo");
+  const rtl = file("examples", "multi_ip_import_demo", "loose_rtl", "pwm_top.sv");
+  const flist = file("examples", "multi_ip_import_demo", "ip_a_mac", "filelist.f");
+  const { handlers, smartCalls } = activateCommands(t);
+
+  await handlers.get("socComposer.openSmart")(folder);
+  await handlers.get("socComposer.openSmart")(rtl, [folder, rtl, flist]);
+  await handlers.get("socComposer.addTargets")(flist, [rtl, flist]);
+
+  assert.deepEqual(smartCalls, [
+    { clicked: folder.fsPath, selected: undefined, adding: false },
+    { clicked: rtl.fsPath, selected: [folder.fsPath, rtl.fsPath, flist.fsPath], adding: false },
+    { clicked: flist.fsPath, selected: [rtl.fsPath, flist.fsPath], adding: true },
   ]);
 });
 
-test("IP import accepts an explicit RTL URI and skips a dialog result without a source path", async (t) => {
+test("IP import aliases delegate to SmartOpen and honor active add target without creating YAML", async (t) => {
   const source = file("examples", "subsys_demo", "ip", "timer_ip", "timer_top.sv");
-  const dialog = t.mock.fn(async () => [{ scheme: "file", fsPath: "" }]);
-  const { handlers, mutations } = activateCommands(t, { loaded: subsystem, showOpenDialog: dialog });
-  const importIp = handlers.get("socComposer.importIpFilelist");
-  await importIp(source);
-  assert.equal(dialog.mock.callCount(), 0);
-  await importIp();
-  assert.equal(dialog.mock.callCount(), 1);
-  assert.deepEqual(mutations, [["project.addIp", { sourcePath: source.fsPath, autoInstantiate: true }]]);
-});
-
-test("IP import supports multi-select dialog and Explorer multi-selection (clickedUri, selectedUris[])", async (t) => {
-  const macFlist = file("examples", "multi_ip_import_demo", "ip_a_mac", "filelist.f");
-  const sensorFlist = file("examples", "multi_ip_import_demo", "ip_b_sensor", "filelist.f");
-  const pwmCore = file("examples", "multi_ip_import_demo", "loose_rtl", "pwm_core.v");
-  const pwmTop = file("examples", "multi_ip_import_demo", "loose_rtl", "pwm_top.sv");
-  const watchdog = file("examples", "multi_ip_import_demo", "loose_rtl", "watchdog.v");
-  const allSelected = [macFlist, sensorFlist, pwmCore, pwmTop, watchdog];
-
-  const dialog = t.mock.fn(async (options) => {
-    assert.equal(options.canSelectMany, true);
-    return allSelected;
-  });
-  const { handlers, mutations } = activateCommands(t, { loaded: acceptance, showOpenDialog: dialog });
-  const importIp = handlers.get("socComposer.importIpFilelist");
-  const importSelected = handlers.get("socComposer.importSelectedFiles");
-
-  await importIp({ view: "socComposer.ipHierarchy" });
-  assert.equal(dialog.mock.callCount(), 1);
-
-  await importIp(macFlist, allSelected);
-  await importSelected(pwmTop, [pwmCore, pwmTop, watchdog]);
-  assert.equal(dialog.mock.callCount(), 1);
-
-  assert.deepEqual(mutations, [
-    ["project.addIp", { sourcePaths: allSelected.map((uri) => uri.fsPath), autoInstantiate: true }],
-    ["project.addIp", { sourcePaths: allSelected.map((uri) => uri.fsPath), autoInstantiate: true }],
-    ["project.addIp", { sourcePaths: [pwmCore.fsPath, pwmTop.fsPath, watchdog.fsPath], autoInstantiate: true }],
+  const flist = file("examples", "subsys_demo", "ip", "timer_ip", "filelist.f");
+  const { handlers: noCanvas, smartCalls: openCalls } = activateCommands(t);
+  await noCanvas.get("socComposer.importIpFilelist")({ view: "socComposer.ipHierarchy" });
+  await noCanvas.get("socComposer.importSelectedFiles")(source, [source, flist]);
+  assert.deepEqual(openCalls, [
+    { clicked: undefined, selected: undefined, adding: false },
+    { clicked: source.fsPath, selected: [source.fsPath, flist.fsPath], adding: false },
   ]);
+
+  const { handlers: withCanvas, smartCalls: addCalls } = activateCommands(t, {
+    loaded: subsystem,
+    addTarget: { ctx: { sessionId: "s1", revision: 1, instancePath: [] }, doc: { filePath: subsystem.fsPath, text: "", bundleBuses: true }, title: "sub", instanceCount: 1 },
+  });
+  await withCanvas.get("socComposer.importIpFilelist")(source);
+  assert.deepEqual(addCalls, [{ clicked: source.fsPath, selected: undefined, adding: true }]);
 });
 
-test("Switch Project lists workspace projects in path order and opens the selected project", async (t) => {
+test("contributes localized Open with SoC Composer and Add to Current Canvas menus in explorer/context", () => {
+  const pkg = require("../package.json");
+  const nlsEn = require("../package.nls.json");
+  const nlsZh = require("../package.nls.zh-cn.json");
+  assert.equal(pkg.version, "2.1.0");
+  assert.equal(nlsEn["command.openSmart"], "Open with SoC Composer");
+  assert.equal(nlsEn["command.addTargets"], "Add to Current Canvas");
+  assert.equal(nlsZh["command.openSmart"], "用 SoC Composer 打开");
+  assert.equal(nlsZh["command.addTargets"], "添加到当前画布");
+
+  const explorerMenu = pkg.contributes.menus["explorer/context"];
+  assert.deepEqual(explorerMenu.map((entry) => entry.command), ["socComposer.openSmart", "socComposer.addTargets"]);
+  assert.match(explorerMenu[0].when, /explorerResourceIsFolder/);
+  assert.match(explorerMenu[0].when, /vh\|svh/);
+  assert.match(explorerMenu[0].when, /\/i\)$/);
+  assert.match(explorerMenu[1].when, /socComposer\.canAdd/);
+  assert.ok(pkg.contributes.menus.commandPalette.some((entry) => entry.command === "socComposer.importSelectedFiles" && entry.when === "false"));
+});
+
+test("Switch Project lists workspace projects in path order plus unsaved drafts and opens the selected project", async (t) => {
   const picker = t.mock.fn(async (items) => items[1]);
+  const draftUri = vscode.Uri.file(join(workspace.uri.fsPath, ".soc-composer-draft.soc.yaml"));
   const { handlers, opened, searches } = activateCommands(t, {
     projects: [subsystem, file("examples", "notes.yaml"), acceptance],
     loaded: acceptance,
+    drafts: [{ uri: draftUri, name: "draft_top" }],
     showQuickPick: picker,
   });
   await handlers.get("socComposer.switchProject")({ view: "socComposer.ipHierarchy" });
@@ -166,22 +158,25 @@ test("Switch Project lists workspace projects in path order and opens the select
   assert.deepEqual(items.map(({ label, description }) => [label, description]), [
     ["$(check) soc_top.stitch.yaml", join("examples", "acceptance_example")],
     ["$(circuit-board) peri_subsys_top.stitch.yaml", join("examples", "subsys_demo")],
+    ["$(edit) draft_top", "Unsaved draft"],
     ["$(folder) Browse for Project File...", undefined],
     ["$(new-file) Create New Project...", undefined],
   ]);
-  assert.deepEqual(searches.at(-1), [PROJECT_GLOB, "**/{.git,.venv,node_modules,out}/**"]);
+  assert.deepEqual(searches.at(-1), [PROJECT_GLOB, "**/{.git,.venv,node_modules,out,build,sim,__pycache__}/**"]);
   assert.deepEqual(opened, [subsystem]);
 });
 
-test("Open Canvas handles toolbar context and prefers a nearby project for explicitly opened RTL", async (t) => {
-  const { handlers, opened } = activateCommands(t, { loaded: acceptance, projects: [acceptance, subsystem] });
+test("Open Canvas handles toolbar context and routes explicitly opened RTL through SmartOpen", async (t) => {
+  const rtl = file("examples", "subsys_demo", "ip", "timer_ip", "timer_top.sv");
+  const { handlers, opened, smartCalls } = activateCommands(t, { loaded: acceptance, projects: [acceptance, subsystem] });
   const openCanvas = handlers.get("socComposer.openCanvas");
   await openCanvas({ view: "socComposer.ipHierarchy" });
-  await openCanvas(file("examples", "subsys_demo", "ip", "timer_ip", "timer_top.sv"));
-  assert.deepEqual(opened.map((uri) => uri.fsPath), [acceptance.fsPath, subsystem.fsPath]);
+  await openCanvas(rtl);
+  assert.deepEqual(opened.map((uri) => uri.fsPath), [acceptance.fsPath]);
+  assert.deepEqual(smartCalls, [{ clicked: rtl.fsPath, selected: undefined, adding: false }]);
 });
 
-test("TreeView lifecycle commands edit placed instances and honor dialog cancellation", async (t) => {
+test("TreeView lifecycle commands edit placed instances with context and honor dialog cancellation", async (t) => {
   const renameDialog = t.mock.fn(async () => rename);
   const removeDialog = t.mock.fn(async () => remove);
   let rename;
@@ -189,8 +184,9 @@ test("TreeView lifecycle commands edit placed instances and honor dialog cancell
   const { handlers, mutations } = activateCommands(t, {
     loaded: acceptance, showInputBox: renameDialog, showWarningMessage: removeDialog,
   });
-  const placed = { instanceName: "u_dma", instancePath: ["u_dma"] };
-  const nested = { instancePath: ["u_dma", "u_fifo"] };
+  const ctx = { sessionId: "sess-1", revision: 3, instancePath: [] };
+  const placed = { instanceName: "u_dma", instancePath: ["u_dma"], ctx };
+  const nested = { instancePath: ["u_dma", "u_fifo"], ctx };
   for (const action of ["renameInstance", "duplicateInstance", "removeInstance"]) {
     await handlers.get(`socComposer.${action}`)(nested);
   }
@@ -206,25 +202,33 @@ test("TreeView lifecycle commands edit placed instances and honor dialog cancell
   await handlers.get("socComposer.renameInstance")(placed);
   await handlers.get("socComposer.duplicateInstance")(placed);
   await handlers.get("socComposer.removeInstance")(placed);
+  await handlers.get("socComposer.addIpToCanvas")({ topModule: "dma_top", packageId: "pkg:dma", ctx });
   assert.equal(renameDialog.mock.calls[0].arguments[0].value, "u_dma");
   assert.deepEqual(removeDialog.mock.calls[0].arguments, ["Remove u_dma from the canvas?", { modal: true }, "Remove"]);
   assert.deepEqual(mutations, [
-    ["project.updateInstance", { instanceName: "u_dma", newName: "u_dma0" }],
-    ["project.duplicateInstance", { instanceName: "u_dma" }],
-    ["project.removeInstance", { instanceName: "u_dma" }],
+    ["project.updateInstance", { instanceName: "u_dma", newName: "u_dma0" }, ctx],
+    ["project.duplicateInstance", { instanceName: "u_dma" }, ctx],
+    ["project.removeInstance", { instanceName: "u_dma" }, ctx],
+    ["project.instantiateIp", { moduleName: "dma_top", packageId: "pkg:dma" }, ctx],
   ]);
 });
 
-test("table, diagram, and search commands route to the active Canvas panel", async (t) => {
+test("table, diagram, search, saveDraft, previewWrapper, and reverseImport commands route properly", async (t) => {
   const calls = [];
+  const rtl = file("examples", "subsys_demo", "peri_subsys_top.sv");
   t.mock.method(CanvasPanel.prototype, "exportTable", async () => { calls.push("exportTable"); });
   t.mock.method(CanvasPanel.prototype, "importTable", async () => { calls.push("importTable"); });
   t.mock.method(CanvasPanel.prototype, "requestDiagramExport", (format) => { calls.push(format); });
   t.mock.method(CanvasPanel.prototype, "openSearch", () => { calls.push("openSearch"); });
-  const { handlers, opened } = activateCommands(t);
-  for (const action of ["exportTable", "importTable", "exportDiagramSvg", "exportDiagramPng", "searchCanvas"]) {
+  t.mock.method(CanvasPanel.prototype, "saveDraft", async () => { calls.push("saveDraft"); });
+  t.mock.method(CanvasPanel.prototype, "showWrapperPreview", async () => { calls.push("previewWrapper"); });
+  const { handlers, opened, smartCalls } = activateCommands(t, {
+    showOpenDialog: async () => [rtl],
+  });
+  for (const action of ["exportTable", "importTable", "exportDiagramSvg", "exportDiagramPng", "searchCanvas", "saveDraft", "previewWrapper", "reverseImportTop"]) {
     await handlers.get(`socComposer.${action}`)();
   }
   assert.deepEqual(opened, [acceptance]);
-  assert.deepEqual(calls, ["exportTable", "importTable", "svg", "png", "openSearch"]);
+  assert.deepEqual(calls, ["exportTable", "importTable", "svg", "png", "openSearch", "saveDraft", "previewWrapper"]);
+  assert.deepEqual(smartCalls, [{ clicked: rtl.fsPath, selected: [rtl.fsPath], adding: false }]);
 });

@@ -3,16 +3,17 @@ import * as vscode from "vscode";
 import { CanvasPanel, errorMessage } from "./canvasPanel";
 import { APPLY_QUICK_FIX, DrcDiagnosticsManager, SocComposerCodeActionProvider, type QuickFixRequest } from "./diagnostics";
 import { IpTreeProvider, OPEN_TREE_FILE, REVEAL_RTL_SOURCE, type IpTreeItem } from "./ipTreeProvider";
-import { FILELIST_GLOB, isProjectUri, isRtlWrapperUri, PROJECT_GLOB, workspaceRoot } from "./projectPaths";
+import { FILELIST_GLOB, isProjectUri, PROJECT_GLOB, workspaceRoot } from "./projectPaths";
+import { SmartOpen } from "./smartOpen";
 import type { WorkspaceScanResult } from "./types";
 
-const EXCLUDE = "**/{.git,.venv,node_modules,out}/**";
+const EXCLUDE = "**/{.git,.venv,node_modules,out,build,sim,__pycache__}/**";
 
-function asFileUri(value: unknown): vscode.Uri | undefined {
+function asUri(value: unknown): vscode.Uri | undefined {
   if (value && typeof value === "object") {
     const uri = value as vscode.Uri;
-    if (typeof uri.fsPath === "string" && uri.fsPath.length > 0 && (uri.scheme === undefined || uri.scheme === "file")) {
-      return uri;
+    if (typeof uri.fsPath === "string" && uri.fsPath.length > 0) {
+      return uri.scheme === undefined ? vscode.Uri.file(uri.fsPath) : uri;
     }
   }
 }
@@ -25,14 +26,17 @@ export function activate(context: vscode.ExtensionContext): void {
   const canvas = new CanvasPanel(context.extensionUri, tree, diagnostics, output, (language) => {
     view.title = language === "zh" ? "IP 与层次结构" : "IP & Hierarchy";
   });
+  const smart = new SmartOpen(canvas);
+  canvas.setOpenCanceller((id) => smart.cancel(id));
   const selector: vscode.DocumentSelector = [
+    { scheme: "soc-composer-preview" },
     { scheme: "file", pattern: PROJECT_GLOB },
     { scheme: "file", pattern: "**/*.{v,sv,vh,svh}" },
   ];
   const actions = vscode.languages.registerCodeActionsProvider(
     selector, new SocComposerCodeActionProvider(diagnostics), SocComposerCodeActionProvider.metadata,
   );
-  context.subscriptions.push(output, tree, diagnostics, canvas, view, actions);
+  context.subscriptions.push(output, tree, diagnostics, canvas, smart, view, actions);
 
   const register = <Args extends unknown[]>(id: string, handler: (...args: Args) => unknown) => {
     context.subscriptions.push(vscode.commands.registerCommand(id, async (...args: Args) => {
@@ -46,7 +50,9 @@ export function activate(context: vscode.ExtensionContext): void {
     }));
   };
 
-  const refreshWorkspace = async (rescan = false) => {
+  let scanRevision = 0;
+  const refreshWorkspace = async () => {
+    const revision = ++scanRevision;
     const [projects, filelists] = await Promise.all([
       vscode.workspace.findFiles(PROJECT_GLOB, EXCLUDE), vscode.workspace.findFiles(FILELIST_GLOB, EXCLUDE),
     ]);
@@ -55,71 +61,34 @@ export function activate(context: vscode.ExtensionContext): void {
       filelists: filelists.filter((uri) => uri.scheme === "file").map((uri) => uri.fsPath).sort(),
     };
     const root = workspaceRoot() ?? "";
-    tree.setWorkspace(discovered, root);
-    if (rescan && root) {
-      const folderRoots = vscode.workspace.workspaceFolders?.map((folder) => folder.uri.fsPath) ?? [];
-      const scans = await Promise.allSettled(folderRoots.map((folderRoot) => canvas.scan(folderRoot)));
-      for (const scan of scans) {
-        if (scan.status === "fulfilled") {
-          discovered.projects.push(...scan.value.projects.filter((path) => isProjectUri(vscode.Uri.file(path))));
-          discovered.filelists.push(...scan.value.filelists);
-        } else {
-          output.appendLine(errorMessage(scan.reason));
-        }
-      }
-      tree.setWorkspace(discovered, root);
-    }
+    if (revision === scanRevision) tree.setWorkspace(discovered, root);
   };
 
-  const selectProject = async (uri?: unknown) => {
-    const file = asFileUri(uri) ?? asFileUri(vscode.window.activeTextEditor?.document.uri);
-    const source = file && (file.scheme === undefined ? vscode.Uri.file(file.fsPath) : file);
-    const matching = isRtlWrapperUri(source) ? await canvas.projectForWrapper(source) : undefined;
-    return matching ?? chooseProject(source, canvas.projectPath);
+  const smartOpen = (clicked?: unknown, selected?: unknown, adding = false) => {
+    const uris = Array.isArray(selected) ? selected.map(asUri).filter((uri): uri is vscode.Uri => Boolean(uri)) : undefined;
+    return smart.open(asUri(clicked), uris, adding);
   };
-  const openCanvas = async (uri?: unknown) => {
-    const project = await selectProject(asFileUri(uri));
+  const openCanvas = async (resource?: unknown) => {
+    const uri = asUri(resource);
+    if (uri && !isProjectUri(uri)) {
+      await smartOpen(uri);
+      return canvas.projectPath;
+    }
+    const active = vscode.window.activeTextEditor?.document.uri;
+    const project = uri ?? (canvas.projectPath ? vscode.Uri.file(canvas.projectPath)
+      : isProjectUri(active) ? active : undefined);
     if (project) {
       await canvas.open(project);
+    } else if (active?.scheme === "file" && /\.(?:v|sv|vh|svh|f)$/i.test(active.fsPath)) {
+      await smartOpen(active);
+    } else {
+      const selected = await chooseProject();
+      if (selected) await canvas.open(selected);
     }
-    return project;
+    return canvas.projectPath;
   };
 
-  const importIp = async (clicked?: unknown, selected?: unknown) => {
-    const picked: vscode.Uri[] = [];
-    if (Array.isArray(selected)) {
-      for (const item of selected) {
-        const uri = asFileUri(item);
-        if (uri) picked.push(uri);
-      }
-    }
-    const single = asFileUri(clicked);
-    if (!picked.length && single) {
-      picked.push(single);
-    }
-    const directory = canvas.projectPath ? dirname(canvas.projectPath) : workspaceRoot();
-    const rawFiles = picked.length ? picked : await vscode.window.showOpenDialog({
-      title: "Import IP Filelists & RTL Files (Multi-Select)",
-      canSelectMany: true,
-      filters: {
-        "IP Filelists & RTL (*.f, *.v, *.sv)": ["f", "v", "sv"],
-        "Filelist (*.f)": ["f"],
-        "Verilog / SystemVerilog (*.v, *.sv)": ["v", "sv"],
-      },
-      defaultUri: directory ? vscode.Uri.file(directory) : undefined,
-    });
-    const paths = Array.from(new Set(
-      (rawFiles ?? []).map((uri) => asFileUri(uri)?.fsPath).filter((path): path is string => Boolean(path)),
-    ));
-    if (!paths.length || !await openCanvas()) {
-      return;
-    }
-    if (paths.length === 1) {
-      await canvas.mutate("project.addIp", { sourcePath: paths[0], autoInstantiate: true });
-    } else {
-      await canvas.mutate("project.addIp", { sourcePaths: paths, autoInstantiate: true });
-    }
-  };
+  const importIp = (clicked?: unknown, selected?: unknown) => smartOpen(clicked, selected, Boolean(canvas.getAddTarget()));
 
   const switchProject = async () => {
     const projects = (await vscode.workspace.findFiles(PROJECT_GLOB, EXCLUDE))
@@ -136,6 +105,9 @@ export function activate(context: vscode.ExtensionContext): void {
           uri,
         };
       });
+    items.push(...canvas.storedDrafts().map(({ uri, name }) => ({
+      label: `$(edit) ${name}`, description: "Unsaved draft", uri,
+    })));
     items.push(
       { label: "$(folder) Browse for Project File...", action: "browse" },
       { label: "$(new-file) Create New Project...", action: "create" },
@@ -152,7 +124,7 @@ export function activate(context: vscode.ExtensionContext): void {
         canSelectMany: false,
         filters: { "SoC Composer Projects": ["yaml", "rtlis", "ldrit"] },
       });
-      project = asFileUri(files?.[0]);
+      project = asUri(files?.[0]);
     } else {
       project = await createProject();
     }
@@ -162,22 +134,27 @@ export function activate(context: vscode.ExtensionContext): void {
   };
 
   register("socComposer.openCanvas", openCanvas);
+  register("socComposer.openSmart", (clicked?: unknown, selected?: unknown) => smartOpen(clicked, selected));
+  register("socComposer.addTargets", (clicked?: unknown, selected?: unknown) => smartOpen(clicked, selected, true));
+  register("socComposer.saveDraft", () => canvas.saveDraft());
+  register("socComposer.previewWrapper", () => canvas.showWrapperPreview());
   register("socComposer.importIpFilelist", importIp);
   register("socComposer.importSelectedFiles", importIp);
   register("socComposer.switchProject", switchProject);
   register("socComposer.refreshTree", async () => {
-    await refreshWorkspace(true);
+    await refreshWorkspace();
     await canvas.refresh();
   });
   register("socComposer.addIpToCanvas", async (item?: IpTreeItem) => {
     if (item?.topModule) {
-      await canvas.mutate("project.instantiateIp", { moduleName: item.topModule });
+      await canvas.mutate("project.instantiateIp", { moduleName: item.topModule, ...(item.packageId && { packageId: item.packageId }) },
+        undefined, item.ctx);
     }
   });
   register("socComposer.renameInstance", async (item?: IpTreeItem) => {
     const instanceName = item?.instanceName;
-    const projectPath = canvas.projectPath;
-    if (!instanceName || !projectPath) return;
+    const ctx = item?.ctx ?? canvas.context;
+    if (!instanceName || !canvas.projectPath) return;
     const input = await vscode.window.showInputBox({
       title: "Rename Instance",
       value: instanceName,
@@ -185,50 +162,35 @@ export function activate(context: vscode.ExtensionContext): void {
     });
     const newName = input?.trim();
     if (newName && newName !== instanceName) {
-      await canvas.mutate("project.updateInstance", { instanceName, newName }, projectPath);
+      await canvas.mutate("project.updateInstance", { instanceName, newName }, undefined, ctx);
     }
   });
   register("socComposer.duplicateInstance", async (item?: IpTreeItem) => {
     if (item?.instanceName && canvas.projectPath) {
-      await canvas.mutate("project.duplicateInstance", { instanceName: item.instanceName }, canvas.projectPath);
+      await canvas.mutate("project.duplicateInstance", { instanceName: item.instanceName }, undefined, item.ctx);
     }
   });
   register("socComposer.removeInstance", async (item?: IpTreeItem) => {
     const instanceName = item?.instanceName;
-    const projectPath = canvas.projectPath;
-    if (!instanceName || !projectPath) return;
+    const ctx = item?.ctx ?? canvas.context;
+    if (!instanceName || !canvas.projectPath) return;
     const confirmation = await vscode.window.showWarningMessage(`Remove ${instanceName} from the canvas?`, { modal: true }, "Remove");
     if (confirmation === "Remove") {
-      await canvas.mutate("project.removeInstance", { instanceName }, projectPath);
+      await canvas.mutate("project.removeInstance", { instanceName }, undefined, ctx);
     }
   });
   register("socComposer.drillIntoInstance", async (item?: IpTreeItem) => {
     if (item?.instancePath?.length) {
-      await canvas.drillToPath(item.instancePath);
+      await canvas.drillToPath(item.instancePath, item.ctx);
     }
   });
   register("socComposer.popHierarchy", () => canvas.popHierarchy());
   register("socComposer.reverseImportTop", async () => {
     const rtl = await vscode.window.showOpenDialog({
-      title: "Select the Wrapper and Its RTL Sources",
-      canSelectMany: true,
-      filters: { "RTL Sources and Filelists": ["v", "sv", "f"] },
+      title: "Select a Wrapper or RTL Filelist", canSelectMany: true,
+      filters: { "RTL Sources and Filelists": ["v", "sv", "vh", "svh", "f"] },
     });
-    if (!rtl?.[0]) {
-      return;
-    }
-    const topModule = await vscode.window.showInputBox({
-      title: "Reverse-Import Top Wrapper",
-      prompt: "Enter the top module declared in the selected sources",
-      value: basename(rtl[0].fsPath, extname(rtl[0].fsPath)),
-      validateInput: (input) => /^[a-zA-Z_][a-zA-Z0-9_$]*$/.test(input.trim()) ? undefined : "Enter a Verilog module name.",
-    });
-    if (topModule) {
-      const destination = await chooseProjectDestination(rtl[0]);
-      if (destination) {
-        await canvas.reverseImport(rtl.map((uri) => uri.fsPath), topModule.trim(), destination);
-      }
-    }
+    if (rtl?.length) await smartOpen(rtl[0], rtl);
   });
   register("socComposer.smartConnect", async () => {
     if (await openCanvas()) {
@@ -260,15 +222,15 @@ export function activate(context: vscode.ExtensionContext): void {
     if (canvas.projectPath) {
       await canvas.openSpecYaml();
     } else {
-      const uri = await selectProject();
+      const uri = await chooseProject();
       if (uri) await canvas.openSpecYaml(uri);
     }
   });
   register(APPLY_QUICK_FIX, (request: QuickFixRequest) => canvas.applyQuickFix(request));
   register("socComposer.undoCanvas", () => canvas.moveHistory("undo"));
   register("socComposer.redoCanvas", () => canvas.moveHistory("redo"));
-  register(OPEN_TREE_FILE, (uri: vscode.Uri) => isProjectUri(uri) ? openCanvas(uri) : importIp(uri));
-  register(REVEAL_RTL_SOURCE, (path: string, line: number, wrapperLine?: number) => canvas.revealRtl(path, line, wrapperLine));
+  register(OPEN_TREE_FILE, (uri: vscode.Uri) => isProjectUri(uri) ? openCanvas(uri) : smartOpen(uri));
+  register(REVEAL_RTL_SOURCE, (path: string | vscode.Uri, line: number, wrapperLine?: number) => canvas.revealRtl(path, line, wrapperLine));
 
   let scanTimer: NodeJS.Timeout | undefined;
   const scheduleScan = () => {
@@ -292,46 +254,16 @@ export function activate(context: vscode.ExtensionContext): void {
   }
 }
 
-async function chooseProject(source?: vscode.Uri, loadedPath?: string): Promise<vscode.Uri | undefined> {
-  if (source && isProjectUri(source)) {
-    return source;
-  }
-  const loaded = loadedPath ? vscode.Uri.file(loadedPath) : undefined;
-  if (loaded && (!source || dirname(loaded.fsPath) === dirname(source.fsPath))) {
-    return loaded;
-  }
-  const folder = source && vscode.workspace.getWorkspaceFolder(source);
-  const pattern = folder ? new vscode.RelativePattern(folder, PROJECT_GLOB) : PROJECT_GLOB;
-  const projects = (await vscode.workspace.findFiles(pattern, EXCLUDE)).filter(isProjectUri);
-  if (source) {
-    const root = folder?.uri.fsPath ?? dirname(source.fsPath);
-    for (let directory = dirname(source.fsPath); ; directory = dirname(directory)) {
-      const nearby = projects.filter((project) => dirname(project.fsPath) === directory);
-      if (nearby.length === 1) {
-        return nearby[0];
-      }
-      if (nearby.length > 1 || directory === root || directory === dirname(directory)) {
-        break;
-      }
-    }
-  }
-  if (loaded && folder?.uri.fsPath === workspaceRoot(loaded)) {
-    return loaded;
-  }
-  if (projects.length === 1) {
-    return projects[0];
-  }
+async function chooseProject(): Promise<vscode.Uri | undefined> {
+  const projects = (await vscode.workspace.findFiles(PROJECT_GLOB, EXCLUDE)).filter(isProjectUri);
+  if (projects.length === 1) return projects[0];
   if (!projects.length) {
-    return createProject(source);
+    void vscode.window.showInformationMessage("Use Open with SoC Composer to scan a folder, RTL source, or filelist.");
+    return;
   }
-  const options: (vscode.QuickPickItem & { uri?: vscode.Uri })[] = projects.map((uri) => ({
-    label: basename(uri.fsPath),
-    description: relative(workspaceRoot(uri) ?? dirname(uri.fsPath), dirname(uri.fsPath)),
-    uri,
-  }));
-  options.push({ label: "$(new-file) Create Project..." });
+  const options = projects.map((uri) => ({ label: basename(uri.fsPath), detail: uri.fsPath, uri }));
   const choice = await vscode.window.showQuickPick(options, { title: "Open SoC Composer Project" });
-  return choice?.uri ?? (choice ? createProject(source) : undefined);
+  return choice?.uri;
 }
 
 async function createProject(source?: vscode.Uri): Promise<vscode.Uri | undefined> {

@@ -158,7 +158,7 @@ test("contributes the placed instance lifecycle commands to the hierarchy contex
   ]) {
     assert.equal(commands.find((item) => item.command === id).title, title);
     const entry = menus["view/item/context"].find((item) => item.command === id);
-    assert.equal(entry.when, "view == socComposer.ipHierarchy && viewItem =~ /^hierarchy/");
+    assert.equal(entry.when, "view == socComposer.ipHierarchy && viewItem =~ /^hierarchy/ && socComposer.canAdd");
     assert.notEqual(entry.group, "inline");
   }
 });
@@ -172,4 +172,38 @@ test("lists unique workspace project and filelist entries before loading a proje
   assert.equal(items[0].command.arguments[0].fsPath, join(root, "soc_top.yaml"));
   assert.equal(items[1].contextValue, "workspaceFile");
   assert.equal(items[1].description, "rtl");
+});
+
+test("propagates session context, packageId, unresolved issues, and workspace section", () => {
+  const provider = new IpTreeProvider();
+  provider.setWorkspace({ projects: ["other.soc.yaml"], filelists: [] }, root);
+  const ctx = { sessionId: "sess-1", revision: 4, instancePath: ["u_sub"] };
+  const entries = [
+    { kind: "ip_package", id: "pkg:uart", label: "uart.sv", topModule: "uart_top", sourcePath: "rtl/uart.sv",
+      inCanvas: false, instanceNames: [], hierarchy: [] },
+  ];
+  const design = {
+    topModule: "sub_top", wrapperFile: "sub_top.sv", wrapperLine: 1,
+    topPorts: [],
+    instances: [{
+      instance: "u_core", module: "core", ipPackage: "core", ports: 2, params: {},
+      wrapperLine: 10, yamlLine: 4, sourceFile: "rtl/core.sv", sourceLine: 2, children: [],
+    }],
+  };
+  const issues = [{ code: "UNRESOLVED", severity: "error", message: "Missing module foo", path: "rtl/sub_top.sv", line: 12 }];
+  provider.setProject(entries, join(root, "sub.soc.yaml"), design, ctx, { issues, editable: false });
+
+  const roots = provider.getChildren();
+  assert.deepEqual(roots.map((item) => item.label), ["sub_top", "IP Library", "Unresolved Issues", "Workspace"]);
+  const [, inst] = provider.getChildren(roots[0]);
+  assert.deepEqual(inst.instancePath, ["u_sub", "u_core"]);
+  assert.deepEqual(inst.ctx, ctx);
+  assert.equal(inst.contextValue, "rtlHierarchyNode");
+  const [pkg] = provider.getChildren(roots[1]);
+  assert.equal(pkg.packageId, "pkg:uart");
+  assert.deepEqual(pkg.ctx, ctx);
+  assert.equal(pkg.contextValue, "ipPackageReadonly");
+  const [issueItem] = provider.getChildren(roots[2]);
+  assert.equal(issueItem.label, "Missing module foo");
+  assert.deepEqual(issueItem.command.arguments, [join(root, "rtl/sub_top.sv"), 12]);
 });

@@ -7,7 +7,7 @@ export const PROJECT_GLOB = "**/{*.soc.yaml,*.composer.yaml,*.stitch.yaml,soc_to
 export const FILELIST_GLOB = "**/*.f";
 
 export function isProjectUri(uri?: vscode.Uri): boolean {
-  return uri?.scheme === "file" && /(?:\.(?:soc|composer|stitch)\.yaml|^soc_top\.yaml|\.rtlis|\.ldrit)$/.test(basename(uri.fsPath));
+  return uri?.scheme === "file" && /(?:\.(?:soc|composer|stitch)\.yaml|^soc_top\.yaml|\.rtlis|\.ldrit)$/i.test(basename(uri.fsPath));
 }
 
 export function workspaceRoot(uri?: vscode.Uri): string | undefined {
@@ -25,7 +25,12 @@ export function isMissing(error: unknown): boolean {
   return (error as NodeJS.ErrnoException)?.code === "ENOENT";
 }
 
-export async function writeTextAtomically(path: string, text: string, expectedText?: string): Promise<void> {
+export async function writeTextAtomically(
+  path: string,
+  text: string | Uint8Array,
+  expectedText?: string,
+  beforePublish?: () => void | Promise<void>,
+): Promise<void> {
   const mode = await stat(path).then((info) => info.mode, (error) => {
     if (!isMissing(error)) throw error;
     return undefined;
@@ -44,11 +49,13 @@ export async function writeTextAtomically(path: string, text: string, expectedTe
     }
     if (expectedText === undefined) {
       // Publish a complete file only if the destination is still missing.
+      await beforePublish?.();
       await link(temporary, path);
     } else {
       if (await readFile(path, "utf8") !== expectedText) {
         throw new Error(`${basename(path)} changed on disk. Retry the canvas action.`);
       }
+      await beforePublish?.();
       await rename(temporary, path);
     }
   } finally {
