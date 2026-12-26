@@ -108,7 +108,6 @@ function SearchDialog({ language, nodes, edges, onSelectNode, onSelectEdge, onCl
 
   return (
     <section role="dialog" aria-label={placeholder} className="mapping-popover canvas-search nodrag nopan"
-      style={{ left: '50%', top: 16, transform: 'translateX(-50%)', width: 'min(480px, calc(100% - 16px))' }}
       onKeyDown={onKeyDown}>
       <header>
         <input autoFocus type="text" role="combobox" aria-label={placeholder} aria-autocomplete="list"
@@ -117,8 +116,7 @@ function SearchDialog({ language, nodes, edges, onSelectNode, onSelectEdge, onCl
           onChange={(event) => { setQuery(event.target.value); setIndex(0); }} />
         <button type="button" className="popover-close" aria-label={copy.close} onClick={onClose}>×</button>
       </header>
-      <ul role="listbox" id={listId} aria-label={placeholder}
-        style={{ listStyle: 'none', padding: 0, margin: '8px 0 0', maxHeight: 'min(320px, 45vh)', overflow: 'auto' }}>
+      <ul role="listbox" id={listId} aria-label={placeholder}>
         {matches.map((match, i) => (
           <li key={match.id} id={`${listId}-${i}`} role="option" aria-selected={i === activeIndex}
             onMouseDown={(event) => event.preventDefault()} onClick={() => select(match)}

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react';
-import { Background, ConnectionMode, getViewportForBounds, MiniMap, ReactFlow, ReactFlowProvider, useReactFlow,
+import { Background, ConnectionMode, getViewportForBounds, MiniMap, ReactFlow, ReactFlowProvider, useReactFlow, useStore,
   type Connection, type OnConnectEnd, type OnConnectStart, type OnNodesChange } from '@xyflow/react';
 import type { HostBridge } from './bridge';
 import { BreadcrumbBar } from './components/BreadcrumbBar';
@@ -107,6 +107,7 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
   const promotionDrag = useRef<PromotionDrag | undefined>(undefined);
   const drops = useRef(new Map<string, Point>());
   const flow = useReactFlow<FlowNode, BusFlowEdge>();
+  const minimapWidth = useStore((store) => Math.max(1, Math.min(164, Math.floor(store.width * 0.36))));
   const copy = strings(language);
   const markerPrefix = useId();
   const hierarchy = state?.hierarchyContext;
@@ -701,6 +702,7 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
           <Background gap={22} size={1.25} color="var(--grid)" bgColor="var(--canvas-bg)" />
           <SignalMarkers prefix={markerPrefix} />
           {minimapOpen && <MiniMap position="bottom-left" ariaLabel={copy.minimap} pannable zoomable
+            style={{ width: minimapWidth, height: 104 }}
             nodeColor={(node) => trace?.nodeIds.has(node.id) ? 'var(--cyan)' : 'var(--minimap-node)'} />}
         </ReactFlow>
         <div className="canvas-overlays" ref={overlays} data-has-legend={hasLegend}>
@@ -729,6 +731,8 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
               <span aria-hidden="true">× </span>{copy.clearTrace}
             </button>}
             {exportFailed && <p className="sync-pill" role="status">{copy.exportFailed}</p>}
+            <CanvasSearch open={searchOpen} language={language} nodes={state?.nodes ?? []} edges={displayedEdges}
+              onSelectNode={selectSearchNode} onSelectEdge={selectSearchEdge} onClose={() => setSearchOpen(false)} />
           </TopToolbar>
           {hasLegend && <SignalLegend counts={signalCounts} language={language} activeFilter={activeSignalFilter}
             onFilter={setActiveSignalFilter} markerPrefix={markerPrefix} />}
@@ -759,8 +763,6 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
           targetWidth={concatTarget.width} candidateDrivers={concatDrivers}
           onClose={() => setConcatEndpoint(undefined)}
           onApply={(target, sources) => { setConcatEndpoint(undefined); bridge.post({ type: 'setConcat', target, sources }); }} />}
-        <CanvasSearch open={searchOpen} language={language} nodes={state?.nodes ?? []} edges={displayedEdges}
-          onSelectNode={selectSearchNode} onSelectEdge={selectSearchEdge} onClose={() => setSearchOpen(false)} />
         {!readOnly && smartConnectResult && <SmartConnectBanner {...smartConnectResult} language={language}
           onClose={() => setSmartConnectResult(undefined)} onMapWidth={(mismatch, x, y) => openMapping(mismatch, { x, y })} />}
         {!readOnly && prompt && <WidthMappingPopover key={JSON.stringify([prompt.source, prompt.target, prompt.replaceExisting])}

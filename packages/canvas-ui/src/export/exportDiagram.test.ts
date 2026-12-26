@@ -83,7 +83,7 @@ it('exports a full drawing as vector SVG with inline paint, normalized coordinat
   expect(wire.getAttribute('transform')).toBe('matrix(1 0 0 1 0 0)');
   expect(wire.getAttribute('stroke')).toBe('rgb(1, 2, 3)');
   expect(wire.getAttribute('stroke-width')).toBe('3');
-  expect(wire.getAttribute('stroke-dasharray')).toBe('none');
+  expect(wire.hasAttribute('stroke-dasharray')).toBe(false);
   for (const attr of ['marker-start', 'marker-end']) {
     const id = wire.getAttribute(attr)?.match(/^url\(#(.+)\)$/)?.[1];
     expect(svg.querySelector(`marker[id="${id}"]`)).toBeTruthy();

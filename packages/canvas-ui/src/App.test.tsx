@@ -200,7 +200,10 @@ it('opens search from keyboard and host commands, reveals a folded pin, and togg
   expect(container.querySelector('.react-flow__minimap')).toBeNull();
   const minimap = screen.getByRole('button', { name: 'Minimap' });
   fireEvent.click(minimap);
-  expect(container.querySelector('.react-flow__minimap')).toBeTruthy();
+  const map = container.querySelector<HTMLElement>('.react-flow__minimap')!;
+  const mapSvg = map.querySelector('svg')!;
+  expect(map.style.width).toBe(`${mapSvg.getAttribute('width')}px`);
+  expect(map.style.height).toBe(`${mapSvg.getAttribute('height')}px`);
   expect(minimap.getAttribute('aria-pressed')).toBe('true');
   fireEvent.click(minimap);
   expect(container.querySelector('.react-flow__minimap')).toBeNull();

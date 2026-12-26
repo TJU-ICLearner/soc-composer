@@ -143,7 +143,7 @@ export function buildStandaloneSvg(canvasRoot: HTMLElement, options: { theme: Th
     include(boxOf(path));
     add(wires, 'path', { d, ...transform, fill: 'none', stroke: color,
       'stroke-width': parseFloat(style.strokeWidth) || (kind === 'bus_ctrl' || kind === 'bus_data' ? 2.8 : 1.8),
-      'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'stroke-dasharray': 'none',
+      'stroke-linecap': 'round', 'stroke-linejoin': 'round',
       'marker-end': `url(#${markerFor(color)})`,
       ...(kind === 'inout' ? { 'marker-start': `url(#${markerFor(color, true)})` } : {}),
     });

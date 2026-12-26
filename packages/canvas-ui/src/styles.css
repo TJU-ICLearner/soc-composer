@@ -104,7 +104,7 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--cyan); outl
   display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; align-items: start;
 }
 .canvas-overlays[data-has-legend='true'] { grid-template-columns: minmax(0, 1fr) var(--legend-width); }
-.toolbar-area { grid-column: 1; grid-row: 1; min-width: 0; display: flex; flex-direction: column; align-items: center; gap: 8px; }
+.toolbar-area { grid-column: 1; grid-row: 1; position: relative; min-width: 0; display: flex; flex-direction: column; align-items: center; gap: 8px; }
 .canvas-controls, .sync-pill, .signal-legend, .breadcrumb-bar {
   background: var(--toolbar-bg);
   border: 1px solid var(--border);
@@ -414,9 +414,9 @@ button.port-stub:hover { border-color: currentColor; }
   --xy-minimap-mask-background-color: color-mix(in srgb, var(--canvas-bg) 72%, transparent);
   --xy-minimap-mask-stroke-color: var(--cyan);
   --xy-minimap-mask-stroke-width: 1px;
-  border: 1px solid var(--border); border-radius: 10px; overflow: hidden; box-shadow: var(--toolbar-shadow);
-  width: min(164px, 36cqw); height: 104px;
+  border-radius: 10px; overflow: hidden; box-shadow: 0 0 0 1px var(--border), var(--toolbar-shadow);
 }
+.canvas-area .react-flow__minimap-svg { display: block; }
 .mapping-popover, .tie-popover, .smart-connect-banner {
   position: absolute; border: 1px solid var(--border); border-radius: 12px;
   background: var(--toolbar-bg); backdrop-filter: blur(14px); box-shadow: var(--popover-shadow);
@@ -425,6 +425,11 @@ button.port-stub:hover { border-color: currentColor; }
   z-index: 30; width: min(318px, calc(100% - 16px)); padding: 12px;
   max-height: calc(100% - 16px); overflow: auto;
 }
+.canvas-search {
+  top: calc(100% + 8px); left: 50%; transform: translateX(-50%); width: min(480px, 100%);
+  max-height: none; pointer-events: auto;
+}
+.canvas-search [role='listbox'] { list-style: none; padding: 0; margin: 8px 0 0; max-height: min(165px, 45cqh); overflow: auto; }
 :is(.mapping-popover, .tie-popover, .smart-connect-banner) header {
   display: flex; align-items: center; justify-content: space-between; gap: 6px;
 }
