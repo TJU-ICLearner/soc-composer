@@ -16,6 +16,8 @@ interface Props {
   minimapOpen: boolean;
   canExport: boolean;
   onSearch: () => void;
+  onSyncDiff?: () => void;
+  syncDiffOpen?: boolean;
   onMinimap: () => void;
   onExport: (format: DiagramFormat) => void;
   onVerilator?: () => void;
@@ -45,6 +47,8 @@ export function TopToolbar(props: Props) {
     return () => observer.disconnect();
   }, []);
   const secondaryActions = <>
+    {props.onSyncDiff && <button type="button" aria-expanded={Boolean(props.syncDiffOpen)}
+      onClick={props.onSyncDiff}>{copy.syncDiff}</button>}
     <button type="button" onClick={props.onLayout}><span aria-hidden="true">⊞</span> {copy.autoLayout}</button>
     {props.onVerilator && <button type="button" onClick={props.onVerilator} disabled={running} title={result?.message}
       data-result={result && (result.passed ? 'pass' : 'fail')}>

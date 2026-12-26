@@ -2,6 +2,8 @@ import type { BusGroup, CanvasEdge, CanvasNode, PinFilterState, PinPort } from '
 
 export const CARD_WIDTH = 254;
 export const HEADER_HEIGHT = 59;
+export const LOD_ZOOM = 0.55;
+export const LOD_HEADER_HEIGHT = 98;
 export const BOUNDARY_WIDTH = 206;
 export const BOUNDARY_HEADER_HEIGHT = 43;
 export const GROUP_HEIGHT = 30;
@@ -74,6 +76,24 @@ export function pinStub(pin: PinPort) {
   if (pin.tieOff) return 'tie';
   if (pin.direction === 'OUTPUT' && pin.isFloating) return 'float';
   return undefined;
+}
+
+export function ipSummaryGeometry(node: CanvasNode, open: OpenGroups) {
+  const visible = hasPinFilter(node) ? pinWindow(node, open).visible : undefined;
+  const stubs = { left: [] as { group: BusGroup; pin: PinPort }[], right: [] as { group: BusGroup; pin: PinPort }[] };
+  const stubClearance = { left: 0, right: 0 };
+  for (const group of node.busGroups) {
+    if (!isIndividualGroup(group) && !open.has(groupKey(node, group))) continue;
+    for (const pin of group.pins) {
+      const stub = pinStub(pin);
+      if (!stub || (visible && !visible.has(pin.endpoint))) continue;
+      const side = pinSide(node, group, pin);
+      stubs[side].push({ group, pin });
+      stubClearance[side] = Math.max(stubClearance[side], PORT_STUB_LENGTH + PORT_STUB_WIDTH[stub]);
+    }
+  }
+  const headerHeight = Math.max(LOD_HEADER_HEIGHT, 18 * (1 + Math.max(stubs.left.length, stubs.right.length)));
+  return { stubs, width: CARD_WIDTH, height: headerHeight + CARD_BOTTOM, headerHeight, stubClearance };
 }
 
 export function sockets(node: CanvasNode, group: BusGroup) {

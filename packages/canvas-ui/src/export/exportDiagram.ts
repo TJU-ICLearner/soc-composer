@@ -6,17 +6,17 @@ const svgNamespace = 'http://www.w3.org/2000/svg';
 const sans = 'Arial, sans-serif';
 const mono = 'Consolas, monospace';
 const padding = 24;
-const nodeSelector = '.ip-card, .boundary-rail';
+const nodeSelector = '.ip-card, .boundary-rail, .region-node[data-collapsed="true"]';
 const edgeSelector = 'path.react-flow__edge-path, path.bus-edge';
 
 const palettes = {
   light: {
     background: '#f8fafc', surface: '#ffffff', heading: '#f1f5f9', border: '#cbd5e1', text: '#0f172a', muted: '#475569',
-    signals: ['#0284c7', '#e11d48', '#059669', '#7c3aed', '#d97706', '#db2777', '#475569'],
+    signals: ['#0284c7', '#e11d48', '#059669', '#7c3aed', '#d97706', '#db2777', '#4f46e5', '#475569'],
   },
   dark: {
     background: '#0d1117', surface: '#161b22', heading: '#1c2435', border: '#2a3342', text: '#dbe5f2', muted: '#93a3b9',
-    signals: ['#0ea5e9', '#f43f5e', '#10b981', '#8b5cf6', '#f59e0b', '#ec4899', '#64748b'],
+    signals: ['#0ea5e9', '#f43f5e', '#10b981', '#8b5cf6', '#f59e0b', '#ec4899', '#818cf8', '#64748b'],
   },
 };
 
@@ -62,6 +62,7 @@ export function buildStandaloneSvg(canvasRoot: HTMLElement, options: { theme: Th
   const document = owner.implementation.createDocument(svgNamespace, 'svg');
   const svg = document.documentElement;
   const defs = add(svg, 'defs');
+  const regions = document.createElementNS(svgNamespace, 'g');
   const wires = document.createElementNS(svgNamespace, 'g');
   const cards = document.createElementNS(svgNamespace, 'g');
   const badges = document.createElementNS(svgNamespace, 'g');
@@ -141,16 +142,32 @@ export function buildStandaloneSvg(canvasRoot: HTMLElement, options: { theme: Th
     } : {};
     // Screen bounds also include bends that extend past all of the node boxes.
     include(boxOf(path));
+    const strokeWidth = parseFloat(style.strokeWidth) || (kind === 'sv_interface' ? 3.2 :
+      kind === 'bus_ctrl' || kind === 'bus_data' ? 2.8 : 1.8);
+    if (path.classList.contains('cdc-crossing')) {
+      add(wires, 'path', { d, ...transform, fill: 'none', stroke: signalColor('irq'), 'stroke-width': strokeWidth + 4,
+        'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'stroke-opacity': 0.54 });
+    }
     add(wires, 'path', { d, ...transform, fill: 'none', stroke: color,
-      'stroke-width': parseFloat(style.strokeWidth) || (kind === 'bus_ctrl' || kind === 'bus_data' ? 2.8 : 1.8),
+      'stroke-width': strokeWidth,
       'stroke-linecap': 'round', 'stroke-linejoin': 'round',
       'marker-end': `url(#${markerFor(color)})`,
       ...(kind === 'inout' ? { 'marker-start': `url(#${markerFor(color, true)})` } : {}),
     });
   }
 
+  for (const region of canvasRoot.querySelectorAll('.region-node[data-collapsed="false"]')) {
+    if (!hasBox(region)) continue;
+    const box = boxOf(region);
+    const header = region.querySelector('.region-header')!;
+    const accent = paint(computed(region).borderTopColor, signalColor('sv_interface'));
+    include(box);
+    add(regions, 'rect', { ...box, rx: 14, fill: accent, 'fill-opacity': 0.09, stroke: accent, 'stroke-opacity': 0.55 });
+    for (const part of header.querySelectorAll('strong, span')) domLabel(regions, part, false, 600);
+  }
+
   const containers = [...canvasRoot.querySelectorAll(nodeSelector),
-    ...[...canvasRoot.querySelectorAll('.react-flow__node')].filter((node) => !node.querySelector(`${nodeSelector}, .concat-junction`))];
+    ...[...canvasRoot.querySelectorAll('.react-flow__node')].filter((node) => !node.querySelector(`${nodeSelector}, .region-node, .concat-junction`))];
   for (const card of containers.filter(hasBox)) {
     const box = boxOf(card);
     const rail = card.classList.contains('boundary-rail');
@@ -181,7 +198,8 @@ export function buildStandaloneSvg(canvasRoot: HTMLElement, options: { theme: Th
       line(content, area.x + 8, base, area.x + area.width - 8, base, palette.border);
     }
     const textParts = card.querySelectorAll(
-      '.ip-heading-text > *, .group-reveal strong, .group-count, .pin-direction, .pin-name, .pin-range, .boundary-title, .boundary-chip strong, .boundary-detail',
+      '.ip-heading-text > :not(.ip-header-meta), .ip-header-meta > *, .ip-summary-badges > *, .region-header strong, .region-header span, ' +
+      '.group-reveal strong, .group-count, .pin-direction, .pin-name, .pin-range, .boundary-title, .boundary-chip strong, .boundary-detail',
     );
     for (const part of textParts) domLabel(content, part, !part.matches('.ip-heading-text strong'), part.matches('strong') ? 700 : 400);
     if (!textParts.length) label(content, textOf(card), { ...box, x: box.x + 12 }, { 'font-weight': 700 });
@@ -249,7 +267,7 @@ export function buildStandaloneSvg(canvasRoot: HTMLElement, options: { theme: Th
     line(svg, padding, graphTop - 16, width - padding, graphTop - 16, palette.border);
   }
   const content = add(svg, 'g', { transform: `translate(${padding - graph.x} ${graphTop - graph.y})` });
-  content.append(wires, cards, badges);
+  content.append(regions, wires, cards, badges);
 
   line(svg, padding, legendTop, width - padding, legendTop, palette.border);
   label(svg, textOf(legend?.querySelector('h2') ?? null) || 'Signal Legend',

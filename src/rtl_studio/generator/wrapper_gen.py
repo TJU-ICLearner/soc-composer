@@ -10,6 +10,7 @@ from pathlib import Path
 from rtl_studio.checker.drc import DrcChecker, DrcReport
 from rtl_studio.core.models import NetType, PortDirection, WidthMapping, make_inst_ref, make_top_ref, parse_endpoint_ref
 from rtl_studio.core.naming import is_valid_identifier, sanitize_identifier
+from rtl_studio.core.sv_interface import parse_interface_port
 from rtl_studio.core.width_mapping import render_mapping_expression, validate_literal
 
 
@@ -116,20 +117,27 @@ def _header(project, options, report, top, language):
     return result + [""]
 
 
-def _port_lines(ports, language):
-    rows = [
-        (
+def _port_lines(ports, language, interface_ports):
+    rows = []
+    for port in ports:
+        metadata = parse_interface_port(port) if language == "sv" else None
+        if metadata is not None:
+            interface_type, modport = metadata
+            if modport and make_top_ref(port.port_name) not in interface_ports:
+                interface_type += f".{modport}"
+            rows.append(("", interface_type, "", "", port.port_name))
+            continue
+        rows.append((
             port.direction.lower(),
             "wire" if language == "verilog" or port.direction == PortDirection.INOUT else "logic",
             "signed" if port.signed else "",
             _port_range(port),
             port.port_name,
-        )
-        for port in ports
-    ]
+        ))
     widths = [max(map(len, column)) for column in zip(*rows)] if rows else []
     return [
         " ".join(value.ljust(width) for value, width in zip(row[:-1], widths) if width) + " " + row[-1]
+        if row[0] else f"{row[1]} {row[-1]}"
         for row in rows
     ]
 
@@ -151,20 +159,60 @@ def _named_lines(items, *, floating=()):
     )
 
 
+_LEGACY_INTERFACE_FINDINGS = {
+    "UNRESOLVED_TYPE", "UNCONNECTED_INOUT", "UNCONNECTED_INPUT", "FLOATING_OUTPUT", "TOP_PORT_UNUSED",
+}
+
+
+def _interface_wiring(project):
+    declarations = []
+    expressions = {}
+    for binding in project.interface_bindings.values():
+        endpoints = ((binding.source, binding.source_modport), (binding.destination, binding.destination_modport))
+        for ref, modport in endpoints:
+            port = project.get_endpoint(ref)
+            if port is None or parse_interface_port(port) != (binding.interface_type, modport):
+                raise ValueError(f"Interface binding {binding.instance_name!r} no longer matches endpoint {ref!r}")
+            if ref in expressions:
+                raise ValueError(f"Interface port {ref!r} has multiple bindings")
+            name = binding.instance_name
+            expressions[ref] = f"{name}.{modport}" if modport else name
+
+        if any(ref.startswith("TOP:") for ref, _ in endpoints):
+            # A boundary connection uses the caller's interface instance.
+            if binding.params:
+                raise ValueError(f"Cannot override parameters on top-level interface {binding.instance_name!r}")
+            continue
+        declaration = f"    {binding.interface_type} "
+        if binding.params:
+            declaration += f"#(\n{_named_lines(binding.params.items())}\n    ) "
+        declarations.append(f"{declaration}{binding.instance_name} ();")
+    return declarations, expressions
+
+
 class WrapperGenerator:
     @staticmethod
     def generate(project, options=None, drc_report=None, *, allow_blocked_preview=False) -> str:
         options = options if options is not None else GenerationOptions.from_project(project)
         language = _normalize_language(options.language)
+        if project.interface_bindings and language == "verilog":
+            raise ValueError("SystemVerilog interface bindings require SystemVerilog (.sv) wrapper language")
+        interface_declarations, interface_ports = _interface_wiring(project)
         report = (drc_report if drc_report is not None and language == _normalize_language(project.settings.wrapper_language)
                   else DrcChecker.run(project, language=language))
+        if interface_ports:
+            report = DrcReport([
+                finding for finding in report.findings
+                if not (finding.endpoint in interface_ports
+                        and not finding.net_id and finding.rule_id in _LEGACY_INTERFACE_FINDINGS)
+            ])
         if not report.passed and not (options.force or allow_blocked_preview):
             raise DrcBlockedError(report)
         top = _top_name(project, options.top_module_name)
         layout = _WrapperLayout(project, language)
         lines = _header(project, options, report, top, language)
         top_ports = sorted(project.top_ports.values(), key=lambda port: port.order)
-        declarations = _port_lines(top_ports, language)
+        declarations = _port_lines(top_ports, language, interface_ports)
         parameters = []
         for parameter in project.top_parameters:
             if not parameter.overridable:
@@ -185,7 +233,7 @@ class WrapperGenerator:
                 ");",
                 *(f"    {line};" for line in declarations),
             ])
-        for section in (layout.declarations, layout.assignments(), layout.instances()):
+        for section in (layout.declarations, interface_declarations, layout.assignments(), layout.instances(interface_ports)):
             if section:
                 lines.extend(["", *section])
         return "\n".join([*lines, "", "endmodule", ""])
@@ -233,6 +281,7 @@ class _WrapperLayout:
         self.top_aliases = []
         self.concat_expressions = {}
         used = set(project.top_ports) | set(project.instances)
+        used.update(binding.instance_name for binding in project.interface_bindings.values())
         by_net = {}
         for conn in project.connections.values():
             by_net.setdefault(conn.net_id, []).append(conn)
@@ -355,14 +404,17 @@ class _WrapperLayout:
                 lines.append(f"    tran ({bit(port)}, {bit(peer)});")
         return lines
 
-    def instances(self):
+    def instances(self, interface_ports=None):
+        interface_ports = interface_ports or {}
         blocks = []
         for instance in self.project.instances.values():
             ports = []
             floating = set()
             for port in sorted(instance.resolved_ports, key=lambda port: port.declaration_order):
                 ref = make_inst_ref(instance.instance_name, port.port_name)
-                if port.direction == PortDirection.INPUT:
+                if ref in interface_ports:
+                    expression = interface_ports[ref]
+                elif port.direction == PortDirection.INPUT:
                     conn = self.by_sink.get(ref)
                     if ref in self.project.tie_offs:
                         value = self.project.tie_offs[ref]

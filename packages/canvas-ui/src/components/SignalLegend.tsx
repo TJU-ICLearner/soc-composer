@@ -38,7 +38,7 @@ export function SignalLegend({ counts, language, activeFilter, onFilter, markerP
                 aria-label={`${copy.signalLabels[kind]} ${count}`}
                 onClick={() => onFilter(activeFilter === kind ? null : kind)}>
                 <svg width="34" height="14" viewBox="0 0 34 14" aria-hidden="true">
-                  <path className="signal-swatch" d="M1 7H33" {...signalMarkerProps(kind, markerPrefix)} />
+                  <path className="signal-swatch" d="M1 7H33" strokeDasharray="none" {...signalMarkerProps(kind, markerPrefix)} />
                 </svg>
                 <span className="signal-legend-label">{copy.signalLabels[kind]}</span>
                 <span className="signal-legend-count">{count}</span>

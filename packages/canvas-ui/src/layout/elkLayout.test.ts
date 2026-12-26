@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { acceptanceEdges, acceptanceState } from '../preview/fixture';
-import { layoutCanvas } from './elkLayout';
+import { layoutCanvas, rerouteMovedNodes } from './elkLayout';
 import { BOUNDARY_HEADER_HEIGHT, groupKey, HEADER_HEIGHT, NODE_GAP, nodeGeometry, PORT_STUB_LENGTH, PORT_STUB_WIDTH, visibleEdges } from './geometry';
 
 const { state } = acceptanceState(acceptanceEdges(), true);
@@ -81,5 +81,33 @@ describe('ELK canvas layout', () => {
       expect(path[0]).toEqual(socket(edge.sourceNode, edge.sourceHandle));
       expect(path.at(-1)).toEqual(socket(edge.targetNode, edge.targetHandle));
     }
+  });
+
+  it('reroutes only incident wires after a drag and keeps all other node and route references', async () => {
+    const baseline = await layoutCanvas(state.nodes, edges);
+    const moved = 'u_fifo';
+    const point = { x: baseline.positions[moved].x + 120, y: baseline.positions[moved].y + 64 };
+    const result = rerouteMovedNodes(baseline, state.nodes, edges, open, { [moved]: point });
+    expect(result.positions[moved]).toEqual(point);
+    expect(Object.keys(result.routes)).toEqual(Object.keys(baseline.routes));
+    for (const node of state.nodes.filter(({ id }) => id !== moved)) expect(result.positions[node.id]).toBe(baseline.positions[node.id]);
+    for (const edge of edges) {
+      const route = result.routes[edge.id];
+      if (edge.sourceNode !== moved && edge.targetNode !== moved) {
+        expect(route).toBe(baseline.routes[edge.id]);
+        continue;
+      }
+      expect(route).not.toEqual(baseline.routes[edge.id]);
+      const socket = (id: string, handle: string) => {
+        const card = state.nodes.find((node) => node.id === id)!;
+        const { width, ports } = nodeGeometry(card, open);
+        const port = ports.find((candidate) => candidate.id === handle)!;
+        return { x: result.positions[id].x + (port.side === 'right' ? width : 0), y: result.positions[id].y + port.y };
+      };
+      expect(route[0]).toEqual(socket(edge.sourceNode, edge.sourceHandle));
+      expect(route.at(-1)).toEqual(socket(edge.targetNode, edge.targetHandle));
+      expect(route.slice(1).every((next, index) => next.x === route[index].x || next.y === route[index].y)).toBe(true);
+    }
+    expect(rerouteMovedNodes(result, state.nodes, edges, open, { [moved]: point })).toBe(result);
   });
 });

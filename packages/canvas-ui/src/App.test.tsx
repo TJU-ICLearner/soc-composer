@@ -125,6 +125,69 @@ it('filters the rendered preview wires by legend kind and restores the full set'
   expect(container.querySelector('.bus-edge.dimmed, .bus-edge.filtered-match')).toBeNull();
 });
 
+it('groups selected IPs, redirects external wires on collapse, and saves ungrouping', async () => {
+  const { container, push, postMessage } = connectedCanvas();
+  const ctx = { sessionId: 'regions', revision: 1, instancePath: [] };
+  const { state } = acceptanceState(acceptanceEdges(), true);
+  const card = (id: string) => container.querySelector<HTMLElement>(`.react-flow__node[data-id="${id}"]`);
+  const header = (id: string) => card(id)!.querySelector('.ip-header')!;
+  push({ type: 'state', state, ctx });
+  await waitFor(() => expect(card('u_fifo')).toBeTruthy());
+  fireEvent.click(header('u_fifo'));
+  fireEvent.keyDown(window, { key: 'Control', ctrlKey: true });
+  fireEvent.click(header('u_sram_ctrl'), { ctrlKey: true });
+  fireEvent.keyUp(window, { key: 'Control' });
+  expect(card('u_fifo')?.classList.contains('selected')).toBe(true);
+  expect(card('u_sram_ctrl')?.classList.contains('selected')).toBe(true);
+  fireEvent.contextMenu(header('u_fifo'), { clientX: 315, clientY: 180 });
+  fireEvent.click(screen.getByRole('button', { name: 'Group into Subsystem Region' }));
+  fireEvent.change(screen.getByRole('textbox', { name: 'Subsystem name' }), { target: { value: 'Memory Subsys' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Group into Subsystem Region' }));
+  const save = postMessage.mock.lastCall?.[0];
+  expect(save).toMatchObject({ type: 'saveRegions', ctx,
+    regions: [{ id: expect.any(String), label: 'Memory Subsys', nodeIds: expect.arrayContaining(['u_sram_ctrl', 'u_fifo']) }] });
+  expect(save.regions[0].nodeIds).toHaveLength(2);
+  push({ type: 'operationResult', requestId: save.requestId, ctx, ok: true, issues: [] });
+
+  const fifoPosition = card('u_fifo')?.style.transform;
+  fireEvent.click(screen.getByRole('button', { name: 'Collapse Memory Subsys' }));
+  expect(card('u_fifo')).toBeNull();
+  expect(card('u_sram_ctrl')).toBeNull();
+  const region = screen.getByRole('region', { name: 'Memory Subsys' });
+  expect(region.querySelectorAll('[data-handleid]').length).toBeGreaterThan(0);
+  const wire = state.edges.find(({ sourceEndpoint, targetEndpoint }) => sourceEndpoint === 'u_fifo.dout' && targetEndpoint === 'TOP:debug_status')!;
+  await waitFor(() => expect([...container.querySelectorAll('.bus-edge')].map((path) => path.id)).toContain(wire.id));
+  fireEvent.click(screen.getByRole('button', { name: 'Expand Memory Subsys' }));
+  expect(card('u_fifo')?.style.transform).toBe(fifoPosition);
+  fireEvent.contextMenu(region.querySelector('.region-header')!);
+  fireEvent.click(screen.getByRole('button', { name: 'Ungroup Subsystem Region' }));
+  const ungroup = postMessage.mock.lastCall?.[0];
+  expect(ungroup).toMatchObject({ type: 'saveRegions', regions: [], ctx });
+  push({ type: 'operationResult', requestId: ungroup.requestId, ctx, ok: true, issues: [] });
+  expect(screen.queryByRole('region', { name: 'Memory Subsys' })).toBeNull();
+});
+
+it('requests a scoped Sync Diff and applies the checked rename through the toolbar drawer', () => {
+  const { push, postMessage } = connectedCanvas();
+  const { state } = acceptanceState([], true, []);
+  const ctx = { sessionId: 'sync', revision: 1, instancePath: [] };
+  push({ type: 'state', state, ctx });
+  fireEvent.click(screen.getByRole('button', { name: 'Sync Diff' }));
+  const request = postMessage.mock.lastCall?.[0];
+  expect(request).toMatchObject({ type: 'requestSyncDiff', ctx, requestId: expect.any(String) });
+  const rename: [string, string] = ['u_fifo.wr_en', 'u_fifo.wr_enable'];
+  const diff = { hasChanges: true, modules: [], affectedConnections: [], suggestedRenames: [rename] };
+  push({ type: 'syncDiffResult', ctx: { ...ctx, instancePath: ['sub'] }, requestId: request.requestId, diff });
+  expect(screen.queryByRole('checkbox')).toBeNull();
+  push({ type: 'syncDiffResult', ctx, requestId: request.requestId, diff });
+  fireEvent.click(screen.getByRole('checkbox', { name: 'u_fifo.wr_en → u_fifo.wr_enable' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Apply Sync' }));
+  const apply = postMessage.mock.lastCall?.[0];
+  expect(apply).toMatchObject({ type: 'applySyncDiff', ctx, acceptRenames: [rename] });
+  push({ type: 'operationResult', ctx, requestId: apply.requestId, ok: true, issues: [] });
+  expect(screen.queryByRole('dialog', { name: 'IP Upgrade Sync Diff' })).toBeNull();
+});
+
 it('connects two bus group sockets in a single drag', async () => {
   const { container, push, postMessage } = connectedCanvas();
   const { state } = acceptanceState([], true);
@@ -284,6 +347,40 @@ it('keeps saved coordinates across refresh, saves on drag end, clears layout and
   expect(postMessage).toHaveBeenLastCalledWith({ type: 'undo' });
   fireEvent.keyDown(window, { key: 'y', ctrlKey: true });
   expect(postMessage).toHaveBeenLastCalledWith({ type: 'redo' });
+});
+
+it('preserves unrelated node coordinates and edge paths across a versioned drag save and host echo', async () => {
+  const { container, push, postMessage } = connectedCanvas();
+  const ctx = { sessionId: 'drag', revision: 1, instancePath: [] };
+  const { state } = acceptanceState(acceptanceEdges(), true);
+  push({ type: 'state', state, ctx });
+  const positions = () => new Map([...container.querySelectorAll<HTMLElement>('.react-flow__node')]
+    .map((item) => [item.dataset.id, item.style.transform]));
+  const paths = () => new Map([...container.querySelectorAll<SVGPathElement>('.bus-edge')].map((path) => [path.id, path.getAttribute('d')]));
+  await waitFor(() => expect(paths().size).toBe(state.edges.length));
+  const beforePositions = positions();
+  const beforePaths = paths();
+  const moved = 'u_fifo';
+  const wire = state.edges.find(({ sourceEndpoint, targetEndpoint }) => sourceEndpoint === 'u_fifo.dout' && targetEndpoint === 'TOP:debug_status')!;
+  const node = container.querySelector(`.react-flow__node[data-id="${moved}"] .ip-header`)!;
+  mouse(node, 'mousedown', { clientX: 150, clientY: 480, buttons: 1 });
+  mouse(window, 'mousemove', { clientX: 155, clientY: 485, buttons: 1 });
+  mouse(window, 'mousemove', { clientX: 185, clientY: 505, buttons: 1 });
+  mouse(window, 'mouseup', { clientX: 185, clientY: 505 });
+  const save = postMessage.mock.lastCall?.[0];
+  expect(save).toMatchObject({ type: 'saveLayout', ctx, positions: { [moved]: { x: expect.any(Number), y: expect.any(Number) } } });
+  const nextContext = { ...ctx, revision: 2 };
+  push({ type: 'state', state: { ...state, savedPositions: save.positions }, ctx: nextContext });
+  push({ type: 'operationResult', requestId: save.requestId, ctx: nextContext, ok: true, issues: [] });
+  const afterPositions = positions();
+  const afterPaths = paths();
+  expect(afterPositions.get(moved)).not.toBe(beforePositions.get(moved));
+  expect(afterPaths.get(wire.id)).not.toBe(beforePaths.get(wire.id));
+  for (const [id, position] of beforePositions) if (id !== moved) expect(afterPositions.get(id)).toBe(position);
+  for (const edge of state.edges) {
+    if (edge.sourceNode !== moved && edge.targetNode !== moved) expect(afterPaths.get(edge.id)).toBe(beforePaths.get(edge.id));
+  }
+  await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
 });
 
 it('exports a standalone SVG from both the toolbar and the extension command', async () => {

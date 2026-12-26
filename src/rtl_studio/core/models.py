@@ -256,6 +256,18 @@ class ConcatBinding(_Serializable):
 
 
 @dataclass
+class InterfaceBinding(_Serializable):
+    binding_id: str
+    interface_type: str
+    instance_name: str
+    source: str
+    destination: str
+    source_modport: str = ""
+    destination_modport: str = ""
+    params: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
 class Waiver(_Serializable):
     rule_id: str
     instance: str = "*"

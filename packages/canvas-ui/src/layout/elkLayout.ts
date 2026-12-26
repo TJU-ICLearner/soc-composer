@@ -8,6 +8,80 @@ export interface CanvasLayout {
   routes: Record<string, Point[]>;
 }
 
+type RouteBox = { left: number; right: number; top: number; bottom: number };
+type RouteNode = { position: Point; geometry: ReturnType<typeof nodeGeometry>; box: RouteBox };
+
+function socketPosition(node: RouteNode, handle: string) {
+  const port = node.geometry.ports.find(({ id }) => id === handle);
+  if (!port) return;
+  const { side, y } = port;
+  const point = { x: node.position.x + (side === 'right' ? node.geometry.width : 0), y: node.position.y + y };
+  const offset = node.geometry.stubClearance[side] + 22;
+  return { point, end: { x: point.x + (side === 'right' ? offset : -offset), y: point.y }, side };
+}
+
+function crossesBox(a: Point, b: Point, box: RouteBox) {
+  return a.x === b.x
+    ? box.left < a.x && a.x < box.right && Math.min(a.y, b.y) < box.bottom && Math.max(a.y, b.y) > box.top
+    : box.top < a.y && a.y < box.bottom && Math.min(a.x, b.x) < box.right && Math.max(a.x, b.x) > box.left;
+}
+
+/** Recompute the incident routes against the existing layout and keep all other coordinates and paths. */
+export function rerouteMovedNodes(layout: CanvasLayout, nodes: CanvasNode[], edges: CanvasEdge[], open: OpenGroups,
+  changes: CanvasLayout['positions']): CanvasLayout {
+  const updates = new Map(Object.entries(changes).filter(([id, { x, y }]) => Number.isFinite(x) && Number.isFinite(y) &&
+    (layout.positions[id]?.x !== x || layout.positions[id]?.y !== y)));
+  if (!updates.size) return layout;
+  const positions = { ...layout.positions, ...Object.fromEntries(updates) };
+  const routes = { ...layout.routes };
+  const boxes = new Map(nodes.flatMap((node) => {
+    const position = positions[node.id];
+    if (!position) return [];
+    const geometry = nodeGeometry(node, open);
+    const box = { left: position.x - geometry.stubClearance.left - 8,
+      right: position.x + geometry.width + geometry.stubClearance.right + 8,
+      top: position.y - 8, bottom: position.y + geometry.height + 8 };
+    return [[node.id, { position, geometry, box }] as const];
+  }));
+  const obstacles = Array.from(boxes.values(), ({ box }) => box);
+  for (const edge of edges) {
+    if (!updates.has(edge.sourceNode) && !updates.has(edge.targetNode)) continue;
+    const from = boxes.get(edge.sourceNode);
+    const to = boxes.get(edge.targetNode);
+    const source = from && socketPosition(from, edge.sourceHandle);
+    const target = to && socketPosition(to, edge.targetHandle);
+    if (!source || !target) { delete routes[edge.id]; continue; }
+    const a = source.end;
+    const b = target.end;
+    const middleX = (a.x + b.x) / 2;
+    const candidates = [];
+    if ((source.side === 'right' ? a.x <= middleX : a.x >= middleX) &&
+      (target.side === 'left' ? b.x >= middleX : b.x <= middleX)) {
+      candidates.push([a, { x: middleX, y: a.y }, { x: middleX, y: b.y }, b]);
+    }
+    const nearby = obstacles.filter(({ left, right }) => left < Math.max(a.x, b.x) && right > Math.min(a.x, b.x));
+    for (const y of [(a.y + b.y) / 2,
+      Math.min(a.y, b.y, ...nearby.map(({ top }) => top)) - 12,
+      Math.max(a.y, b.y, ...nearby.map(({ bottom }) => bottom)) + 12]) {
+      candidates.push([a, { x: a.x, y }, { x: b.x, y }, b]);
+    }
+    const best = candidates.map((path) => {
+      let intersections = 0;
+      let length = 0;
+      for (let index = 1; index < path.length; index++) {
+        const previous = path[index - 1];
+        const point = path[index];
+        length += Math.abs(point.x - previous.x) + Math.abs(point.y - previous.y);
+        intersections += obstacles.filter((box) => crossesBox(previous, point, box)).length;
+      }
+      return { path, intersections, length };
+    }).sort((left, right) => left.intersections - right.intersections || left.length - right.length)[0];
+    routes[edge.id] = [source.point, ...best.path, target.point].filter((point, index, path) =>
+      index === 0 || point.x !== path[index - 1].x || point.y !== path[index - 1].y);
+  }
+  return { positions, routes };
+}
+
 const anchor = (nodeId: string, handle: string) => JSON.stringify([nodeId, handle]);
 
 const fixedLayer = (node: CanvasNode) => {
