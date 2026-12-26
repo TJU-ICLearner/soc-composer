@@ -20,6 +20,7 @@ interface Props {
   syncDiffOpen?: boolean;
   onMinimap: () => void;
   onExport: (format: DiagramFormat) => void;
+  onExportReviewPack?: () => void;
   onVerilator?: () => void;
   onLanguage: (language: Language) => void;
   onTheme: (theme: Theme) => void;
@@ -40,7 +41,7 @@ export function TopToolbar(props: Props) {
   useLayoutEffect(() => {
     const canvas = toolbar.current?.closest('.canvas-area');
     if (!canvas) return;
-    const update = () => setNarrow(canvas.clientWidth > 0 && canvas.clientWidth < 990);
+    const update = () => setNarrow(canvas.clientWidth > 0 && canvas.clientWidth < 1060);
     const observer = new ResizeObserver(update);
     update();
     observer.observe(canvas);
@@ -60,6 +61,10 @@ export function TopToolbar(props: Props) {
       onClick={() => props.onExport('svg')}><span aria-hidden="true">⬇</span> SVG</button>
     <button type="button" title={copy.exportPng} aria-label={copy.exportPng} disabled={!props.canExport}
       onClick={() => props.onExport('png')}>PNG</button>
+    {props.onExportReviewPack && <button type="button" title={copy.exportReviewPack} aria-label={copy.exportReviewPack}
+      disabled={!props.canExport} onClick={props.onExportReviewPack}>
+      <span aria-hidden="true">📋</span> {copy.reviewPack}
+    </button>}
     {props.onOpenYaml && <button type="button" className="yaml-button" onClick={props.onOpenYaml}
       title={copy.openYaml} aria-label={copy.openYaml}><span aria-hidden="true">{'</>'}</span> YAML</button>}
     <button type="button" className="theme-toggle" title={themeLabel} aria-label={themeLabel}

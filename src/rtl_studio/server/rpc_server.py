@@ -15,6 +15,7 @@ from collections import OrderedDict
 from contextvars import ContextVar
 from copy import copy, deepcopy
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from importlib.metadata import version
 from pathlib import Path
 from time import perf_counter
@@ -22,6 +23,9 @@ from time import perf_counter
 from rtl_studio import __version__
 from rtl_studio.checker.drc import DrcChecker
 from rtl_studio.core.bus_connect import apply_bus_connection, plan_bus_connection
+from rtl_studio.core.bus_templates import (
+    NamingConvention, TeamConventions, resolve_bus_templates, resolve_naming_convention,
+)
 from rtl_studio.core.connection_engine import ConnectionEngine, ConnectionValidationError
 from rtl_studio.core.models import (
     ConnectionStatus, InstanceStatus, NetType, PortDirection, WidthMapping, parse_endpoint_ref,
@@ -32,11 +36,14 @@ from rtl_studio.core.smart_wiring import (
 )
 from rtl_studio.core.sv_interface import connect_interface, disconnect_interface, parse_interface_port
 from rtl_studio.core.table_io import export_connection_table, import_connection_table
+from rtl_studio.generator.ipxact_export import _infer_project_bus_interfaces, write_project_ipxact
+from rtl_studio.generator.review_pack import ReviewPackOptions, build_review_pack, write_review_pack
 from rtl_studio.generator.surgical_patch import apply_project_surgical_patch
 from rtl_studio.generator.verilator import run_verilator_lint, verilator_version
 from rtl_studio.generator.wrapper_gen import GenerationOptions, normalize_output_path
 from rtl_studio.parser.dependency import collect_source_inputs
 from rtl_studio.parser.hierarchy import analyze_hierarchy, analyze_project_hierarchy
+from rtl_studio.parser.ipxact import ipxact_to_ip_package, ipxact_to_module_info, parse_ipxact_file
 from rtl_studio.parser.reverse_import import reverse_import_top
 from rtl_studio.parser.sync_diff import apply_ip_sync_migrations, compute_ip_sync_diff
 
@@ -46,11 +53,11 @@ from .smart_session import (
     reverse_issues, snapshot_fingerprint, stitch_plan, validate_choices, validate_doc, validate_tie_off_literal,
 )
 from .yaml_spec import (
-    INTENTIONAL_NC_REASON, _StitchProject, _editor_name_available, _wrapper_lines, connect_bus, dump_stitch_yaml,
-    edit_layout, edit_regions, edit_stitch_yaml, find_sub_spec, import_stitch_sources, is_legacy_text,
-    layout_positions, load_rtl_preview, load_stitch_yaml, normalize_regions, promote_top_port, read_project_text,
-    reconcile_wrapper, rename_stitch_net, rename_top_port, render_wrapper, require_instance_port, snapshot_spec,
-    wrapper_path,
+    INTENTIONAL_NC_REASON, _StitchProject, _editor_name_available, _existing_package_for, _wrapper_lines,
+    connect_bus, dump_stitch_yaml, edit_layout, edit_regions, edit_stitch_yaml, find_sub_spec, import_stitch_ip,
+    import_stitch_sources, is_legacy_text, layout_positions, load_rtl_preview, load_stitch_yaml, normalize_regions,
+    parse_bus_template_dict, parse_naming_dict, promote_top_port, read_project_text, reconcile_wrapper,
+    rename_stitch_net, rename_top_port, render_wrapper, require_instance_port, snapshot_spec, wrapper_path,
 )
 
 _LOG = logging.getLogger(__name__)
@@ -1198,6 +1205,230 @@ def _reverse(sources, topModule, outputYamlPath, bundleBuses=True):
     return {"report": report.to_dict(), **_response(loaded, yaml_text, bundleBuses)}
 
 
+def _team_conventions_payload(project):
+    naming = resolve_naming_convention(project)
+    return {
+        "busTemplates": [tpl.to_dict() for tpl in resolve_bus_templates(project)],
+        "naming": naming.to_dict() if naming is not None else None,
+    }
+
+
+def _get_team_conventions(filePath, text=None):
+    loaded, _ = _loaded(filePath, text)
+    return _team_conventions_payload(loaded.project)
+
+
+def _save_team_conventions(
+    filePath,
+    busTemplates=_ABSENT,
+    naming=_ABSENT,
+    teamConventions=None,
+    text=None,
+    bundleBuses=True,
+    saveToDisk=None,
+):
+    if teamConventions is not None:
+        if not isinstance(teamConventions, dict):
+            raise ValueError("teamConventions must be a mapping")
+        if busTemplates is _ABSENT and ("busTemplates" in teamConventions or "bus_templates" in teamConventions):
+            busTemplates = teamConventions.get("busTemplates", teamConventions.get("bus_templates"))
+        if naming is _ABSENT and "naming" in teamConventions:
+            naming = teamConventions.get("naming")
+
+    loaded, original = _loaded(filePath, text)
+
+    parsed_templates = list(loaded.project.bus_templates)
+    if busTemplates is not _ABSENT:
+        if busTemplates is None:
+            parsed_templates = []
+        elif isinstance(busTemplates, list):
+            parsed_templates = [parse_bus_template_dict(item) for item in busTemplates]
+        else:
+            raise ValueError("busTemplates must be a list of bus protocol templates")
+
+    parsed_naming = loaded.project.naming_convention
+    if naming is not _ABSENT:
+        if naming is None:
+            parsed_naming = None
+        elif isinstance(naming, dict):
+            parsed_naming = parse_naming_dict(naming)
+        else:
+            raise ValueError("naming must be a mapping or null")
+
+    errors = TeamConventions(
+        bus_templates=parsed_templates,
+        naming=parsed_naming or NamingConvention(),
+    ).validate()
+    if errors:
+        raise ValueError("; ".join(errors))
+
+    def apply(project):
+        project.bus_templates = list(parsed_templates)
+        project.naming_convention = deepcopy(parsed_naming)
+
+    response = _edit_loaded(loaded, original, bundleBuses, apply)
+    should_save = saveToDisk if saveToDisk is not None else (text is None)
+    if should_save and loaded.yaml_path is not None and loaded.yaml_path.exists():
+        _atomic_write(loaded.yaml_path, response["yamlText"])
+        if loaded.lossless:
+            refreshed = load_stitch_yaml(loaded.yaml_path, text_override=response["yamlText"])
+            report = DrcChecker.run(refreshed.project)
+            target = wrapper_path(refreshed.project)
+            sources = set(project_inputs(refreshed, response["yamlText"]))
+            safe_target = (
+                target != loaded.yaml_path
+                and str(target) not in sources
+                and not any(
+                    module.source_file and target == Path(module.source_file).resolve()
+                    for module in refreshed.project.modules.values()
+                )
+            )
+            if report.passed and safe_target:
+                options = GenerationOptions.from_project(refreshed.project)
+                code = render_wrapper(refreshed.project, options, report, preview=False)
+                _atomic_write(target, code)
+    return {
+        **response,
+        "canvasState": response["state"],
+        "teamConventions": response["state"]["teamConventions"],
+    }
+
+
+def _import_ipxact(filePath, xmlPath, place=False, text=None, bundleBuses=True, saveToDisk=None):
+    if not isinstance(xmlPath, str) or not xmlPath.strip():
+        raise ValueError("xmlPath must be a nonempty path string")
+    if not isinstance(place, bool):
+        raise ValueError("place must be a boolean")
+
+    loaded, original = _loaded(filePath, text)
+    base = loaded.yaml_path.parent if loaded.yaml_path is not None else Path.cwd()
+    raw_path = Path(xmlPath)
+    resolved_xml = (raw_path if raw_path.is_absolute() else base / raw_path).resolve()
+    if not resolved_xml.is_file():
+        raise FileNotFoundError(f"IP-XACT XML file does not exist: {resolved_xml}")
+
+    comp = parse_ipxact_file(resolved_xml)
+    mod = ipxact_to_module_info(comp)
+    ipxact_to_ip_package(comp)
+
+    def apply(project):
+        existing = _existing_package_for(project, str(resolved_xml))
+        if existing is not None:
+            package = existing
+        else:
+            package = import_stitch_ip(project, str(resolved_xml))
+        if place:
+            instance = project.add_instance(package.top_module)
+            if isinstance(project, _StitchProject):
+                project.instance_packages[instance.instance_name] = package.ip_name
+        elif isinstance(project, _StitchProject):
+            project.declared_packages.add(package.ip_name)
+
+    response = _edit_loaded(loaded, original, bundleBuses, apply)
+    should_save = saveToDisk if saveToDisk is not None else (text is None)
+    if should_save and loaded.yaml_path is not None and loaded.yaml_path.exists():
+        _atomic_write(loaded.yaml_path, response["yamlText"])
+    return {
+        **response,
+        "vlnv": comp.vlnv.as_id(),
+        "moduleName": mod.module_name,
+        "portCount": len(mod.ports),
+        "busInterfaceCount": len(comp.bus_interfaces),
+        "warnings": list(comp.warnings),
+        "canvasState": response["state"],
+    }
+
+
+def _export_ipxact(
+    filePath,
+    outputPath=None,
+    vendor="soc.composer",
+    library="soc",
+    version="1.0",
+    schemaVersion="1685-2014",
+    text=None,
+):
+    if schemaVersion not in ("1685-2014", "1685-2009"):
+        raise ValueError(f"Unsupported IP-XACT schemaVersion: {schemaVersion!r}")
+    loaded, original = _loaded(filePath, text)
+    project = loaded.project
+    top_name = project.settings.top_module_name
+    base = loaded.yaml_path.parent if loaded.yaml_path is not None else Path.cwd()
+    if outputPath:
+        candidate = Path(outputPath)
+        target = (candidate if candidate.is_absolute() else base / candidate).resolve()
+    else:
+        target = (base / f"{top_name}.ipxact.xml").resolve()
+    protected = {
+        loaded.yaml_path,
+        wrapper_path(project),
+        *map(Path, project.ordered_rtl_files()),
+        *map(Path, project.source_fingerprints),
+        *map(Path, project.settings.filelists),
+    }
+    if target in protected:
+        raise ValueError(f"IP-XACT output would overwrite a project file: {target}")
+    write_project_ipxact(
+        project,
+        target,
+        vendor=vendor,
+        library=library,
+        version=version,
+        schema_version=schemaVersion,
+    )
+    bus_interfaces = _infer_project_bus_interfaces(project)
+    return {
+        "xmlPath": str(target),
+        "vlnv": f"{vendor}:{library}:{top_name}:{version}",
+        "schemaVersion": schemaVersion,
+        "portCount": len(project.top_ports),
+        "busInterfaceCount": len(bus_interfaces),
+    }
+
+
+def _export_review_pack(
+    filePath,
+    outputDir=None,
+    lang="en",
+    canvasSvg=None,
+    title=None,
+    author="",
+    revision="v1.0",
+    text=None,
+    includeDrc=True,
+    includeCdc=True,
+):
+    loaded, _ = _loaded(filePath, text)
+    project = loaded.project
+    base = loaded.yaml_path.parent if loaded.yaml_path is not None else Path.cwd()
+    if outputDir:
+        candidate = Path(outputDir)
+        out_dir = (candidate if candidate.is_absolute() else base / candidate).resolve()
+    else:
+        out_dir = (base / "review_pack").resolve()
+    effective_author = author or (project.naming_convention.author if project.naming_convention else "")
+    generated_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    options = ReviewPackOptions(
+        lang="zh" if str(lang).lower().startswith("zh") else "en",
+        title=title,
+        author=effective_author,
+        revision=revision or "v1.0",
+        canvas_svg=canvasSvg,
+        include_drc=bool(includeDrc),
+        include_cdc=bool(includeCdc),
+        generated_at=generated_at,
+    )
+    written = write_review_pack(project, out_dir, options)
+    summary = build_review_pack(project, options).summary
+    return {
+        "outputDir": str(out_dir),
+        "markdownPath": str(written["markdown"]),
+        "htmlPath": str(written["html"]),
+        "svgPath": str(written["svg"]),
+        "summary": summary,
+    }
+
+
 _METHODS = {
     "ping": _ping,
     "backend.capabilities": _capabilities,
@@ -1243,6 +1474,11 @@ _METHODS = {
     "project.generateWrapper": _generate,
     "project.runVerilator": _lint,
     "project.reverseImport": _reverse,
+    "project.getTeamConventions": _get_team_conventions,
+    "project.saveTeamConventions": _save_team_conventions,
+    "project.importIpxact": _import_ipxact,
+    "project.exportIpxact": _export_ipxact,
+    "project.exportReviewPack": _export_review_pack,
 }
 
 

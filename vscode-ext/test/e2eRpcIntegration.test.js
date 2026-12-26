@@ -824,3 +824,93 @@ test("v2.3.0 RPCs support SV interfaces, CDC/regions, IP sync diff migration, an
   assert.match(patched.patchedText, /\.data\(8'h5A\)/);
   assert.ok(patched.hunks.length >= 1);
 });
+
+test("v2.4.0 real Python RPC supports team conventions, IP-XACT round-trip, and bilingual Design Review Pack", async (t) => {
+  const { filePath, subsys, request } = await subsystemProject(t);
+  const rpc = new RpcClient({ cwd: subsys, pythonPath: python, log: (line) => t.diagnostic(line) });
+  t.after(() => rpc.dispose());
+
+  // 1. Capabilities advertise all 5 v2.4.0 RPC methods
+  const caps = await rpc.request("backend.capabilities", {});
+  for (const method of [
+    "project.getTeamConventions",
+    "project.saveTeamConventions",
+    "project.importIpxact",
+    "project.exportIpxact",
+    "project.exportReviewPack",
+  ]) {
+    assert.ok(caps.methods.includes(method), `Missing v2.4 RPC method: ${method}`);
+  }
+
+  // 2. getTeamConventions & saveTeamConventions round-trip
+  const initial = await request("getTeamConventions");
+  assert.deepEqual(initial, { busTemplates: [], naming: null });
+  const saved = await request("saveTeamConventions", {
+    busTemplates: [
+      {
+        name: "DMA_CMD",
+        display_name: "DMA Cmd",
+        signal_class: "bus_ctrl",
+        color_hex: "#0d9488",
+        master_prefixes: ["m_cmd_"],
+        slave_prefixes: ["s_cmd_"],
+        min_match_members: 2,
+        members: [
+          { role: "valid", aliases: ["vld"], direction_from_master: "out", required: true, width_hint: 1 },
+          { role: "ready", aliases: ["rdy"], direction_from_master: "in", required: true, width_hint: 1 },
+        ],
+      },
+    ],
+    naming: {
+      net_template: "{src_inst}_{src_port}",
+      header_template: "Copyright (c) 2026 {company}\nAuthor: {author}\nTop: {top_name}",
+      author: "SoC QA",
+      company: "Acme Semi",
+      indent_spaces: 2,
+      port_align: true,
+      signal_prefix: "",
+    },
+  });
+  assert.equal(saved.teamConventions.busTemplates[0].name, "DMA_CMD");
+  assert.equal(saved.state.teamConventions.naming.company, "Acme Semi");
+  assert.match(await readFile(filePath, "utf8"), /bus_templates:/);
+
+  // 3. exportIpxact -> importIpxact round-trip
+  const exported = await request("exportIpxact", {
+    vendor: "acme.semi",
+    library: "subsys",
+    version: "2.4",
+    schemaVersion: "1685-2014",
+  });
+  assert.equal(exported.vlnv, "acme.semi:subsys:peri_subsys_top:2.4");
+  assert.equal(exported.portCount, 19);
+  assert.ok(exported.busInterfaceCount >= 1);
+
+  const consumerSpec = join(subsys, "consumer_top.soc.yaml");
+  await writeFile(consumerSpec, "top: consumer_top\nlanguage: sv\n");
+  const imported = await rpc.request("project.importIpxact", {
+    filePath: consumerSpec,
+    xmlPath: exported.xmlPath,
+    place: true,
+  });
+  assert.equal(imported.moduleName, "peri_subsys_top");
+  assert.equal(imported.portCount, 19);
+  assert.ok(imported.canvasState.nodes.some((n) => n.subtitle === "peri_subsys_top"));
+
+  // 4. exportReviewPack (ZH) with custom live SVG + Tie 值 invariant
+  const liveSvg = '<svg xmlns="http://www.w3.org/2000/svg" width="320" height="160"><path d="M10 80 L310 80" stroke="#0284c7" stroke-width="2" fill="none"/></svg>';
+  const pack = await request("exportReviewPack", {
+    lang: "zh",
+    canvasSvg: liveSvg,
+    author: "QA",
+    revision: "v2.4.0",
+  });
+  assert.equal(pack.summary.signoff_status, "PASS");
+  const html = await readFile(pack.htmlPath, "utf8");
+  const md = await readFile(pack.markdownPath, "utf8");
+  assert.match(html, /Tie 值/);
+  assert.match(md, /Tie 值/);
+  assert.doesNotMatch(html, /绑值/);
+  assert.doesNotMatch(md, /绑值/);
+  assert.doesNotMatch(html, /stroke-dasharray/);
+});

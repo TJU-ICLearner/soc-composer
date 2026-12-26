@@ -114,6 +114,7 @@ const vscode = {
   },
   languages: { createDiagnosticCollection },
   commands: { executeCommand: async () => undefined },
+  env: { openExternal: async () => true },
   workspace: {
     textDocuments: [],
     registerTextDocumentContentProvider(scheme, provider) {

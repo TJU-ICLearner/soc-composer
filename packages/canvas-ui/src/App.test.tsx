@@ -398,6 +398,36 @@ it('exports a standalone SVG from both the toolbar and the extension command', a
   await waitFor(() => expect(postMessage).toHaveBeenLastCalledWith(exported));
 });
 
+it('emits exportReviewPack with live non-dashed SVG from toolbar and host command', async () => {
+  const { push, postMessage } = connectedCanvas();
+  const { state } = acceptanceState(acceptanceEdges(), true);
+  push({ type: 'state', state, theme: 'light', language: 'zh' });
+  const reviewButton = screen.getByRole<HTMLButtonElement>('button', { name: '导出设计评审包' });
+  await waitFor(() => expect(reviewButton.disabled).toBe(false));
+  fireEvent.click(reviewButton);
+  await waitFor(() => expect(postMessage).toHaveBeenLastCalledWith({
+    type: 'exportReviewPack',
+    payload: {
+      lang: 'zh',
+      canvasSvg: expect.stringMatching(/<svg[^>]+xmlns="http:\/\/www\.w3\.org\/2000\/svg"[\s\S]*<title>acceptance_top<\/title>/),
+    },
+  }));
+  const firstCall = postMessage.mock.calls.at(-1)?.[0] as { type: string; payload: { canvasSvg: string; lang: string } };
+  expect(firstCall.payload.canvasSvg).not.toContain('stroke-dasharray');
+
+  postMessage.mockClear();
+  push({ type: 'requestExportReviewPack', lang: 'en' });
+  await waitFor(() => expect(postMessage).toHaveBeenLastCalledWith({
+    type: 'exportReviewPack',
+    payload: {
+      lang: 'en',
+      canvasSvg: expect.stringMatching(/<svg[^>]+xmlns="http:\/\/www\.w3\.org\/2000\/svg"/),
+    },
+  }));
+  const secondCall = postMessage.mock.calls.at(-1)?.[0] as { type: string; payload: { canvasSvg: string; lang: string } };
+  expect(secondCall.payload.canvasSvg).not.toContain('stroke-dasharray');
+});
+
 it('keeps navigation and inspection interactive while blocking edits in read-only RTL', async () => {
   const { container, push, postMessage } = connectedCanvas();
   const hierarchyContext: HierarchyContext = {

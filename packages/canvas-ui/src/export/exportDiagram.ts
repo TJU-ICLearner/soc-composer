@@ -286,6 +286,8 @@ export function buildStandaloneSvg(canvasRoot: HTMLElement, options: { theme: Th
   return new XMLSerializer().serializeToString(svg);
 }
 
+export const exportCanvasToSvg = buildStandaloneSvg;
+
 function dimension(svg: Element, attribute: 'width' | 'height', viewBoxIndex: number) {
   const value = svg.getAttribute(attribute)?.trim().replace(/px$/i, '');
   const explicit = Number(value);

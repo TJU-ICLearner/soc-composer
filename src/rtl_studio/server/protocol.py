@@ -6,6 +6,7 @@ from functools import cached_property
 
 from rtl_studio.checker.cdc import analyze_clock_domains
 from rtl_studio.checker.drc import DrcReport, DrcSeverity
+from rtl_studio.core.bus_templates import resolve_bus_templates, resolve_naming_convention
 from rtl_studio.core.models import (
     ConnectionStatus, InstanceStatus, NetStatus, NetType, PortDirection, WidthMapping, parse_endpoint_ref,
 )
@@ -50,6 +51,10 @@ def classify_signal_kind(project, source, target="", *, net=None, protocols=(), 
         return "reset"
     if not bundled and any(_IRQ.search(name) for name in names):
         return "irq"
+    custom_templates = {tpl.name.lower(): tpl for tpl in resolve_bus_templates(project)}
+    for protocol in protocols:
+        if tpl := custom_templates.get(protocol.lower()):
+            return tpl.signal_class if tpl.signal_class in _SIGNAL_PRIORITY else "bus_data"
     hints = {protocol.lower() for protocol in protocols}
     hints.update(token for name in names for token in name.lower().split("_"))
     for kind, bus_protocols in _BUS_PROTOCOLS.items():
@@ -234,13 +239,17 @@ def _fixes(finding, port):
 
 def _groups(project, blocks):
     detected = {}
-    for group in detect_bus_groups(project):
+    custom_templates = resolve_bus_templates(project)
+    custom_by_name = {tpl.name: tpl for tpl in custom_templates}
+    for group in detect_bus_groups(project, custom_templates=custom_templates):
         name = group["protocol"]
         prefix = group["prefix"].rstrip("_")
         if prefix:
             name += f":{prefix}"
+        tpl = custom_by_name.get(group["protocol"])
+        display = (prefix or (tpl.display_name if tpl and tpl.display_name else group["protocol"])).upper()
         for ref in group["ports"]:
-            detected.setdefault(ref, (name, group["protocol"], (prefix or group["protocol"]).upper()))
+            detected.setdefault(ref, (name, group["protocol"], display))
     for block in blocks:
         pins_by_group = defaultdict(list)
         timing_by_side = defaultdict(set)
@@ -397,6 +406,10 @@ class _Canvas:
         self.protocols = {}
         self.pin_nodes = {}
         group_records = list(_groups(self.project, blocks))
+        custom_protocols = {
+            token for tpl in resolve_bus_templates(self.project) for token in (tpl.name, tpl.name.lower())
+        }
+        bundle_protocols = _BUNDLE_PROTOCOLS | custom_protocols
         for _, _, protocol, _, _, pins in group_records:
             self.protocols.update((pin.endpoint, protocol) for pin in pins)
         for node, handle, protocol, label, side, pins in group_records:
@@ -418,7 +431,7 @@ class _Canvas:
                             and has_intentional_float_waiver(self.project, node, pin.port_name))
                 flags = _flags(self.endpoint_flags[ref])
                 flags["hasWarning"] = flags["hasWarning"] and not floating
-                bundled = protocol in _BUNDLE_PROTOCOLS
+                bundled = protocol in bundle_protocols
                 pin_kind = classify_signal_kind(self.project, ref, protocols=(protocol,), bundled=bundled)
                 kinds = [pin_kind, *(self._connection_kind(conn, bundled=bundled) for conn in connections)]
                 payloads.append({
@@ -430,7 +443,7 @@ class _Canvas:
                 })
             groups[node].append({
                 "id": handle, "label": label, "protocol": protocol, "side": side, "count": len(payloads),
-                **({"interfaceId": handle.removesuffix(":out")} if protocol in _BUNDLE_PROTOCOLS else {}),
+                **({"interfaceId": handle.removesuffix(":out")} if protocol in bundle_protocols else {}),
                 "pins": payloads,
             })
 
@@ -694,6 +707,14 @@ def build_canvas_state(loaded: LoadedSpec, drc_report: DrcReport, *, bundle_buse
             {"id": region["id"], "label": region["label"], "nodeIds": list(region["nodes"])}
             for region in getattr(project, "regions", ())
         ],
+        "teamConventions": {
+            "busTemplates": [tpl.to_dict() for tpl in resolve_bus_templates(project)],
+            "naming": (
+                naming.to_dict()
+                if (naming := resolve_naming_convention(project)) is not None
+                else None
+            ),
+        },
         "lineIndex": {document: {line: list(ids) for line, ids in index.items()}
                       for document, index in canvas.index.items()},
     }

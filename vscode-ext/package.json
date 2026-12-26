@@ -2,7 +2,7 @@
   "name": "soc-composer",
   "displayName": "SoC Composer",
   "description": "Visual IP/SoC Integration & RTL Co-Debugging Workbench for VS Code",
-  "version": "2.3.0",
+  "version": "2.4.0",
   "publisher": "tju-iclearner",
   "license": "MIT",
   "engines": {
@@ -70,6 +70,10 @@
       { "command": "socComposer.importTable", "title": "Import Connection Table (CSV / YAML / JSON)", "category": "SoC Composer" },
       { "command": "socComposer.exportDiagramSvg", "title": "Export Schematic as SVG", "category": "SoC Composer" },
       { "command": "socComposer.exportDiagramPng", "title": "Export Schematic as PNG", "category": "SoC Composer" },
+      { "command": "socComposer.importIpxact", "title": "%command.importIpxact%", "category": "SoC Composer" },
+      { "command": "socComposer.exportIpxact", "title": "%command.exportIpxact%", "category": "SoC Composer" },
+      { "command": "socComposer.exportReviewPack", "title": "%command.exportReviewPack%", "category": "SoC Composer" },
+      { "command": "socComposer.configureBusTemplates", "title": "%command.configureBusTemplates%", "category": "SoC Composer" },
       { "command": "socComposer.searchCanvas", "title": "Search IP / Port / Net on Canvas", "category": "SoC Composer" },
       { "command": "socComposer.generateWrapper", "title": "Generate Wrapper (.v/.sv)", "category": "SoC Composer" },
       { "command": "socComposer.runVerilator", "title": "Run Verilator Lint", "category": "SoC Composer" },
@@ -90,7 +94,8 @@
       ],
       "explorer/context": [
         { "command": "socComposer.openSmart", "when": "resourceScheme == file && (explorerResourceIsFolder || resourceFilename =~ /(?:\\.(?:v|sv|vh|svh|f|rtlis|ldrit)|\\.(?:soc|composer|stitch)\\.yaml|^soc_top\\.yaml)$/i)", "group": "socComposer@1" },
-        { "command": "socComposer.addTargets", "when": "resourceScheme == file && socComposer.canAdd && (explorerResourceIsFolder || resourceFilename =~ /\\.(?:v|sv|vh|svh|f)$/i)", "group": "socComposer@2" }
+        { "command": "socComposer.addTargets", "when": "resourceScheme == file && socComposer.canAdd && (explorerResourceIsFolder || resourceFilename =~ /\\.(?:v|sv|vh|svh|f)$/i)", "group": "socComposer@2" },
+        { "command": "socComposer.importIpxact", "when": "resourceScheme == file && resourceExtname == .xml", "group": "socComposer@3" }
       ],
       "view/title": [
         { "command": "socComposer.switchProject", "when": "view == socComposer.ipHierarchy", "group": "navigation@1" },

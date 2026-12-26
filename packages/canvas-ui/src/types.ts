@@ -25,6 +25,36 @@ export type InstancePreview = RequestContext & { type: 'instancePreview'; parame
 export type OperationResult = RequestContext & { type: 'operationResult'; ok: boolean; issues: Issue[]; applied?: number };
 
 export type CanvasRegion = { id: string; label: string; nodeIds: string[]; color?: string };
+export type BusMemberTemplate = {
+  role: string;
+  aliases: string[];
+  direction_from_master: 'out' | 'in' | 'inout';
+  required: boolean;
+  width_hint: number | null;
+};
+export type BusProtocolTemplate = {
+  name: string;
+  display_name: string;
+  signal_class: string;
+  color_hex: string | null;
+  master_prefixes: string[];
+  slave_prefixes: string[];
+  members: BusMemberTemplate[];
+  min_match_members: number;
+};
+export type NamingConvention = {
+  net_template: string;
+  header_template: string;
+  author: string;
+  company: string;
+  indent_spaces: number;
+  port_align: boolean;
+  signal_prefix: string;
+};
+export type TeamConventions = {
+  busTemplates: BusProtocolTemplate[];
+  naming: NamingConvention | null;
+};
 type SyncPort = Pick<PinPort, 'portName' | 'direction' | 'width' | 'range'>;
 export type SyncRename = { oldPort: string; newPort: string; confidence?: number };
 export type IpSyncDiffPayload = {
@@ -195,6 +225,7 @@ export interface CanvasState {
   fingerprint?: string;
   savedPositions?: Record<string, { x: number; y: number }>;
   regions?: CanvasRegion[];
+  teamConventions?: TeamConventions;
   syncDiff?: IpSyncDiffPayload;
   drcFindings: DrcFinding[];
   lineIndex: { yaml: Record<string, string[]>; verilog: Record<string, string[]> };
@@ -332,6 +363,7 @@ type LegacyHostMessage =
   | { type: 'toggleInvert'; connId: string; invert: boolean }
   | { type: 'setConcat'; target: string; sources: string[] }
   | { type: 'exportDiagram'; format: DiagramFormat; content: string; suggestedName?: string }
+  | { type: 'exportReviewPack'; payload: { canvasSvg: string; lang: Language } }
   | { type: 'undo' }
   | { type: 'redo' };
 
@@ -374,4 +406,5 @@ export type CanvasMessage =
   | { type: 'languageChanged'; language: Language }
   | { type: 'themeChanged'; theme: Theme }
   | { type: 'requestExportDiagram'; format: DiagramFormat }
+  | { type: 'requestExportReviewPack'; lang?: Language }
   | { type: 'openSearch' };

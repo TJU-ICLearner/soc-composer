@@ -20,6 +20,7 @@ from rtl_studio.core.models import (
     make_top_ref,
     parse_endpoint_ref,
 )
+from rtl_studio.core.bus_templates import recognize_interfaces_with_templates, resolve_bus_templates
 from rtl_studio.core.naming import classify_timing, recognize_interfaces
 from rtl_studio.core.project import INTENTIONAL_NC_REASON, Project
 from rtl_studio.core.sv_interface import parse_interface_port
@@ -468,7 +469,7 @@ def _run_audit(
 
 def _endpoint_protocol_map(project: Project, index: ConnectionIndex) -> dict[str, str]:
     mapping: dict[str, str] = {}
-    for group in recognize_interfaces(index.ports):
+    for group in recognize_interfaces_with_templates(index.ports, resolve_bus_templates(project)):
         proto_label = group.protocol.upper()
         prefix = group.prefix.rstrip("_")
         label = f"{proto_label} ({prefix})" if prefix else proto_label

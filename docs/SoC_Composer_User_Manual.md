@@ -1,6 +1,6 @@
-# SoC Composer for VS Code user manual
+# SoC Composer v2.4.0 for VS Code user manual
 
-[Quickstart](SoC_Composer_Quickstart.md) · [Spec YAML](#spec-yaml) · [Canvas wiring](#canvas-wiring) · [Design rules](#design-rules-and-quick-fixes) · [Commands and shortcuts](#commands-and-shortcuts) · [Troubleshooting](#troubleshooting)
+[Quickstart](SoC_Composer_Quickstart.md) · [Spec YAML](#spec-yaml) · [Team conventions & IP-XACT](#custom-bus-templates-ip-xact-and-design-review-pack) · [Canvas wiring](#canvas-wiring) · [Design rules](#design-rules-and-quick-fixes) · [Commands and shortcuts](#commands-and-shortcuts) · [Troubleshooting](#troubleshooting)
 
 ## Workbench architecture
 
@@ -75,6 +75,8 @@ For a mapped pin, set `mapping` on the same item as the rule. Use `msb` and `lsb
 | `connect[].net` | Net name on a connection rule. The backend derives the net graph from `connect`. A normal net has one driver and its sinks, and an inout net groups peer endpoints. Instance names, top ports, and internal net names share the wrapper's HDL namespace. |
 | `layout` | Map of canvas node IDs to finite numeric `{x, y}` positions. For example, `u_dma: {x: 480, y: 120}` under `layout` records that instance's position. The positions affect the diagram. |
 | `waivers` | Sequence of maps with `rule` and `reason`. Optional `instance` and `port` default to `*`. Use `instance: TOP` for wrapper ports. Scope the waiver to the narrowest endpoint that justifies it. |
+| `bus_templates` | Optional sequence of custom private bus protocol templates (`name`, `display_name`, `signal_class`, `color_hex`, `master_prefixes`, `slave_prefixes`, `min_match_members`, `members`). Matched ahead of built-in protocols on Canvas and during Auto-Stitch. |
+| `naming` | Optional team RTL naming and header convention map (`net_template`, `header_template`, `author`, `company`, `indent_spaces`, `port_align`, `signal_prefix`). |
 
 This fragment combines the subsystem demo's address mapping and waiver with an inverted input and a new two-bit IRQ output. The coordinate applies to the DMA card.
 
@@ -96,6 +98,56 @@ layout:
 waivers:
   - {rule: FLOATING_OUTPUT, instance: u_uart, port: rx_overrun, reason: "Intentional NC"}
 ```
+
+## Custom Bus Templates, IP-XACT, and Design Review Pack
+
+### Custom Bus Templates & Team Naming (`bus_templates` / `naming`)
+
+Use **SoC Composer: Configure Custom Bus Templates & Team Naming** (`socComposer.configureBusTemplates`) to insert a starter custom bus protocol and team file-header block into `.soc.yaml`, or edit the `bus_templates` and `naming` sections directly:
+
+```yaml
+bus_templates:
+  - name: CUSTOM_CMD
+    display_name: Custom Command Bus
+    signal_class: bus_ctrl
+    color_hex: "#0d9488"
+    master_prefixes: [m_cmd_]
+    slave_prefixes: [s_cmd_]
+    min_match_members: 2
+    members:
+      - role: valid
+        aliases: [vld]
+        direction_from_master: out
+        required: true
+        width_hint: 1
+      - role: ready
+        aliases: [rdy]
+        direction_from_master: in
+        required: true
+        width_hint: 1
+naming:
+  net_template: "{src_inst}_{src_port}"
+  header_template: "Copyright (c) 2026 {company}\nAuthor: {author}\nModule: {top_name} ({hdl_lang})"
+  author: SoC Integration Team
+  company: Acme Silicon
+  indent_spaces: 2
+  port_align: true
+```
+
+Supported placeholders for `net_template`: `{src_inst}`, `{src_port}`, `{dst_inst}`, `{dst_port}`, `{bus}`, `{role}`, `{top}`. Supported placeholders for `header_template`: `{top_name}`, `{hdl_lang}`, `{tool_version}`, `{author}`, `{company}`, `{date}`.
+
+### IEEE 1685 IP-XACT Import & Export
+
+- **Import (`socComposer.importIpxact`)**: Right-click any `.xml` file in the Explorer or run **Import IEEE 1685 IP-XACT XML...** to parse IEEE 1685-2009 (`spirit:`) or 1685-2014 (`ipxact:`) components (ports, vector bounds/parameters, bus interfaces, and RTL file sets) into the project library and optionally place an instance on the Canvas.
+- **Export (`socComposer.exportIpxact`)**: Run **Export IEEE 1685 IP-XACT XML...**, choose `1685-2014` or `1685-2009`, and write `<top_module>.ipxact.xml` with inferred VLNV metadata, top-level ports, parameters, and bus interfaces.
+
+### One-Click Design Review Pack Export
+
+Click **📋 Review** (**📋 评审包**) in the Canvas toolbar or run **Export Design Review Pack (MD / HTML / SVG)...** (`socComposer.exportReviewPack`) to generate three synchronized artifacts in `review_pack/`:
+
+- `<top>_review_pack.md` — GitHub-Flavored Markdown report
+- `<top>_review_pack.html` — Self-contained, print-ready HTML sign-off report with embedded solid-wire SVG, KPI cards, Top-Level Pinout, IP Hierarchy, SV Interfaces, Tie Values (`Tie 值`), Intentional NC (`⊘ NC`), DRC/CDC sign-off audit, and unconnected port checklist
+- `<top>_architecture.svg` — Standalone solid-wire schematic SVG (captured directly from the live Canvas when exported from the toolbar)
 
 ## Canvas wiring
 
@@ -179,6 +231,9 @@ Filter the Command Palette by **SoC Composer**.
 | **Run Verilator Lint** | Lint the wrapper with the project's source and preprocessing options. |
 | **Search IP / Port / Net on Canvas** · **Return to Parent Level** | Locate an item or move up in the hierarchy. |
 | **Export Schematic as SVG** · **Export Schematic as PNG** | Export the diagram as a vector or raster image. |
+| **Export Design Review Pack (MD / HTML / SVG)...** | Generate Markdown, standalone HTML, and solid-wire SVG sign-off documentation (also available via the Canvas toolbar). |
+| **Import IEEE 1685 IP-XACT XML...** · **Export IEEE 1685 IP-XACT XML...** | Import IEEE 1685-2009/2014 IP-XACT components (also via `.xml` Explorer context menu) or export the top wrapper as IP-XACT XML. |
+| **Configure Custom Bus Templates & Team Naming** | Insert a starter custom bus template and team RTL header convention into `.soc.yaml` or open the spec directly. |
 | **Export Connection Table (CSV / YAML / JSON)** · **Import Connection Table (CSV / YAML / JSON)** | Exchange wiring data with a review or automation workflow. Review the spec diff after importing. |
 | **Toggle Language (EN / 中文)** · **Toggle Canvas Theme (Light / Dark)** | Change the presentation of the workbench. |
 | **Undo Canvas Edit** · **Redo Canvas Edit** | Revisit the current canvas's edit history. |

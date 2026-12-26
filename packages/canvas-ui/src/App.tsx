@@ -21,7 +21,7 @@ import { SyncDiffPanel } from './components/SyncDiffPanel';
 import { TieOffPopover, type TieOffPrompt } from './components/TieOffPopover';
 import { TopToolbar } from './components/TopToolbar';
 import { WidthMappingPopover } from './components/WidthMappingPopover';
-import { buildStandaloneSvg, svgToPngDataUrl } from './export/exportDiagram';
+import { exportCanvasToSvg, svgToPngDataUrl } from './export/exportDiagram';
 import { allGroups, classifyEdges, concatGraph, connectionEndpoints, expandBundles, presentationState,
   structuredMembers, syncIds, type DisplayEdge } from './graph';
 import { strings } from './i18n';
@@ -131,7 +131,7 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchHit, setSearchHit] = useState<SearchHit>();
   const [minimapOpen, setMinimapOpen] = useState(false);
-  const [exportRequest, setExportRequest] = useState<{ format: DiagramFormat }>();
+  const [exportRequest, setExportRequest] = useState<{ format: DiagramFormat } | { format: 'reviewPack'; lang?: Language }>();
   const [exportFailed, setExportFailed] = useState(false);
   const focusRequest = useRef<{ hit: SearchHit; waitFor?: CanvasLayout } | undefined>(undefined);
   const [activeSignalFilter, setActiveSignalFilter] = useState<SignalKind | null>(null);
@@ -284,6 +284,7 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
         case 'themeChanged': setTheme(message.theme); break;
         case 'openSearch': openSearch(); break;
         case 'requestExportDiagram': setExportRequest({ format: message.format }); break;
+        case 'requestExportReviewPack': setExportRequest({ format: 'reviewPack', lang: message.lang }); break;
         case 'openProgress':
           if (message.scanId !== cancelledScan.current) setOpenProgress(message);
           break;
@@ -1016,7 +1017,14 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
       if (!root.current) return;
       const { format } = exportRequest;
       try {
-        const svg = buildStandaloneSvg(root.current, { theme, title: state.topModule });
+        const svg = exportCanvasToSvg(root.current, { theme, title: state.topModule });
+        if (format === 'reviewPack') {
+          if (!current) return;
+          const packLang = exportRequest.lang ?? language;
+          bridge.post({ type: 'exportReviewPack', payload: { canvasSvg: svg, lang: packLang } });
+          setExportFailed(false);
+          return;
+        }
         const content = format === 'svg' ? svg : await svgToPngDataUrl(svg, 2);
         if (!current) return;
         const suggestedName = `${state.topModule || 'schematic'}.${format}`;
@@ -1036,7 +1044,7 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
       }
     });
     return () => { current = false; cancelAnimationFrame(frame); };
-  }, [bridge, exportRequest, readyToExport, state, theme]);
+  }, [bridge, exportRequest, language, readyToExport, state, theme]);
 
   const closeReview = () => {
     setReview(undefined);
@@ -1101,6 +1109,7 @@ function Canvas({ bridge }: { bridge: HostBridge }) {
             onSyncDiff={syncDiff || (context && !readOnly) ? toggleSyncDiff : undefined} syncDiffOpen={syncDiffOpen}
             onMinimap={() => setMinimapOpen((value) => !value)}
             onExport={(format) => setExportRequest({ format })}
+            onExportReviewPack={() => setExportRequest({ format: 'reviewPack' })}
             onSmartConnect={readOnly ? undefined : () => context
               ? planStitch({ mode: 'auto', owners: [] })
               : bridge.post({ type: 'smartConnect' })}

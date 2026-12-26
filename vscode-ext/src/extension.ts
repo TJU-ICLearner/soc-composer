@@ -270,6 +270,27 @@ export function activate(context: vscode.ExtensionContext): void {
   });
   register("socComposer.exportDiagramSvg", () => canvas.requestDiagramExport("svg"));
   register("socComposer.exportDiagramPng", () => canvas.requestDiagramExport("png"));
+  register("socComposer.importIpxact", async (resource?: unknown) => {
+    const xmlUri = asUri(resource);
+    if (canvas.projectPath || await openCanvas()) {
+      await canvas.importIpxact(xmlUri);
+    }
+  });
+  register("socComposer.exportIpxact", async () => {
+    if (canvas.projectPath || await openCanvas()) {
+      await canvas.exportIpxact();
+    }
+  });
+  register("socComposer.exportReviewPack", async () => {
+    if (canvas.projectPath || await openCanvas()) {
+      await canvas.exportReviewPack();
+    }
+  });
+  register("socComposer.configureBusTemplates", async () => {
+    if (canvas.projectPath || await openCanvas()) {
+      await canvas.configureBusTemplates();
+    }
+  });
   register("socComposer.searchCanvas", () => canvas.openSearch());
   register("socComposer.generateWrapper", async () => {
     if (await openCanvas()) {

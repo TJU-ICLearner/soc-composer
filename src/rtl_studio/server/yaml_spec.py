@@ -14,6 +14,9 @@ from pathlib import Path
 from pyslang import ast, syntax
 
 from rtl_studio.checker.drc import DrcChecker, DrcReport
+from rtl_studio.core.bus_templates import (
+    BusMemberTemplate, BusProtocolTemplate, NamingConvention, TeamConventions,
+)
 from rtl_studio.core.connection_engine import ConnectionValidationError
 from rtl_studio.core.models import (
     ConcatBinding, Connection, ConnectionStatus, IpPackage, NetType, PortDirection, ProjectSettings, Waiver, WidthMapping,
@@ -33,6 +36,7 @@ from rtl_studio.generator.wrapper_gen import (
 )
 from rtl_studio.parser.dependency import RTL_SUFFIXES, collect_rtl_files, order_files
 from rtl_studio.parser.hierarchy import analyze_hierarchy
+from rtl_studio.parser.ipxact import ipxact_to_ip_package, ipxact_to_module_info, parse_ipxact_file
 from rtl_studio.parser.slang_parser import _compile, _line_at, _path_at, _read_sources, parse_files
 
 
@@ -325,10 +329,133 @@ class _Document:
 
 
 def _boolean(value):
+    if isinstance(value, bool):
+        return value
     token = str(value).lower()
     if token not in ("true", "false"):
         raise ValueError(f"Expected true or false, got {value!r}")
     return token == "true"
+
+
+def _optional_int(value, label):
+    if value is None or value == "" or (isinstance(value, str) and value.strip().lower() in ("null", "none", "~")):
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"{label} must be an integer")
+    try:
+        return int(value)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"{label} must be an integer, got {value!r}") from error
+
+
+def _optional_str(value):
+    if value is None or (isinstance(value, str) and value.strip().lower() in ("null", "none", "~")):
+        return None
+    text = str(value)
+    return text if text else None
+
+
+def _string_seq(value, label):
+    if value is None or value == "":
+        return []
+    if not isinstance(value, list):
+        raise ValueError(f"{label} must be a list of strings")
+    return [str(item) for item in value]
+
+
+def parse_bus_template_dict(data) -> BusProtocolTemplate:
+    if not isinstance(data, dict):
+        raise ValueError("Each bus template must be a mapping")
+    raw_members = data.get("members", [])
+    if not isinstance(raw_members, list):
+        raise ValueError("bus_templates[].members must be a list")
+    members = []
+    for item in raw_members:
+        if isinstance(item, BusMemberTemplate):
+            members.append(item)
+            continue
+        if not isinstance(item, dict):
+            raise ValueError("Each bus template member must be a mapping")
+        raw_dir = item.get("direction_from_master", item.get("directionFromMaster", "out"))
+        raw_req = item.get("required", False)
+        raw_width = item.get("width_hint", item.get("widthHint"))
+        members.append(BusMemberTemplate(
+            role=str(item.get("role", "")),
+            aliases=_string_seq(item.get("aliases", []), "members[].aliases"),
+            direction_from_master=str(raw_dir),
+            required=_boolean(raw_req),
+            width_hint=_optional_int(raw_width, "members[].width_hint"),
+        ))
+    raw_min = data.get("min_match_members", data.get("minMatchMembers", 2))
+    min_match = _optional_int(raw_min, "min_match_members")
+    return BusProtocolTemplate(
+        name=str(data.get("name", "")),
+        display_name=str(data.get("display_name", data.get("displayName", ""))),
+        signal_class=str(data.get("signal_class", data.get("signalClass", "bus_data"))),
+        color_hex=_optional_str(data.get("color_hex", data.get("colorHex"))),
+        master_prefixes=_string_seq(data.get("master_prefixes", data.get("masterPrefixes", [])), "master_prefixes"),
+        slave_prefixes=_string_seq(data.get("slave_prefixes", data.get("slavePrefixes", [])), "slave_prefixes"),
+        members=members,
+        min_match_members=2 if min_match is None else min_match,
+    )
+
+
+def parse_naming_dict(data) -> NamingConvention:
+    if not isinstance(data, dict):
+        raise ValueError("naming must be a mapping")
+    raw_indent = data.get("indent_spaces", data.get("indentSpaces", 2))
+    indent = _optional_int(raw_indent, "naming.indent_spaces")
+    raw_align = data.get("port_align", data.get("portAlign", True))
+    return NamingConvention(
+        net_template=str(data.get("net_template", data.get("netTemplate", "{src_inst}_{src_port}"))),
+        header_template=str(data.get("header_template", data.get("headerTemplate", ""))),
+        author=str(data.get("author", "")),
+        company=str(data.get("company", "")),
+        indent_spaces=2 if indent is None else indent,
+        port_align=_boolean(raw_align),
+        signal_prefix=str(data.get("signal_prefix", data.get("signalPrefix", ""))),
+    )
+
+
+def _bus_template_row(tpl: BusProtocolTemplate) -> dict:
+    row: dict = {"name": tpl.name}
+    if tpl.display_name:
+        row["display_name"] = tpl.display_name
+    row["signal_class"] = tpl.signal_class
+    if tpl.color_hex is not None:
+        row["color_hex"] = tpl.color_hex
+    if tpl.master_prefixes:
+        row["master_prefixes"] = list(tpl.master_prefixes)
+    if tpl.slave_prefixes:
+        row["slave_prefixes"] = list(tpl.slave_prefixes)
+    row["min_match_members"] = tpl.min_match_members
+    members = []
+    for member in tpl.members:
+        m_row: dict = {"role": member.role}
+        if member.aliases:
+            m_row["aliases"] = list(member.aliases)
+        m_row["direction_from_master"] = member.direction_from_master
+        m_row["required"] = bool(member.required)
+        if member.width_hint is not None:
+            m_row["width_hint"] = member.width_hint
+        members.append(m_row)
+    row["members"] = members
+    return row
+
+
+def _naming_row(naming: NamingConvention) -> dict:
+    row: dict = {"net_template": naming.net_template}
+    if naming.header_template:
+        row["header_template"] = naming.header_template
+    if naming.author:
+        row["author"] = naming.author
+    if naming.company:
+        row["company"] = naming.company
+    row["indent_spaces"] = naming.indent_spaces
+    row["port_align"] = bool(naming.port_align)
+    if naming.signal_prefix:
+        row["signal_prefix"] = naming.signal_prefix
+    return row
 
 
 def _mapping(node):
@@ -375,6 +502,32 @@ def import_stitch_ip(project, source, *, ip_name="", top_module=""):
     for path in paths:
         if not Path(path).exists():
             raise FileNotFoundError(f"IP source does not exist: {path}")
+    if isinstance(source, (str, Path)) and len(paths) == 1 and Path(paths[0]).suffix.lower() == ".xml":
+        comp = parse_ipxact_file(paths[0])
+        mod = ipxact_to_module_info(comp)
+        package = ipxact_to_ip_package(comp)
+        if ip_name:
+            package.ip_name = ip_name
+        elif package.ip_name in project.ip_packages:
+            base_name = package.ip_name
+            suffix = 2
+            while package.ip_name in project.ip_packages:
+                package.ip_name = f"{base_name}_{suffix}"
+                suffix += 1
+        if top_module and top_module != package.top_module:
+            raise ValueError(f"IP-XACT component {paths[0]!r} defines {package.top_module!r}, not {top_module!r}")
+        existing_rtl = [item for item in package.rtl_files if Path(item).is_file()]
+        package.rtl_files = existing_rtl
+        mod.source_file = existing_rtl[0] if existing_rtl else str(paths[0])
+        if mod.module_name in project.modules and project.modules[mod.module_name] != mod:
+            raise ValueError(f"Module {mod.module_name!r} from IP {package.ip_name!r} conflicts with the project catalog")
+        project.modules[mod.module_name] = mod
+        if existing_rtl:
+            project.settings.rtl_files = list(dict.fromkeys([*project.settings.rtl_files, *existing_rtl]))
+        project.ip_packages[package.ip_name] = package
+        if isinstance(project, _StitchProject):
+            project.package_sources[package.ip_name] = resolved
+        return package
     # A filelist carries its own preprocessing environment. A plain source can
     # inherit the document's explicit preprocessing environment.
     includes = getattr(project, "document_includes", [])
@@ -741,6 +894,18 @@ def _load_yaml(text, path):
         )
     if "regions" in doc.root:
         project.regions = normalize_regions([_mapping(node) for node in doc.sequence("regions")])
+    if "bus_templates" in doc.root:
+        project.bus_templates = [parse_bus_template_dict(_mapping(node)) for node in doc.sequence("bus_templates")]
+    if "naming" in doc.root:
+        naming_map = {key: node.plain() for key, node in doc.map("naming").items()}
+        project.naming_convention = parse_naming_dict(naming_map) if naming_map else NamingConvention()
+    if project.bus_templates or project.naming_convention is not None:
+        errors = TeamConventions(
+            bus_templates=project.bus_templates,
+            naming=project.naming_convention or NamingConvention(),
+        ).validate()
+        if errors:
+            raise ValueError("; ".join(errors))
     lines = {"top": doc.root.get("top", _Node(None, 1, 1)).line}
     packages = {}
     diagnostics = []
@@ -1188,7 +1353,7 @@ def _default_ip_name(source, top):
         path = Path(source)
         if path.suffix.lower() == ".f":
             return path.parent.name if path.stem == "filelist" else path.stem
-        if path.suffix.lower() not in (".v", ".sv"):
+        if path.suffix.lower() not in (".v", ".sv", ".xml"):
             return path.name
     return top
 
@@ -1345,6 +1510,14 @@ def _sections(project, base):
             region["id"]: {"id": region["id"], "label": region["label"], "nodes": list(region["nodes"])}
             for region in getattr(project, "regions", ())
         } or None,
+        "bus_templates": {
+            tpl.name: _bus_template_row(tpl) for tpl in getattr(project, "bus_templates", ())
+        } or None,
+        "naming": (
+            _naming_row(project.naming_convention)
+            if getattr(project, "naming_convention", None) is not None
+            else None
+        ),
     }
 
 
@@ -1407,6 +1580,21 @@ def _render_entries(section, entries):
         for name, position in entries.items():
             x, y = (_scalar(position[axis]) for axis in ("x", "y"))
             yield f"  {_scalar(name)}: {{ x: {x}, y: {y} }}"
+    elif section == "naming":
+        for key, value in entries.items():
+            yield f"  {_scalar(key)}: {_scalar(value)}"
+    elif section == "bus_templates":
+        for row in entries.values():
+            for index, (key, value) in enumerate(row.items()):
+                prefix = "  - " if index == 0 else "    "
+                if key == "members" and isinstance(value, list):
+                    yield f"{prefix}members:"
+                    for member in value:
+                        for m_idx, (m_key, m_val) in enumerate(member.items()):
+                            m_prefix = "      - " if m_idx == 0 else "        "
+                            yield f"{m_prefix}{m_key}: {_scalar(m_val)}"
+                else:
+                    yield f"{prefix}{key}: {_scalar(value)}"
     elif section in ("sources", "float"):
         yield from (f"  - {_scalar(value)}" for value in entries.values())
     else:
@@ -1424,7 +1612,7 @@ def _render_entries(section, entries):
 
 def _render_section(section, entries):
     if not entries:
-        empty = "{}" if section in ("ips", "packages", "layout") else "[]"
+        empty = "{}" if section in ("ips", "packages", "layout", "naming") else "[]"
         return [f"{section}: {empty}"]
     return [f"{section}:", *_render_entries(section, entries)]
 
@@ -1471,9 +1659,12 @@ def _dump_legacy(project, path):
 
 
 def _original_entries(doc, section, loaded, original):
-    if section in ("ips", "packages", "layout"):
+    if section in ("ips", "packages", "layout", "naming"):
         for name, node in doc.map(section).items():
             yield node, [name]
+    elif section == "bus_templates":
+        for node in doc.sequence(section):
+            yield node, [node.plain()["name"]]
     elif section == "sources":
         for node in doc.sequence(section):
             yield node, [_resolve(loaded.yaml_path.parent, node.plain())]
@@ -1597,7 +1788,7 @@ def edit_stitch_yaml(loaded, text, before, *, reelaborated_instance=None, rename
     edits = []
     for section, original in before.items():
         current = after[section]
-        reorder = False
+        reorder = section in ("bus_templates", "naming") and original != current
         if section == "top_ports":
             existing_order = [key for key in original if key in current]
             appended_order = [key for key in current if key not in original]
@@ -1607,6 +1798,8 @@ def edit_stitch_yaml(loaded, text, before, *, reelaborated_instance=None, rename
             continue
         header = doc.root.get(section)
         if current is None:
+            if header is None:
+                continue
             start, end = header.line - 1, header.end
             edits.append((start, end, _preserve_comments(doc.rows[start:end], [])))
             continue

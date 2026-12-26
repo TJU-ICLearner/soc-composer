@@ -4,5 +4,9 @@
   "command.addTargets": "添加到当前画布",
   "command.saveDraft": "将草稿另存为 .soc.yaml",
   "command.previewWrapper": "预览 RTL 封装",
-  "command.syncIpDiff": "检查 IP 升级差异"
+  "command.syncIpDiff": "检查 IP 升级差异",
+  "command.importIpxact": "导入 IEEE 1685 IP-XACT XML...",
+  "command.exportIpxact": "导出 IEEE 1685 IP-XACT XML...",
+  "command.exportReviewPack": "导出设计评审包 (MD / HTML / SVG)...",
+  "command.configureBusTemplates": "配置自定义总线模板与团队命名规范"
 }

@@ -137,9 +137,13 @@ test("contributes localized Open with SoC Composer and Add to Current Canvas men
   const pkg = require("../package.json");
   const nlsEn = require("../package.nls.json");
   const nlsZh = require("../package.nls.zh-cn.json");
-  assert.equal(pkg.version, "2.3.0");
+  assert.equal(pkg.version, "2.4.0");
   assert.equal(pkg.contributes.commands.find(({ command }) => command === "socComposer.setupBackend").title, "%command.setupBackend%");
   assert.equal(pkg.contributes.commands.find(({ command }) => command === "socComposer.syncIpDiff").title, "%command.syncIpDiff%");
+  assert.equal(pkg.contributes.commands.find(({ command }) => command === "socComposer.importIpxact").title, "%command.importIpxact%");
+  assert.equal(pkg.contributes.commands.find(({ command }) => command === "socComposer.exportIpxact").title, "%command.exportIpxact%");
+  assert.equal(pkg.contributes.commands.find(({ command }) => command === "socComposer.exportReviewPack").title, "%command.exportReviewPack%");
+  assert.equal(pkg.contributes.commands.find(({ command }) => command === "socComposer.configureBusTemplates").title, "%command.configureBusTemplates%");
   assert.equal(nlsEn["command.setupBackend"], "Setup / Repair Python Backend");
   assert.equal(nlsZh["command.setupBackend"], "安装 / 修复 Python 后端");
   assert.equal(nlsEn["command.syncIpDiff"], "Check IP Upgrade Diff");
@@ -148,13 +152,22 @@ test("contributes localized Open with SoC Composer and Add to Current Canvas men
   assert.equal(nlsEn["command.addTargets"], "Add to Current Canvas");
   assert.equal(nlsZh["command.openSmart"], "用 SoC Composer 打开");
   assert.equal(nlsZh["command.addTargets"], "添加到当前画布");
+  assert.ok(nlsEn["command.importIpxact"] && nlsZh["command.importIpxact"]);
+  assert.ok(nlsEn["command.exportIpxact"] && nlsZh["command.exportIpxact"]);
+  assert.ok(nlsEn["command.exportReviewPack"] && nlsZh["command.exportReviewPack"]);
+  assert.ok(nlsEn["command.configureBusTemplates"] && nlsZh["command.configureBusTemplates"]);
 
   const explorerMenu = pkg.contributes.menus["explorer/context"];
-  assert.deepEqual(explorerMenu.map((entry) => entry.command), ["socComposer.openSmart", "socComposer.addTargets"]);
+  assert.deepEqual(explorerMenu.map((entry) => entry.command), [
+    "socComposer.openSmart",
+    "socComposer.addTargets",
+    "socComposer.importIpxact",
+  ]);
   assert.match(explorerMenu[0].when, /explorerResourceIsFolder/);
   assert.match(explorerMenu[0].when, /vh\|svh/);
   assert.match(explorerMenu[0].when, /\/i\)$/);
   assert.match(explorerMenu[1].when, /socComposer\.canAdd/);
+  assert.match(explorerMenu[2].when, /resourceExtname == \.xml/);
   assert.ok(pkg.contributes.menus.commandPalette.some((entry) => entry.command === "socComposer.importSelectedFiles" && entry.when === "false"));
 });
 
@@ -182,7 +195,7 @@ test("automatic recovery invokes the setup command with cancellable progress and
   const [options] = setup.mock.calls[0].arguments;
   assert.equal(options.extensionPath, context.extensionUri.fsPath);
   assert.equal(options.globalStoragePath, context.globalStorageUri.fsPath);
-  assert.equal(options.extVersion, "2.3.0");
+  assert.equal(options.extVersion, "2.4.0");
   assert.equal(options.forceReinstall, false);
   assert.equal(options.token, cancellation.token);
 });
@@ -296,4 +309,25 @@ test("table, diagram, search, saveDraft, previewWrapper, and reverseImport comma
   assert.deepEqual(opened, [acceptance]);
   assert.deepEqual(calls, ["exportTable", "importTable", "svg", "png", "openSearch", "saveDraft", "previewWrapper"]);
   assert.deepEqual(smartCalls, [{ clicked: rtl.fsPath, selected: [rtl.fsPath], adding: false }]);
+});
+
+test("v2.4 IP-XACT, Review Pack, and Custom Bus Template commands route cleanly", async (t) => {
+  const calls = [];
+  const xml = file("examples", "subsys_demo", "peri_subsys_top.ipxact.xml");
+  t.mock.method(CanvasPanel.prototype, "importIpxact", async (uri) => { calls.push(["importIpxact", uri?.fsPath ?? null]); });
+  t.mock.method(CanvasPanel.prototype, "exportIpxact", async () => { calls.push(["exportIpxact"]); });
+  t.mock.method(CanvasPanel.prototype, "exportReviewPack", async () => { calls.push(["exportReviewPack"]); });
+  t.mock.method(CanvasPanel.prototype, "configureBusTemplates", async () => { calls.push(["configureBusTemplates"]); });
+  const { handlers, opened } = activateCommands(t, {});
+  await handlers.get("socComposer.importIpxact")(xml);
+  await handlers.get("socComposer.exportIpxact")();
+  await handlers.get("socComposer.exportReviewPack")();
+  await handlers.get("socComposer.configureBusTemplates")();
+  assert.deepEqual(opened, [acceptance]);
+  assert.deepEqual(calls, [
+    ["importIpxact", xml.fsPath],
+    ["exportIpxact"],
+    ["exportReviewPack"],
+    ["configureBusTemplates"],
+  ]);
 });

@@ -8,6 +8,7 @@ from copy import deepcopy
 from itertools import count
 from pathlib import Path
 
+from .bus_templates import BusProtocolTemplate, NamingConvention
 from .models import (
     ConcatBinding,
     Connection,
@@ -37,7 +38,7 @@ class Project:
     LEGACY_FORMAT = "LeeDarin RTL Integration Studio Project"
     _EDITABLE = (
         "instances", "top_ports", "nets", "connections", "waivers", "tie_offs", "concats", "instance_packages",
-        "floating_outputs", "top_parameters", "interface_bindings",
+        "floating_outputs", "top_parameters", "interface_bindings", "bus_templates", "naming_convention",
     )
     _COLLECTIONS = {
         "modules": (ModuleDefinition, "module_name"),
@@ -72,6 +73,8 @@ class Project:
         self.tie_offs: dict[str, str] = {}
         self.concats: dict[str, ConcatBinding] = {}
         self.instance_packages: dict[str, str] = {}
+        self.bus_templates: list[BusProtocolTemplate] = []
+        self.naming_convention: NamingConvention | None = None
         self.logs = deque(maxlen=2000)
         self.dirty = False
         self._undo_stack = deque(maxlen=200)
@@ -644,7 +647,7 @@ class Project:
                     package[key] = [convert(path) for path in package[key]]
 
     def to_dict(self) -> dict:
-        return {
+        data = {
             "format": self.FORMAT,
             "version": 1,
             "project_name": self.project_name,
@@ -660,6 +663,11 @@ class Project:
             "concats": {target: binding.to_dict() for target, binding in self.concats.items()},
             "instance_packages": dict(self.instance_packages),
         }
+        if self.bus_templates:
+            data["bus_templates"] = [tpl.to_dict() for tpl in self.bus_templates]
+        if self.naming_convention is not None:
+            data["naming_convention"] = self.naming_convention.to_dict()
+        return data
 
     def save(self, path=None):
         target = Path(path).resolve() if path is not None else self.path
@@ -714,6 +722,15 @@ class Project:
         project.floating_outputs = set(data.get("floating_outputs", []))
         project.top_parameters = [ParameterInfo.from_dict(item) for item in data.get("top_parameters", [])]
         project.instance_packages = dict(data.get("instance_packages", {}))
+        project.bus_templates = [
+            BusProtocolTemplate.from_dict(item) for item in data.get("bus_templates", [])
+        ]
+        raw_naming = data.get("naming_convention")
+        if raw_naming is None:
+            raw_naming = data.get("naming")
+        project.naming_convention = (
+            NamingConvention.from_dict(raw_naming) if isinstance(raw_naming, dict) else None
+        )
         project.source_fingerprints = {
             path: tuple(value) for path, value in data.get("source_fingerprints", {}).items()
         }

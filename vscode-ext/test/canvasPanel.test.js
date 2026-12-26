@@ -1149,3 +1149,137 @@ test("v2.3.0 webview messages route syncDiff, saveRegions (layout-only), and SV 
   assert.deepEqual(calls.at(-1)[1].acceptRenames, [["u_m.old_p", "u_m.new_p"]]);
   assert.equal(await readFile(wrapperPath, "utf8"), migratedWrapper);
 });
+
+test("v2.4 CanvasPanel handles exportReviewPack IPC, IP-XACT import/export, and configureBusTemplates", async (t) => {
+  const directory = await realpath(await mkdtemp(join(tmpdir(), "soc-composer-v24-panel-")));
+  const yamlPath = join(directory, "soc_top.soc.yaml");
+  const wrapperPath = join(directory, "soc_top.sv");
+  const xmlPath = join(directory, "peri_ip.xml");
+  const reviewHtml = join(directory, "review_pack", "soc_top_review_pack.html");
+  const reviewMd = join(directory, "review_pack", "soc_top_review_pack.md");
+  const baseYaml = "top: soc_top\nlanguage: sv\n";
+  const withTemplatesYaml = `${baseYaml}bus_templates:\n  - name: CUSTOM_CMD\n`;
+  const withIpxactYaml = `${withTemplatesYaml}packages:\n  peri_ip:\n    from: peri_ip.xml\n`;
+  await writeFile(yamlPath, baseYaml);
+  await writeFile(wrapperPath, "module soc_top; endmodule\n");
+  await writeFile(xmlPath, "<ipxact:component/>");
+  t.after(() => rm(directory, { recursive: true, force: true }));
+
+  const calls = [];
+  const openedExternal = [];
+  const shownDocs = [];
+  const infos = [];
+  const quickPickQueue = [
+    { label: "IEEE 1685-2014 (Recommended)", schemaVersion: "1685-2014" },
+    { label: "Import & Place on Canvas", place: true },
+    { label: "Insert Starter Custom Bus Template & Team Header", action: "starter" },
+  ];
+
+  mockWorkbench();
+  vscode.window.showQuickPick = async () => quickPickQueue.shift();
+  vscode.window.showSaveDialog = async () => vscode.Uri.file(xmlPath);
+  vscode.window.showInformationMessage = async (message, ...buttons) => {
+    infos.push(message);
+    if (buttons.includes("Open HTML in Browser")) return "Open HTML in Browser";
+    if (buttons.includes("Open XML")) return "Open XML";
+    return undefined;
+  };
+  const origShowDoc = vscode.window.showTextDocument;
+  vscode.window.showTextDocument = async (doc, opts) => {
+    shownDocs.push(doc.uri?.fsPath ?? doc.fsPath);
+    return origShowDoc(doc, opts);
+  };
+  const origEnv = vscode.env;
+  vscode.env = { openExternal: async (uri) => { openedExternal.push(uri.fsPath); return true; } };
+  t.after(() => { vscode.env = origEnv; });
+
+  const makeState = (yamlText) => ({
+    yamlText,
+    fingerprint: `fp-${yamlText.length}`,
+    inputPaths: [yamlPath],
+    issues: [],
+    lossless: true,
+    state: {
+      protocolVersion: 2,
+      topModule: "soc_top",
+      language: "sv",
+      yamlPath,
+      wrapperPath,
+      wrapperCode: "module soc_top; endmodule\n",
+      stats: { ips: 0, modules: 0, connections: 0, topPorts: 0, drcErrors: 0, drcWarnings: 0 },
+      ipTree: [],
+      nodes: [],
+      edges: [],
+      drcFindings: [],
+      lineIndex: { yaml: {}, verilog: {} },
+    },
+  });
+
+  const panel = new CanvasPanel(vscode.Uri.file(directory), { setLanguage() {}, setProject() {} },
+    { clear() {}, update() {} }, { appendLine() {} }, () => {});
+  t.after(() => panel.dispose());
+  panel.view.open = async () => {};
+  panel.view.post = () => {};
+  panel.view.setTitle = () => {};
+  panel.client = () => ({
+    async request(method, params) {
+      calls.push([method, params]);
+      if (method === "project.exportReviewPack") {
+        return {
+          outputDir: join(directory, "review_pack"),
+          markdownPath: reviewMd,
+          htmlPath: reviewHtml,
+          svgPath: join(directory, "review_pack", "soc_top_architecture.svg"),
+          summary: { signoff_status: "PASS" },
+        };
+      }
+      if (method === "project.exportIpxact") {
+        return { xmlPath, vlnv: "soc.composer:soc:soc_top:1.0", schemaVersion: params.schemaVersion, portCount: 2, busInterfaceCount: 1 };
+      }
+      if (method === "project.importIpxact") {
+        return { ...makeState(withIpxactYaml), vlnv: "soc.composer:ip:peri_ip:1.0", moduleName: "peri_ip", portCount: 4, busInterfaceCount: 1, warnings: [] };
+      }
+      if (method === "project.getTeamConventions") {
+        return { busTemplates: [], naming: null };
+      }
+      if (method === "project.saveTeamConventions") {
+        return { ...makeState(withTemplatesYaml), teamConventions: { busTemplates: params.busTemplates, naming: params.naming } };
+      }
+      return makeState(params.text ?? baseYaml);
+    },
+  });
+
+  await panel.open(vscode.Uri.file(yamlPath));
+  panel.receive({ type: "ready", api: 1 });
+
+  // 1. Live Canvas SVG exportReviewPack IPC
+  const liveSvg = '<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0 L10 10" stroke="#0284c7"/></svg>';
+  panel.receive({ type: "exportReviewPack", payload: { canvasSvg: liveSvg, lang: "zh" } });
+  await wait(30);
+  const reviewCall = calls.find(([m]) => m === "project.exportReviewPack");
+  assert.ok(reviewCall);
+  assert.equal(reviewCall[1].canvasSvg, liveSvg);
+  assert.equal(reviewCall[1].lang, "zh");
+  assert.deepEqual(openedExternal, [reviewHtml]);
+
+  // 2. exportIpxact
+  await panel.exportIpxact();
+  const expCall = calls.find(([m]) => m === "project.exportIpxact");
+  assert.ok(expCall);
+  assert.equal(expCall[1].schemaVersion, "1685-2014");
+  assert.ok(shownDocs.includes(xmlPath));
+
+  // 3. importIpxact
+  await panel.importIpxact(vscode.Uri.file(xmlPath));
+  const impCall = calls.find(([m]) => m === "project.importIpxact");
+  assert.ok(impCall);
+  assert.equal(impCall[1].xmlPath, xmlPath);
+  assert.equal(impCall[1].place, true);
+
+  // 4. configureBusTemplates
+  await panel.configureBusTemplates();
+  const saveConvCall = calls.find(([m]) => m === "project.saveTeamConventions");
+  assert.ok(saveConvCall);
+  assert.equal(saveConvCall[1].busTemplates[0].name, "CUSTOM_CMD");
+  assert.ok(saveConvCall[1].naming.header_template.includes("{company}"));
+});

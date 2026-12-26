@@ -4,5 +4,9 @@
   "command.addTargets": "Add to Current Canvas",
   "command.saveDraft": "Save Draft as .soc.yaml",
   "command.previewWrapper": "Preview RTL Wrapper",
-  "command.syncIpDiff": "Check IP Upgrade Diff"
+  "command.syncIpDiff": "Check IP Upgrade Diff",
+  "command.importIpxact": "Import IEEE 1685 IP-XACT XML...",
+  "command.exportIpxact": "Export IEEE 1685 IP-XACT XML...",
+  "command.exportReviewPack": "Export Design Review Pack (MD / HTML / SVG)...",
+  "command.configureBusTemplates": "Configure Custom Bus Templates & Team Naming"
 }

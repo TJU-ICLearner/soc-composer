@@ -14,10 +14,10 @@ import {
 import type { LaunchCommand } from "./backendResolver";
 import type { AddTarget } from "./smartOpen";
 import type {
-  CanvasState, CanvasTheme, DiagramFormat, FileKind, HierarchyContext, HierarchyNode, HostMessage, InspectHierarchyResponse,
-  Choice, Doc, Issue, Language, MutationResponse, Plan, ProjectResult, RequestContext, RpcMethods, ScanProgress,
-  Scope, SessionContext, SessionMode, SmartSession, Snapshot, ThemeSetting, VerilatorResult, WidthMismatchResult,
-  WorkspaceScanResult,
+  BusProtocolTemplate, CanvasState, CanvasTheme, DiagramFormat, FileKind, HierarchyContext, HierarchyNode,
+  HostMessage, InspectHierarchyResponse, Choice, Doc, Issue, Language, MutationResponse, NamingConvention, Plan,
+  ProjectResult, RequestContext, RpcMethods, ScanProgress, Scope, SessionContext, SessionMode, SmartSession, Snapshot,
+  ThemeSetting, VerilatorResult, WidthMismatchResult, WorkspaceScanResult,
 } from "./types";
 
 interface ProjectSnapshot {
@@ -65,7 +65,8 @@ type MutationMethod =
   | "project.updateInstance" | "project.removeInstance" | "project.duplicateInstance" | "project.renameNet"
   | "project.saveLayout" | "project.clearLayout" | "project.saveRegions"
   | "project.connectBus" | "project.toggleInvert" | "project.setConcat"
-  | "project.applySyncDiff" | "project.importTable";
+  | "project.applySyncDiff" | "project.importTable"
+  | "project.importIpxact" | "project.saveTeamConventions";
 type CursorMessage = { type: "cursorChanged"; fileKind: FileKind; line: number };
 
 const historyLimit = 100;
@@ -689,6 +690,200 @@ export class CanvasPanel implements vscode.Disposable {
     if (!table) return;
     if (table.scheme !== "file") throw new Error("Choose a local connection table file.");
     await this.mutate("project.importTable", { tablePath: table.fsPath }, project.uri.fsPath);
+  }
+
+  async importIpxact(resource?: vscode.Uri, place?: boolean): Promise<void> {
+    if (this.reportReadonly()) return;
+    const project = this.requireActiveProject(this.activeProject?.uri.fsPath);
+    let xmlUri = resource;
+    if (!xmlUri) {
+      const files = await vscode.window.showOpenDialog({
+        title: "Import IEEE 1685 IP-XACT XML",
+        canSelectMany: false,
+        defaultUri: vscode.Uri.file(dirname(project.uri.fsPath)),
+        filters: { "IP-XACT XML": ["xml"] },
+      });
+      xmlUri = files?.[0];
+    }
+    if (!xmlUri) return;
+    if (xmlUri.scheme !== "file") throw new Error("Choose a local IP-XACT .xml file.");
+    let shouldPlace = place;
+    if (shouldPlace === undefined) {
+      const choice = await vscode.window.showQuickPick(
+        [
+          { label: "Import & Place on Canvas", description: "Register IP and place an instance", place: true },
+          { label: "Import to IP Library Only", description: "Register package without placing an instance", place: false },
+        ],
+        { title: "Import IP-XACT Component" },
+      );
+      if (!choice) return;
+      shouldPlace = choice.place;
+    }
+    await this.mutate("project.importIpxact", { xmlPath: xmlUri.fsPath, place: shouldPlace }, project.uri.fsPath);
+    void vscode.window.showInformationMessage(`Imported IP-XACT component from ${basename(xmlUri.fsPath)}.`);
+  }
+
+  async exportIpxact(): Promise<void> {
+    const project = this.requireActiveProject(this.activeProject?.uri.fsPath);
+    const topModule = this.requireState(project).topModule;
+    const schemaChoice = await vscode.window.showQuickPick(
+      [
+        { label: "IEEE 1685-2014 (Recommended)", description: "ipxact: namespace", schemaVersion: "1685-2014" as const },
+        { label: "IEEE 1685-2009", description: "spirit: namespace", schemaVersion: "1685-2009" as const },
+      ],
+      { title: "Select IEEE 1685 IP-XACT Schema Version" },
+    );
+    if (!schemaChoice) return;
+    const destination = await vscode.window.showSaveDialog({
+      title: "Export IEEE 1685 IP-XACT XML",
+      defaultUri: vscode.Uri.file(join(dirname(project.uri.fsPath), `${topModule}.ipxact.xml`)),
+      filters: { "IP-XACT XML": ["xml"] },
+    });
+    if (!destination) return;
+    if (destination.scheme !== "file") throw new Error("Choose a local .xml file for IP-XACT export.");
+    const result = await this.enqueue(async () => {
+      const active = await this.syncProject(this.requireActiveProject(project.uri.fsPath));
+      return active.rpc.request("project.exportIpxact", {
+        filePath: active.uri.fsPath,
+        text: await this.readSpec(active),
+        outputPath: destination.fsPath,
+        schemaVersion: schemaChoice.schemaVersion,
+      });
+    });
+    const openAction = "Open XML";
+    const choice = await vscode.window.showInformationMessage(
+      `Exported IP-XACT (${result.schemaVersion}, ${result.portCount} ports, ${result.busInterfaceCount} bus interfaces) to ${basename(result.xmlPath)}.`,
+      openAction,
+    );
+    if (choice === openAction) {
+      const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(result.xmlPath));
+      await vscode.window.showTextDocument(doc, { preview: false });
+    }
+  }
+
+  async exportReviewPack(payload?: { canvasSvg?: string; lang?: Language; outputDir?: string }): Promise<void> {
+    const project = this.requireActiveProject(this.activeProject?.uri.fsPath);
+    const defaultDir = join(dirname(project.uri.fsPath), "review_pack");
+    let outputDir = payload?.outputDir;
+    if (!outputDir) {
+      if (payload?.canvasSvg) {
+        outputDir = defaultDir;
+      } else {
+        const destChoice = await vscode.window.showQuickPick(
+          [
+            { label: "Export to review_pack/", description: defaultDir, action: "default" as const },
+            { label: "Choose Output Folder...", description: "Select a custom directory", action: "browse" as const },
+          ],
+          { title: "Export Design Review Pack (MD / HTML / SVG)" },
+        );
+        if (!destChoice) return;
+        if (destChoice.action === "default") {
+          outputDir = defaultDir;
+        } else {
+          const folders = await vscode.window.showOpenDialog({
+            title: "Select Review Pack Output Folder",
+            canSelectFiles: false,
+            canSelectFolders: true,
+            canSelectMany: false,
+            defaultUri: vscode.Uri.file(dirname(project.uri.fsPath)),
+          });
+          const folder = folders?.[0];
+          if (!folder) return;
+          if (folder.scheme !== "file") throw new Error("Choose a local output folder.");
+          outputDir = folder.fsPath;
+        }
+      }
+    }
+    const lang = payload?.lang ?? this.language;
+    const result = await this.enqueue(async () => {
+      const active = await this.syncProject(this.requireActiveProject(project.uri.fsPath));
+      return active.rpc.request("project.exportReviewPack", {
+        filePath: active.uri.fsPath,
+        text: await this.readSpec(active),
+        outputDir,
+        lang,
+        ...(payload?.canvasSvg ? { canvasSvg: payload.canvasSvg } : {}),
+      });
+    });
+    const openHtml = "Open HTML in Browser";
+    const openMarkdown = "Open Markdown";
+    const choice = await vscode.window.showInformationMessage(
+      `Exported Design Review Pack to ${basename(result.outputDir)}/ (${basename(result.htmlPath)}).`,
+      openHtml,
+      openMarkdown,
+    );
+    if (choice === openHtml) {
+      await vscode.env?.openExternal?.(vscode.Uri.file(result.htmlPath));
+    } else if (choice === openMarkdown) {
+      const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(result.markdownPath));
+      await vscode.window.showTextDocument(doc, { preview: false });
+    }
+  }
+
+  async configureBusTemplates(): Promise<void> {
+    if (this.reportReadonly()) return;
+    const project = this.requireActiveProject(this.activeProject?.uri.fsPath);
+    const choice = await vscode.window.showQuickPick(
+      [
+        {
+          label: "Insert Starter Custom Bus Template & Team Header",
+          description: "Add CUSTOM_CMD bus template and team naming/header block to .soc.yaml",
+          action: "starter" as const,
+        },
+        {
+          label: "Open Spec YAML (.soc.yaml)",
+          description: "Edit bus_templates and naming directly",
+          action: "openYaml" as const,
+        },
+      ],
+      { title: "Configure Custom Bus Templates & Team Naming" },
+    );
+    if (!choice) return;
+    if (choice.action === "openYaml") {
+      await this.openSpecYaml();
+      return;
+    }
+    const current = await this.enqueue(async () => {
+      const active = await this.syncProject(this.requireActiveProject(project.uri.fsPath));
+      return active.rpc.request("project.getTeamConventions", {
+        filePath: active.uri.fsPath,
+        text: await this.readSpec(active),
+      });
+    });
+    const starterTemplate: BusProtocolTemplate = {
+      name: "CUSTOM_CMD",
+      display_name: "Custom Command Bus",
+      signal_class: "bus_ctrl",
+      color_hex: "#0d9488",
+      master_prefixes: ["m_cmd_"],
+      slave_prefixes: ["s_cmd_"],
+      min_match_members: 2,
+      members: [
+        { role: "valid", aliases: ["vld"], direction_from_master: "out", required: true, width_hint: 1 },
+        { role: "ready", aliases: ["rdy"], direction_from_master: "in", required: true, width_hint: 1 },
+        { role: "addr", aliases: ["address"], direction_from_master: "out", required: false, width_hint: 32 },
+        { role: "data", aliases: ["wdata"], direction_from_master: "out", required: false, width_hint: 32 },
+      ],
+    };
+    const busTemplates = current.busTemplates.some((tpl) => tpl.name.toLowerCase() === "custom_cmd")
+      ? current.busTemplates
+      : [...current.busTemplates, starterTemplate];
+    const naming: NamingConvention = current.naming ?? {
+      net_template: "{src_inst}_{src_port}",
+      header_template: "Copyright (c) 2026 {company}\nAuthor: {author}\nModule: {top_name} ({hdl_lang})",
+      author: "SoC Integration Team",
+      company: "Your Silicon Team",
+      indent_spaces: 2,
+      port_align: true,
+      signal_prefix: "",
+    };
+    await this.mutate("project.saveTeamConventions", { busTemplates, naming }, project.uri.fsPath);
+    const openYaml = "Open Spec YAML";
+    const next = await vscode.window.showInformationMessage(
+      "Saved starter custom bus template and team naming conventions to .soc.yaml.",
+      openYaml,
+    );
+    if (next === openYaml) await this.openSpecYaml();
   }
 
   async requestDiagramExport(format: DiagramFormat): Promise<void> {
@@ -1606,7 +1801,7 @@ export class CanvasPanel implements vscode.Disposable {
     const request = this.requestContext(message);
     const ctx = request?.ctx;
     const versioned = !["ready", "cancelOpen", "toggleLanguage", "toggleTheme", "revealSource", "drillDown",
-      "navigateBreadcrumb", "toggleBundle", "openYaml", "runVerilator", "exportDiagram"].includes(message.type);
+      "navigateBreadcrumb", "toggleBundle", "openYaml", "runVerilator", "exportDiagram", "exportReviewPack"].includes(message.type);
     if (this.viewVersions.get(this.view) === 1 && versioned && !request) throw new Error("Refresh the canvas to obtain the current session context.");
     this.assertContext(ctx);
     switch (message.type) {
@@ -1709,6 +1904,9 @@ export class CanvasPanel implements vscode.Disposable {
         break;
       case "exportDiagram":
         await this.exportDiagram(message);
+        break;
+      case "exportReviewPack":
+        await this.exportReviewPack(message.payload);
         break;
       case "toggleTheme":
         if (message.theme === "light" || message.theme === "dark") await this.toggleTheme(message.theme);

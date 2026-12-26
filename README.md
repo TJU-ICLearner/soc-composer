@@ -1,34 +1,33 @@
-# SoC Composer v2.3.0
+# SoC Composer v2.4.0
 
-SoC Composer is an RTL-first IP and SoC integration workbench for VS Code. Right-click **any folder, filelist (`.f`), or Verilog/SystemVerilog file** in the Explorer to open an interactive schematic with zero prior configuration and zero disk pollution. The Python backend elaborates RTL with `pyslang`, runs safe preview-before-apply stitching, reports integration & CDC DRC, supports surgical AST-range RTL patching and first-class SystemVerilog interfaces, and lints generated wrappers with Verilator.
+SoC Composer is an RTL-first IP and SoC integration workbench for VS Code. Right-click **any folder, filelist (`.f`), Verilog/SystemVerilog file, or IEEE 1685 IP-XACT XML** in the Explorer to open an interactive schematic with zero prior configuration and zero disk pollution. The Python backend elaborates RTL with `pyslang`, runs safe preview-before-apply stitching with custom team bus templates and naming/header conventions, reports integration & CDC DRC, supports surgical AST-range RTL patching and first-class SystemVerilog interfaces, exports one-click Design Review Packs (Markdown + standalone HTML + SVG), and lints generated wrappers with Verilator.
 
-## What's new in v2.3.0
+## What's new in v2.4.0
 
-- **Surgical AST-range RTL patching (`project.surgicalPatch`)**: Apply connection, tie-off, NC, parameter, wire, and top-port edits directly onto handwritten Verilog/SystemVerilog wrappers while preserving comments, formatting, and preprocessor blocks verbatim—with unified diffs, hunks, and atomic rollback on unpatchable edits.
-- **First-class SystemVerilog `interface` bindings (`project.connectInterface`)**: Connect `interface` / `modport` ports natively, persist `interfaces:` in `.soc.yaml`, render solid `sv_interface` edges with `IF` badges, and emit lint-clean `.sv` interface declarations and modport bindings.
-- **Clock-domain analysis (CDC) & IP Upgrade Sync Diff (`project.syncDiff` / `project.applySyncDiff`)**: Automatically infer per-instance clock domains, flag cross-domain data paths (`CDC_CROSSING` DRC warnings + solid `CDC` edge badges), and preview/apply IP port upgrades with suggested rename migrations via **Check IP Upgrade Diff** (`socComposer.syncIpDiff`).
-- **Subsystem Regions, LOD zoom & incremental rerouting (`project.saveRegions`)**: Group IP instances into collapsible `RegionNode` subsystems persisted in YAML `regions:` without dirtying RTL, automatically switch to compact summary cards at `< 0.55` zoom (LOD), and incrementally reroute wires on drag.
-- **Bundled Python backend & strict release gates**: Ships with an auto-bootstrapped backend wheel inside the VSIX (`soc-composer-2.3.0.vsix`) verified by strict Verilator 5.050 and VS Code Extension Host checks.
+- **Custom Bus Protocol Templates & Team Naming/Header Conventions (`project.getTeamConventions` / `project.saveTeamConventions`)**: Define team-specific private bus protocols (`bus_templates:`) and RTL naming/header rules (`naming:`) in `.soc.yaml`. Custom protocols are automatically recognized as bundled bus groups on Canvas, matched during Smart Auto-Connect / Auto-Stitch, and custom team copyright/author headers & net naming templates are emitted into lint-clean `.v`/`.sv` wrappers.
+- **IEEE 1685 IP-XACT XML Import & Export (`project.importIpxact` / `project.exportIpxact`)**: Import IEEE 1685-2009 (`spirit:`) and 1685-2014 (`ipxact:`) component XML files directly from the Command Palette or Explorer context menu (right-click `.xml`), and export SoC Composer top wrappers with inferred VLNV, ports, parameters, and bus interfaces to IEEE 1685-2014 or 1685-2009 XML.
+- **One-Click Design Review Pack Export (`project.exportReviewPack`)**: Export a complete sign-off Design Review Pack—GitHub-Flavored Markdown, standalone print-ready HTML, and solid-wire SVG architecture diagram (using the live Canvas SVG when triggered from the toolbar)—covering Executive KPIs, Top-Level Pinout, IP Hierarchy, SV Interfaces, Tie Values (`Tie 值`), Intentional NC (`⊘ NC`), DRC/CDC sign-off audit, and unconnected port checklist in English and Chinese.
+- **Bundled Python backend & strict release gates**: Ships with an auto-bootstrapped backend wheel inside the VSIX (`soc-composer-2.4.0.vsix`) verified by strict Verilator 5.050 and VS Code Extension Host checks.
 
 ## Feature matrix
 
 | Priority | Area | Capabilities |
 | --- | --- | --- |
-| P0 | Zero-config Smart Open | Right-click any folder, `.f` filelist, or RTL file to inspect or compose IPs in memory with zero disk pollution, virtual RTL preview, and non-destructive Save As `.soc.yaml`. |
-| P0 | Safe wiring and verification | Preview-before-apply Auto-Stitch review drawer; match APB, AHB, Wishbone, AXI, AXI-Lite, AXI-Stream, SRAM, and FIFO bundles; first-class SystemVerilog `interface` / `modport` bindings; automatic clock-domain CDC crossing detection; strict Verilog/SV tie-off validation, DRC quick fixes, and Verilator 5.050 lint. |
+| P0 | Zero-config Smart Open & IP-XACT | Right-click any folder, `.f` filelist, RTL file, or IEEE 1685 IP-XACT `.xml` to inspect or compose IPs in memory with zero disk pollution, virtual RTL preview, and non-destructive Save As `.soc.yaml`. |
+| P0 | Safe wiring, custom buses & verification | Preview-before-apply Auto-Stitch review drawer; match APB, AHB, Wishbone, AXI, AXI-Lite, AXI-Stream, SRAM, FIFO, and custom team `bus_templates` bundles; custom team RTL header & net `naming` rules; first-class SystemVerilog `interface` / `modport` bindings; automatic clock-domain CDC crossing detection; strict Verilog/SV tie-off validation, DRC quick fixes, and Verilator 5.050 lint. |
 | P1 | Instance, parameter, and canvas editing | Rename, duplicate, and remove instances; live parameter elaboration preview with `ParameterMeta`; per-card `PinFilter`; collapsible Subsystem `RegionNode` groups & `< 0.55` LOD mode; IP Upgrade Sync Diff migration; surgical AST-range RTL patching; signal tracing and persistent manual layouts. |
 | P1 | Glue logic | Invert directed connections and concatenate ordered source signals into a sink with solid `ConcatNode` wires and deterministic HDL emission. |
-| P2 | Exchange and presentation | Import and export connection tables in CSV, YAML, and JSON. Export schematic snapshots as SVG or PNG. Search the canvas, filter signal classes, and switch between Light and Dark themes or English and Chinese UI. |
+| P2 | Exchange, IP-XACT & Design Review Pack | One-click Design Review Pack export (Markdown, standalone HTML, solid-wire SVG in EN/ZH). Import/export IEEE 1685-2009/2014 IP-XACT XML and CSV/YAML/JSON connection tables. Export schematic snapshots as SVG or PNG. Search the canvas, filter signal classes, and switch between Light and Dark themes or English and Chinese UI. |
 
 ## Quickstart
 
-Install VS Code 1.90 or newer, Python 3.12, `uv`, and Verilator. Download `soc-composer-2.3.0.vsix` and use the matching repository tag. [SoC Composer releases](https://github.com/TJU-ICLearner/soc-composer/releases)
+Install VS Code 1.90 or newer, Python 3.12, `uv`, and Verilator. Download `soc-composer-2.4.0.vsix` and use the matching repository tag. [SoC Composer releases](https://github.com/TJU-ICLearner/soc-composer/releases)
 
 From the repository root, install the backend and the downloaded extension. Use the VSIX path on your machine if it is in a different folder.
 
 ```sh
 uv sync --frozen --python 3.12
-code --install-extension ./soc-composer-2.3.0.vsix
+code --install-extension ./soc-composer-2.4.0.vsix
 code .
 ```
 

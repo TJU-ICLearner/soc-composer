@@ -11,6 +11,10 @@ const commands = [
   "socComposer.exportTable",
   "socComposer.importTable",
   "socComposer.syncIpDiff",
+  "socComposer.importIpxact",
+  "socComposer.exportIpxact",
+  "socComposer.exportReviewPack",
+  "socComposer.configureBusTemplates",
 ];
 
 async function run() {

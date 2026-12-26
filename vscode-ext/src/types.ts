@@ -14,6 +14,65 @@ export interface CanvasRegion {
   color?: string;
 }
 
+export interface BusMemberTemplate {
+  role: string;
+  aliases: string[];
+  direction_from_master: 'out' | 'in' | 'inout';
+  required: boolean;
+  width_hint: number | null;
+}
+
+export interface BusProtocolTemplate {
+  name: string;
+  display_name: string;
+  signal_class: string;
+  color_hex: string | null;
+  master_prefixes: string[];
+  slave_prefixes: string[];
+  members: BusMemberTemplate[];
+  min_match_members: number;
+}
+
+export interface NamingConvention {
+  net_template: string;
+  header_template: string;
+  author: string;
+  company: string;
+  indent_spaces: number;
+  port_align: boolean;
+  signal_prefix: string;
+}
+
+export interface TeamConventions {
+  busTemplates: BusProtocolTemplate[];
+  naming: NamingConvention | null;
+}
+
+export interface IpxactExportResult {
+  xmlPath: string;
+  vlnv: string;
+  schemaVersion: '1685-2014' | '1685-2009';
+  portCount: number;
+  busInterfaceCount: number;
+}
+
+export interface IpxactImportResult extends ProjectResult {
+  vlnv: string;
+  moduleName: string;
+  portCount: number;
+  busInterfaceCount: number;
+  warnings: string[];
+  canvasState: CanvasState;
+}
+
+export interface ReviewPackExportResult {
+  outputDir: string;
+  markdownPath: string;
+  htmlPath: string;
+  svgPath: string;
+  summary: Record<string, unknown>;
+}
+
 export interface SyncPort {
   portName: string;
   direction: 'INPUT' | 'OUTPUT' | 'INOUT';
@@ -208,6 +267,7 @@ export interface CanvasState {
   edges: CanvasEdge[];
   savedPositions?: LayoutPositions;
   regions?: CanvasRegion[];
+  teamConventions?: TeamConventions;
   drcFindings: DrcFinding[];
   lineIndex: { yaml: Record<string, string[]>; verilog: Record<string, string[]> };
 }
@@ -389,6 +449,7 @@ type LegacyHostMessage =
   | { type: 'toggleInvert'; connId: string; invert: boolean }
   | { type: 'setConcat'; target: string; sources: string[] }
   | { type: 'exportDiagram'; format: DiagramFormat; content: string; suggestedName?: string }
+  | { type: 'exportReviewPack'; payload: { canvasSvg: string; lang: Language } }
   | { type: 'undo' }
   | { type: 'redo' }
   | { type: 'toggleTheme'; theme: CanvasTheme }
@@ -435,6 +496,7 @@ export type CanvasMessage =
   | { type: 'themeChanged'; theme: CanvasTheme }
   | { type: 'widthMismatch'; prompt: WidthMismatchPrompt }
   | { type: 'requestExportDiagram'; format: DiagramFormat }
+  | { type: 'requestExportReviewPack'; lang?: Language }
   | { type: 'openSearch' }
   | SmartConnectResult
   | VerilatorResult
@@ -605,6 +667,46 @@ export interface RpcMethods {
   'project.reverseImport': {
     params: { sources: string[]; topModule: string; outputYamlPath: string; bundleBuses?: boolean };
     result: ProjectResult & { report: Record<string, unknown> };
+  };
+  'project.getTeamConventions': {
+    params: ProjectSource;
+    result: TeamConventions;
+  };
+  'project.saveTeamConventions': {
+    params: ProjectParams & {
+      busTemplates?: BusProtocolTemplate[];
+      naming?: NamingConvention | null;
+      teamConventions?: Partial<TeamConventions>;
+      saveToDisk?: boolean;
+    };
+    result: ProjectResult & { canvasState: CanvasState; teamConventions: TeamConventions };
+  };
+  'project.importIpxact': {
+    params: ProjectParams & { xmlPath: string; place?: boolean; saveToDisk?: boolean };
+    result: IpxactImportResult;
+  };
+  'project.exportIpxact': {
+    params: ProjectSource & {
+      outputPath?: string;
+      vendor?: string;
+      library?: string;
+      version?: string;
+      schemaVersion?: '1685-2014' | '1685-2009';
+    };
+    result: IpxactExportResult;
+  };
+  'project.exportReviewPack': {
+    params: ProjectSource & {
+      outputDir?: string;
+      lang?: Language;
+      canvasSvg?: string;
+      title?: string;
+      author?: string;
+      revision?: string;
+      includeDrc?: boolean;
+      includeCdc?: boolean;
+    };
+    result: ReviewPackExportResult;
   };
 }
 
