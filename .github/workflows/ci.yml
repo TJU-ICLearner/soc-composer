@@ -59,6 +59,18 @@ jobs:
           uv sync --extra gui
           uv run pytest -q
 
+  strict-eda:
+    runs-on: ubuntu-latest
+    steps:
+      - *checkout
+      - *setup-uv
+      - name: Install Ubuntu's Verilator
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y verilator
+      - name: Verify reference designs and bit-accurate simulation
+        run: uv run python scripts/verify_v21.py --strict
+
   canvas-ui:
     runs-on: ubuntu-latest
     steps:
@@ -105,6 +117,36 @@ jobs:
           npm test
       - name: Package VSIX
         run: ./scripts/build_vsix.sh
+      - name: Verify VSIX archive
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          extension = Path("vscode-ext")
+          version = json.loads((extension / "package.json").read_text())["version"]
+          vsix = extension / "out" / f"soc-composer-{version}.vsix"
+          with ZipFile(vsix) as archive:
+              if bad_member := archive.testzip():
+                  raise SystemExit(f"Corrupt VSIX member: {bad_member}")
+              for member in (
+                  "extension/package.nls.json",
+                  "extension/media/canvas-ui/assets/index.js",
+                  "extension/out/extension.js",
+              ):
+                  if not archive.getinfo(member).file_size:
+                      raise SystemExit(f"Empty VSIX member: {member}")
+          print(f"Verified {vsix.name}")
+          PY
+      - name: Install VS Code and the virtual display
+        run: |
+          curl --fail --silent --show-error --location --retry 3 \
+            https://update.code.visualstudio.com/latest/linux-deb-x64/stable \
+            --output "$RUNNER_TEMP/vscode.deb"
+          sudo apt-get install -y "$RUNNER_TEMP/vscode.deb" xvfb xauth
+      - name: Smoke test the packaged extension in VS Code
+        run: xvfb-run -a node vscode-ext/test/runHost.js
       - uses: actions/upload-artifact@v4
         with:
           name: soc-composer-vsix
