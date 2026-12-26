@@ -236,6 +236,26 @@ def _groups(project, blocks):
             yield block.block_id, handle, protocol, label, side, pins
 
 
+def resolve_bus_groups(project, *handles):
+    """Resolve canvas handles to all pins in their logical bus bundles."""
+    groups = defaultdict(list)
+    keys = {}
+    for node, handle, protocol, _, _, pins in _groups(project, _blocks(project)):
+        if not protocol:
+            continue
+        owner = "TOP" if node in ("TOP_INPUTS", "TOP_OUTPUTS", "TOP_INOUTS") else node
+        key = (owner, handle.split("::bus:", 1)[1].removesuffix(":out"))
+        keys[handle] = key
+        groups[key].extend(pin.endpoint for pin in pins)
+
+    def resolve(handle):
+        if not isinstance(handle, str) or handle.removesuffix("::opposite") not in keys:
+            raise ValueError(f"Unknown bus group: {handle!r}")
+        return groups[keys[handle.removesuffix("::opposite")]]
+
+    return tuple(resolve(handle) for handle in handles)
+
+
 class _Canvas:
     def __init__(self, loaded, report):
         self.loaded = loaded
@@ -499,6 +519,7 @@ def build_canvas_state(loaded: LoadedSpec, drc_report: DrcReport, *, bundle_buse
         },
         "ipTree": _ip_tree(project, hierarchy), "designHierarchy": design_hierarchy,
         "nodes": nodes, "edges": edges, "drcFindings": findings,
+        "savedPositions": getattr(project, "saved_positions", None) or {},
         "lineIndex": {document: {line: list(ids) for line, ids in index.items()}
                       for document, index in canvas.index.items()},
     }
