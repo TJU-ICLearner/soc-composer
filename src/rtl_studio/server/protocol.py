@@ -5,7 +5,9 @@ from collections import defaultdict
 from functools import cached_property
 
 from rtl_studio.checker.drc import DrcReport, DrcSeverity
-from rtl_studio.core.models import ConnectionStatus, NetStatus, NetType, PortDirection, WidthMapping, parse_endpoint_ref
+from rtl_studio.core.models import (
+    ConnectionStatus, InstanceStatus, NetStatus, NetType, PortDirection, WidthMapping, parse_endpoint_ref,
+)
 from rtl_studio.core.smart_wiring import allowed_width_mappings, detect_bus_groups
 from rtl_studio.generator.wrapper_gen import has_intentional_float_waiver
 from rtl_studio.parser.hierarchy import analyze_hierarchy, analyze_project_hierarchy
@@ -64,6 +66,7 @@ def _hierarchy(node):
         "sourceFile": node.source_file,
         "sourceLine": node.source_line,
         "isBlackbox": node.is_blackbox,
+        "pathSegments": getattr(node, "path_segments", None) or node.hierarchical_path.split("."),
         "children": [_hierarchy(child) for child in node.children],
     }
 
@@ -72,6 +75,7 @@ class _HierarchyLookup:
     def __init__(self, project):
         self.project = project
         self.reports = {}
+        self.elaborated = {}
 
     @cached_property
     def project_report(self):
@@ -100,6 +104,17 @@ class _HierarchyLookup:
         if root is None:
             root = next(iter(self.report(None, module).roots), None)
         return root.children if root is not None else []
+
+    def actual(self, package, instance):
+        overrides = instance.parameter_overrides
+        if not overrides or instance.status == InstanceStatus.ERROR:
+            return None
+        key = (package.ip_name if package else None, instance.module_name, tuple(sorted(overrides.items())))
+        if key not in self.elaborated:
+            from .smart_session import analyze_configured_instance
+
+            self.elaborated[key] = analyze_configured_instance(self.project, package, instance)
+        return self.elaborated[key]
 
 
 def _ip_tree(project, hierarchy):
@@ -157,14 +172,25 @@ def _design_hierarchy(canvas, hierarchy):
         key = f"ip:{inst.instance_name}"
         module = project.modules.get(inst.module_name)
         package = instance_package(project, inst)
+        actual = hierarchy.actual(package, inst)
         instances.append({
             "instance": inst.instance_name, "module": inst.module_name,
             "ipPackage": package.ip_name if package else "", "ports": len(inst.resolved_ports),
             "params": dict(inst.parameter_overrides), "wrapperLine": canvas._line("verilog", key) or 1,
             "yamlLine": canvas._line("yaml", key) or 1, "sourceFile": module.source_file if module else "",
             "sourceLine": module.source_line if module else 1,
-            "children": [_hierarchy(child) for child in hierarchy.children(package, inst.module_name)],
+            "children": [_hierarchy(child) for child in (
+                actual.children if actual is not None else hierarchy.children(package, inst.module_name)
+            )],
         })
+    if original := getattr(canvas.loaded, "rtl_root", None):
+        mapped = {instance["instance"]: instance for instance in instances}
+        instance_names = {child.instance_name for child in original.children}
+        instances = [
+            {**mapped[child.instance_name], "children": [_hierarchy(item) for item in child.children]}
+            if child.instance_name in mapped else _hierarchy(child)
+            for child in original.children
+        ] + [instance for instance in instances if instance["instance"] not in instance_names]
     return {
         "topModule": project.settings.top_module_name, "wrapperFile": str(canvas.rtl_path),
         "wrapperLine": canvas._line("verilog", "top") or 1, "topPorts": top_ports, "instances": instances,
@@ -256,6 +282,32 @@ def resolve_bus_groups(project, *handles):
     return tuple(resolve(handle) for handle in handles)
 
 
+def spec_issues(loaded):
+    issues = list(loaded.issues)
+    for message in loaded.parse_warnings:
+        warning = {"code": "RTL_PARSE", "message": message, "severity": "warning"}
+        if match := re.match(r"^(.+?):(\d+)(?::\d+)?:", message):
+            warning.update(path=match[1], line=int(match[2]))
+        issues.append(warning)
+    if not loaded.lossless and not any(item["code"] == "PARTIAL_IMPORT" for item in issues):
+        issues.append({"code": "PARTIAL_IMPORT", "message": "The model represents only part of the original RTL.",
+                       "severity": "warning"})
+    return issues
+
+
+def _parameters(module, instance, effective):
+    if module is None:
+        return []
+    return [{
+        "name": param.name, "defaultExpr": param.default_value,
+        "effective": effective.get(param.name, instance.parameter_overrides.get(
+            param.name, str(param.value_int) if param.value_int is not None else param.default_value,
+        )),
+        "overridable": getattr(param, "overridable", True),
+        **({"sourceLine": param.source_line} if param.source_line else {}),
+    } for param in module.parameters]
+
+
 class _Canvas:
     def __init__(self, loaded, report):
         self.loaded = loaded
@@ -299,7 +351,7 @@ class _Canvas:
         yaml = self._line("yaml", f"tie:{ref}", *(f"conn:{conn.conn_id}" for conn in connections), waiver, key)
         return yaml, self._line("verilog", f"pin:{ref}", f"port:{ref}", key)
 
-    def nodes(self, design_hierarchy):
+    def nodes(self, design_hierarchy, hierarchy):
         blocks = _blocks(self.project)
         groups = defaultdict(list)
         self.handles = {}
@@ -339,6 +391,7 @@ class _Canvas:
                 })
             groups[node].append({
                 "id": handle, "label": label, "protocol": protocol, "side": side, "count": len(payloads),
+                **({"interfaceId": handle.removesuffix(":out")} if protocol in _BUNDLE_PROTOCOLS else {}),
                 "pins": payloads,
             })
 
@@ -348,6 +401,7 @@ class _Canvas:
             node = block.block_id
             instance = self.project.instances.get(node)
             module = self.project.modules.get(instance.module_name) if instance else None
+            actual = hierarchy.actual(instance_package(self.project, instance), instance) if instance else None
             child_count = len(instances[node]["children"]) if instance else 0
             sub_spec = find_sub_spec(module.source_file, module.module_name) if module else None
             pins = [pin for group in groups[node] for pin in group["pins"]]
@@ -370,6 +424,7 @@ class _Canvas:
                 "title": node if instance else node.replace("_", " "),
                 "subtitle": instance.module_name if instance else self.project.settings.top_module_name,
                 "params": instance.parameter_overrides if instance else {}, "yamlLine": yaml, "verilogLine": verilog,
+                "parameters": _parameters(module, instance, actual.parameters if actual else {}),
                 "sourceFile": module.source_file if module else "", "sourceLine": module.source_line if module else 0,
                 "hasChildren": bool(child_count or sub_spec), "childCount": child_count,
                 "subSpecPath": str(sub_spec) if sub_spec else "",
@@ -409,7 +464,15 @@ class _Canvas:
                 target_line = self._line("verilog", "assignment:" + conn.destination[4:]) or target_line
             net_line = self._line("verilog", f"net:{net_record.net_name}") if net_record else 0
             label = _mapping_label(conn)
+            source_port = self.project.get_endpoint(conn.source)
+            target_port = self.project.get_endpoint(conn.destination)
             members.append({
+                "connId": conn.conn_id, "netId": conn.net_id,
+                "netName": net_record.net_name if net_record else conn.net_id,
+                "sourceEndpoint": conn.source, "targetEndpoint": conn.destination,
+                "signalKind": self._connection_kind(conn, bundled=bundled),
+                "sourceWidth": source_port.width if source_port else None,
+                "targetWidth": target_port.width if target_port else None, "invert": bool(conn.invert),
                 "yamlLine": yaml, "verilogLine": target_line or net_line or source_line,
                 "widthMapping": str(conn.width_mapping), "mappingLabel": f"~ {label}".rstrip() if conn.invert else label,
             })
@@ -502,12 +565,12 @@ def build_canvas_state(loaded: LoadedSpec, drc_report: DrcReport, *, bundle_buse
     project = loaded.project
     hierarchy = _HierarchyLookup(project)
     design_hierarchy = _design_hierarchy(canvas, hierarchy)
-    nodes = canvas.nodes(design_hierarchy)
+    nodes = canvas.nodes(design_hierarchy, hierarchy)
     edges = canvas.edges(bundle_buses)
     findings = canvas.findings()
     language = project.settings.wrapper_language
     top = project.settings.top_module_name
-    spec_path = str(loaded.yaml_path.resolve()) if loaded.yaml_path else ""
+    spec_path = str(loaded.yaml_path) if loaded.yaml_path else ""
     rtl_path = str(canvas.rtl_path)
     return {
         "protocolVersion": 2, "topModule": top,
@@ -523,6 +586,13 @@ def build_canvas_state(loaded: LoadedSpec, drc_report: DrcReport, *, bundle_buse
         },
         "ipTree": _ip_tree(project, hierarchy), "designHierarchy": design_hierarchy,
         "nodes": nodes, "edges": edges, "drcFindings": findings,
+        "issues": spec_issues(loaded),
+        "concats": [
+            {"target": target, "sources": binding.sources, **(
+                {"verilogLine": line} if (line := loaded.verilog_line_map.get(f"concat:{target}")) else {}
+            )}
+            for target, binding in project.concats.items()
+        ],
         "savedPositions": getattr(project, "saved_positions", None) or {},
         "lineIndex": {document: {line: list(ids) for line, ids in index.items()}
                       for document, index in canvas.index.items()},

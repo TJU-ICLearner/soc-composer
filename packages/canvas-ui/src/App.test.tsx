@@ -230,7 +230,7 @@ it('edits, duplicates and removes instances through the editor and submits order
   await waitFor(() => expect(apb().getByRole('button', { name: 'Edit Instance' })).toBeTruthy());
   let editor = edit();
   fireEvent.change(editor.getByRole('textbox', { name: 'Instance Name' }), { target: { value: 'u_peripheral' } });
-  fireEvent.change(editor.getByRole('textbox', { name: 'Value 1' }), { target: { value: '16' } });
+  fireEvent.change(editor.getByRole('textbox', { name: 'ADDR_WIDTH Override' }), { target: { value: '16' } });
   fireEvent.click(editor.getByRole('button', { name: 'Apply' }));
   expect(postMessage).toHaveBeenLastCalledWith({ type: 'updateInstance', instanceName: 'u_apb', newName: 'u_peripheral',
     params: { ADDR_WIDTH: '16' } });
@@ -447,4 +447,114 @@ it('maps Smart Connect mismatches individually and clears the banner after the l
   push(message);
   fireEvent.click(within(screen.getByRole('region', { name: /^Smart Connect:/ })).getByRole('button', { name: 'Close' }));
   expect(screen.queryByRole('region', { name: /^Smart Connect:/ })).toBeNull();
+});
+
+it('supports v2.1 SmartOpenBar, StitchReview, Quick Add context menu, rollback on error, stale Verilator clearing, and concat wires', async () => {
+  const { container, push, postMessage } = connectedCanvas();
+  const ctx = { sessionId: 'sess-1', revision: 1, instancePath: [] };
+  const baseEdges = acceptanceEdges().filter((edge) => edge.targetEndpoint !== 'TOP:debug_status');
+  const { state } = acceptanceState(baseEdges, true, undefined, undefined, {
+    'TOP:debug_status': ['TOP:pwrite', 'u_gpio.gpio_irq'],
+  });
+  state.issues = [{ code: 'PARTIAL', severity: 'warning', message: 'Blackbox u_phy', path: 'rtl/top.sv', line: 12 }];
+  state.ipTree = [{
+    kind: 'ip_package', id: 'pkg_uart', label: 'UART Core', topModule: 'uart_top',
+    sourcePath: 'rtl/uart.sv', inCanvas: false, instanceNames: [], hierarchy: [],
+  }];
+
+  // 1. Open progress & cancelOpen
+  push({ type: 'openProgress', scanId: 'scan-9', phase: 'walk', done: 2, total: 5 });
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+  expect(postMessage).toHaveBeenLastCalledWith({ type: 'cancelOpen', scanId: 'scan-9' });
+
+  // 2. Root-level draft bar + Save as .soc.yaml + visible solid concat node/wires
+  push({ type: 'state', state, ctx, mode: 'draft', fingerprint: 'fp-1', bundleBuses: true });
+  expect(screen.getByText('Draft (Unsaved)')).toBeTruthy();
+  expect(screen.getByRole('button', { name: '1 issue' })).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Save as .soc.yaml' }));
+  const saveCall = postMessage.mock.calls.at(-1)?.[0];
+  expect(saveCall).toMatchObject({ type: 'saveDraft', ctx });
+  push({ type: 'operationResult', ctx, requestId: saveCall.requestId, ok: true, issues: [] });
+
+  await waitFor(() => expect(container.querySelector('.concat-badge')).toBeTruthy());
+  expect(container.querySelectorAll('.bus-edge.concat-wire')).toHaveLength(3);
+  expect(container.querySelector('.bus-edge.concat-wire[stroke-dasharray]')).toBeNull();
+  fireEvent.click(container.querySelector('.concat-badge')!);
+  expect(screen.getByRole('dialog', { name: 'Concatenate Signals TOP:debug_status' })).toBeTruthy();
+  fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
+
+  // 3. Smart Connect with v2.1 ctx opens StitchReview and sends planStitch -> applyStitch
+  fireEvent.click(screen.getByRole('button', { name: 'Smart Connect' }));
+  const planCall = postMessage.mock.calls.at(-1)?.[0];
+  expect(planCall).toMatchObject({ type: 'planStitch', ctx, scope: { mode: 'auto', owners: [] } });
+  push({
+    type: 'stitchPlan', ctx, requestId: planCall.requestId,
+    plan: {
+      planId: 'plan-42', fingerprint: 'fp-1', planned: 1, skipped: 0, unmatched: [], issues: [],
+      rows: [{
+        id: 'row-1', source: 'u_clk_gen.clk_out', target: 'u_apb.pclk', rule: 'clk-rst',
+        reason: 'Unique clock', status: 'ready', confidence: 'high', checked: true,
+        sourceWidth: 1, targetWidth: 1, allowedMappings: [],
+      }],
+    },
+  });
+  const reviewDialog = screen.getByRole('dialog', { name: 'Smart Connect Review' });
+  fireEvent.click(within(reviewDialog).getByRole('button', { name: 'Apply Selected (1)' }));
+  const applyCall = postMessage.mock.calls.at(-1)?.[0];
+  expect(applyCall).toMatchObject({ type: 'applyStitch', ctx, planId: 'plan-42', selected: [{ id: 'row-1' }] });
+  push({ type: 'operationResult', ctx, requestId: applyCall.requestId, ok: true, issues: [], applied: 1 });
+  expect(screen.queryByRole('dialog', { name: 'Smart Connect Review' })).toBeNull();
+
+  // 4. Right-click empty canvas -> Quick Add IP -> error keeps dialog open
+  fireEvent.contextMenu(container.querySelector('.react-flow__pane')!, { clientX: 200, clientY: 160 });
+  fireEvent.click(screen.getByRole('button', { name: 'Quick Add IP…' }));
+  fireEvent.change(screen.getByRole('textbox', { name: 'Search IP library…' }), { target: { value: 'uart' } });
+  fireEvent.click(screen.getByRole('button', { name: /UART Core/ }));
+  const addCall = postMessage.mock.calls.at(-1)?.[0];
+  expect(addCall).toMatchObject({ type: 'quickAdd', ctx, packageId: 'pkg_uart', position: expect.objectContaining({ x: expect.any(Number), y: expect.any(Number) }) });
+  push({ type: 'operationResult', ctx, requestId: addCall.requestId, ok: false,
+    issues: [{ code: 'ERR', severity: 'error', message: 'Duplicate module' }] });
+  expect(screen.getByRole('alert').textContent).toBe('Duplicate module');
+  expect(screen.getByRole<HTMLInputElement>('textbox', { name: 'Search IP library…' }).value).toBe('uart');
+  fireEvent.keyDown(screen.getByRole('textbox', { name: 'Search IP library…' }), { key: 'Escape' });
+
+  // 5. Stale Verilator PASS clears automatically when state revision/fingerprint changes
+  fireEvent.click(screen.getByRole('button', { name: 'Verilator' }));
+  push({ type: 'verilatorResult', ctx, fingerprint: 'fp-1', passed: true, walltimeMs: 12, message: 'OK' });
+  expect(screen.getByRole('button', { name: /Verilator PASS/ })).toBeTruthy();
+  push({ type: 'state', state, ctx: { ...ctx, revision: 2 }, mode: 'draft', fingerprint: 'fp-2', bundleBuses: true });
+  expect(screen.queryByRole('button', { name: /Verilator PASS/ })).toBeNull();
+  expect(screen.getByRole('button', { name: 'Verilator' })).toBeTruthy();
+
+  // 6. Unfold 2nd member of folded bus and rename it using its real netId
+  const apbBundle = state.edges.find((edge) => edge.isBus && edge.label.startsWith('APB'))!;
+  const secondMember = apbBundle.members![1];
+  const bundlePath = container.querySelector(`[data-testid="rf__edge-${apbBundle.id}"] .bus-edge`)!;
+  fireEvent.click(bundlePath, { clientX: 300, clientY: 200 });
+  fireEvent.change(screen.getByRole('combobox', { name: 'Open signal' }), {
+    target: { value: 'connId' in secondMember ? secondMember.connId : '' },
+  });
+  const memberMenu = await screen.findByRole('dialog', { name: 'connId' in secondMember ? secondMember.netName : '' });
+  fireEvent.click(within(memberMenu).getByRole('button', { name: 'Rename Net' }));
+  fireEvent.change(within(memberMenu).getByRole('textbox', { name: 'Rename Net' }), { target: { value: 'pwrite_bus' } });
+  fireEvent.click(within(memberMenu).getByRole('button', { name: 'Apply' }));
+  expect(postMessage).toHaveBeenLastCalledWith(expect.objectContaining({
+    type: 'renameNet',
+    netId: 'connId' in secondMember ? secondMember.netId : '',
+    newName: 'pwrite_bus',
+  }));
+});
+
+it('collapses TopToolbar secondary actions into More menu on narrow viewports (< 680px)', async () => {
+  vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(600);
+  const { container, push } = connectedCanvas();
+  const { state } = acceptanceState([], false, []);
+  push({ type: 'state', state });
+  const summary = await waitFor(() => {
+    const el = container.querySelector<HTMLElement>('.toolbar-more summary');
+    expect(el).toBeTruthy();
+    return el!;
+  });
+  expect(summary.getAttribute('aria-label')).toBe('More actions');
+  expect(container.querySelector('.toolbar-utilities')).toBeNull();
 });

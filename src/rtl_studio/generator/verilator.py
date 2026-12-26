@@ -1,5 +1,6 @@
 """Run Verilator on an ephemeral wrapper and read-only RTL sources."""
 
+import re
 import shutil
 import subprocess
 import tempfile
@@ -10,9 +11,12 @@ from .wrapper_gen import _top_name, normalize_output_path
 
 
 _WARNINGS = (
-    "UNUSED", "UNDRIVEN", "PINCONNECTEMPTY", "PINMISSING", "DECLFILENAME", "WIDTH",
-    "CASEINCOMPLETE", "COMBDLY", "BLKSEQ", "UNOPTFLAT", "MULTIDRIVEN", "UNSIGNED", "TIMESCALEMOD",
+    "UNUSED", "UNDRIVEN", "PINCONNECTEMPTY", "PINMISSING", "DECLFILENAME",
+    "CASEINCOMPLETE", "COMBDLY", "BLKSEQ", "UNOPTFLAT", "UNSIGNED", "TIMESCALEMOD",
 )
+_STRICT_WARNINGS = ("MODDUP", "WIDTH", "MULTIDRIVEN")
+_DIAGNOSTIC = re.compile(r"^%(Error|Warning)(?:-([A-Z0-9_]+))?: (.*)$", re.MULTILINE)
+_LOCATION = re.compile(r"^(.+?):(\d+)(?::(\d+))?:\s*(.*)$")
 
 
 @dataclass
@@ -26,6 +30,7 @@ class VerilatorResult:
     stderr: str = ""
     timed_out: bool = False
     message: str = ""
+    diagnostics: list[dict] = field(default_factory=list)
 
 
 def _version(executable, timeout):
@@ -43,6 +48,19 @@ def verilator_version(timeout=5):
 
 def _output_text(output):
     return output.decode(errors="replace") if isinstance(output, bytes) else output or ""
+
+
+def _diagnostics(stderr):
+    diagnostics = []
+    for severity, code, message in _DIAGNOSTIC.findall(stderr):
+        issue = {"severity": severity.lower(), "code": code or severity.upper(), "message": message}
+        if location := _LOCATION.fullmatch(message):
+            path, line, column, description = location.groups()
+            issue.update(path=path, line=int(line), message=description)
+            if column is not None:
+                issue["column"] = int(column)
+        diagnostics.append(issue)
+    return diagnostics
 
 
 def run_verilator_lint(project, wrapper_code, *, top_module_name=None, language="verilog", timeout=120, extra_args=()):
@@ -64,6 +82,7 @@ def run_verilator_lint(project, wrapper_code, *, top_module_name=None, language=
     command.extend(f"-I{path}" for path in include_dirs)
     command.extend(f"+define+{define.removeprefix('-D')}" for define in project.settings.defines)
     command.extend(extra_args)
+    command.extend(f"-Werror-{warning}" for warning in _STRICT_WARNINGS)
 
     with tempfile.TemporaryDirectory(prefix="rtl-studio-lint-") as directory:
         wrapper = normalize_output_path(Path(directory) / top, language)
@@ -76,11 +95,19 @@ def run_verilator_lint(project, wrapper_code, *, top_module_name=None, language=
                 True, False, version=version, command=command, timed_out=True,
                 stdout=_output_text(error.stdout), stderr=_output_text(error.stderr),
                 message=f"Verilator timed out after {timeout} seconds",
+                diagnostics=_diagnostics(_output_text(error.stderr)),
             )
         except OSError as error:
             return VerilatorResult(True, False, version=version, command=command, message=str(error))
-    passed = result.returncode == 0
+    diagnostics = _diagnostics(result.stderr)
+    strict_diagnostics = [
+        issue for issue in diagnostics if issue["code"] in _STRICT_WARNINGS or issue["code"].startswith("WIDTH")
+    ]
+    passed = result.returncode == 0 and not strict_diagnostics
+    message = "Verilator lint passed" if passed else f"Verilator lint failed (exit {result.returncode})"
+    if strict_diagnostics:
+        message += " [" + ", ".join(dict.fromkeys(issue["code"] for issue in strict_diagnostics)) + "]"
     return VerilatorResult(
         True, passed, result.returncode, version, command, result.stdout, result.stderr,
-        message="Verilator lint passed" if passed else f"Verilator lint failed (exit {result.returncode})",
+        message=message, diagnostics=diagnostics,
     )

@@ -1,5 +1,5 @@
-import type { BreadcrumbEntry, CanvasEdge, CanvasMessage, CanvasNode, CanvasState, ConnectMessage, HostMessage, Language,
-  SmartConnectMismatch, Theme } from '../types';
+import type { BreadcrumbEntry, CanvasContext, CanvasEdge, CanvasMessage, CanvasNode, CanvasState, ConnectMessage,
+  HostMessage, Issue, Language, SmartConnectMismatch, StitchPlan, StitchRow, StitchScope, Theme } from '../types';
 import { acceptanceEdges, acceptanceNodes, acceptanceSmartConnectEdges, acceptanceState, emptyRail, endpoints,
   fixtureEdge, previewSubCanvas } from './fixture';
 
@@ -25,7 +25,7 @@ const identifier = /^[a-zA-Z_][\w$]*$/;
 const busStem = (name: string) => name.toLowerCase().replace(/^(?:(?:m\d+|s\d*|apb|axi|sram|mem|fifo\d*)_)+/, '').replaceAll('_', '');
 const edits = new Set<HostMessage['type']>(['promoteToTop', 'renameTopPort', 'removeTopPort', 'setTieOff', 'setFloating',
   'smartConnect', 'connect', 'disconnect', 'updateInstance', 'duplicateInstance', 'removeInstance', 'renameNet',
-  'connectBus', 'toggleInvert', 'setConcat', 'saveLayout', 'clearLayout']);
+  'connectBus', 'toggleInvert', 'setConcat', 'saveLayout', 'clearLayout', 'applyStitch', 'quickAdd']);
 
 export function createPreviewHost(send: (message: CanvasMessage) => void): PreviewHost {
   const connections = acceptanceEdges();
@@ -42,7 +42,20 @@ export function createPreviewHost(send: (message: CanvasMessage) => void): Previ
   let theme: Theme = 'light';
   let sequence = 50;
   let yaml = '';
+  let revision = 0;
+  let published = 0;
+  let signature = '';
+  let widthPrompted = false;
+  let plan: StitchPlan | undefined;
+  let projectedEdit: { revision: number; key: string; valid: boolean } | undefined;
+  const library = [...new Map(acceptanceNodes().filter((node) => node.kind === 'ip')
+    .map((node) => [node.subtitle, node])).values()];
   const revealListeners = new Set<(message: RevealMessage) => void>();
+
+  const context = (): CanvasContext => ({ sessionId: 'preview', revision, instancePath: trail.slice(1).map(({ entry }) => entry.instance) });
+  const problem = (message: string): Issue => ({ code: 'PREVIEW_OPERATION', severity: 'error', message });
+  const previewKey = (instanceName: string, newName: string | undefined, params: Record<string, string> | undefined) =>
+    JSON.stringify([instanceName, newName ?? instanceName, Object.entries(params ?? {}).sort()]);
 
   function publish() {
     const { nodes, connections, entry } = project;
@@ -51,8 +64,17 @@ export function createPreviewHost(send: (message: CanvasMessage) => void): Previ
       rtlFile: entry.sourceFile, specPath: entry.specPath, breadcrumb: trail.map((item) => ({ ...item.entry })),
     }, project.concats);
     snapshot.state.savedPositions = structuredClone(project.savedPositions);
+    snapshot.state.ipTree = library.map((item) => {
+      const instances = nodes.filter((node) => node.kind === 'ip' && node.subtitle === item.subtitle).map(({ id }) => id);
+      return { kind: 'ip_package', id: item.subtitle, label: item.subtitle, topModule: item.subtitle, sourcePath: item.sourceFile,
+        inCanvas: Boolean(instances.length), instanceNames: instances, hierarchy: [] };
+    });
     yaml = snapshot.yaml;
-    send({ type: 'state', state: snapshot.state, language, bundleBuses: folded, theme });
+    const nextSignature = JSON.stringify([context().instancePath, project]);
+    if (nextSignature !== signature) { signature = nextSignature; revision++; }
+    published++;
+    send({ type: 'state', state: snapshot.state, language, bundleBuses: folded, theme, ctx: context(),
+      mode: entry.specPath ? 'existing' : 'inspect', fingerprint: String(revision), dirty: false, lossless: true });
   }
 
   function reveal(message: RevealMessage) {
@@ -98,9 +120,12 @@ export function createPreviewHost(send: (message: CanvasMessage) => void): Previ
     if (!message.widthMapping && sourceWidth != null && targetWidth != null && allowedMappings?.length) {
       if (mismatches) mismatches.push({ source: message.source, target: message.target, sourceWidth, targetWidth, allowedMappings,
         rule: 'Bus / interface bundle', reason: `Width mismatch: ${sourceWidth} → ${targetWidth}` });
-      else send({ type: 'widthMismatch', prompt: {
-        source: message.source, target: message.target, sourceWidth, targetWidth, allowedMappings, screenX: 0, screenY: 0,
-      } });
+      else {
+        widthPrompted = true;
+        send({ type: 'widthMismatch', prompt: {
+          source: message.source, target: message.target, sourceWidth, targetWidth, allowedMappings, screenX: 0, screenY: 0,
+        } });
+      }
       return;
     }
     if (!message.replaceExisting && (existing || target.pin.tieOff)) return;
@@ -160,6 +185,35 @@ export function createPreviewHost(send: (message: CanvasMessage) => void): Previ
     }
     publish();
     send({ type: 'smartConnectResult', applied, skipped: widthMismatches.length, widthMismatches });
+  }
+
+  function planStitch(scope: StitchScope): StitchPlan {
+    // Use only predefined candidate pairs for the standalone contract demo.
+    const pins = endpoints(project.nodes);
+    const groups = scope.groups?.map((group) => group.replace(/::opposite$/, ''));
+    const rows = project.baseline.flatMap((edge): StitchRow[] => {
+      const { id, sourceEndpoint: source, targetEndpoint: target, sourceWidth, targetWidth, allowedMappings } = edge;
+      const from = pins.get(source);
+      const to = pins.get(target);
+      if (!from || !to || (scope.owners.length && [from, to].some(({ node }) =>
+        node.kind === 'ip' && !scope.owners.includes(node.id)))) return [];
+      if (groups && !groups.every((group) => group === from.group.id || group === to.group.id)) return [];
+      const existing = project.connections.find((connection) => connection.targetEndpoint === target);
+      const blocked = to.pin.tieOff || from.pin.isFloating || project.concats?.[target];
+      const status = existing?.sourceEndpoint === source ? 'already' : existing || blocked ? 'blocked' :
+        sourceWidth !== targetWidth ? 'width' : 'ready';
+      const rule = edge.signalKind === 'clock' || edge.signalKind === 'reset' ? 'clk-rst' :
+        from.group.protocol && from.group.protocol === to.group.protocol ? 'bus' : 'exact';
+      const reason = status === 'already' ? 'The endpoints are already connected.' :
+        existing ? 'The destination already has a driver.' : to.pin.tieOff ? 'The destination has a Tie value.' :
+        from.pin.isFloating ? 'The driver is marked NC.' : project.concats?.[target] ? 'The destination already uses a concatenation.' :
+        status === 'width' ? 'The endpoints have different widths.' : 'Fixture candidate with matching widths.';
+      return [{ id, source, target, rule, reason, status, confidence: 'high', checked: status === 'ready',
+        sourceWidth: sourceWidth ?? null, targetWidth: targetWidth ?? null, allowedMappings: allowedMappings ?? [] }];
+    });
+    const planned = rows.filter(({ status }) => status === 'ready').length;
+    return { planId: `preview-${sequence++}`, fingerprint: String(revision), rows, planned,
+      skipped: rows.length - planned, unmatched: [], issues: [] };
   }
 
   function promote(endpoint: string, preferredName?: string) {
@@ -243,9 +297,10 @@ export function createPreviewHost(send: (message: CanvasMessage) => void): Previ
       .filter(([target, sources]) => !matches(target) && !sources.some(matches)));
   }
 
-  function editInstance(message: Extract<HostMessage, { type: 'updateInstance' | 'duplicateInstance' | 'removeInstance' }>) {
+  function editInstance(message: Extract<HostMessage, { type: 'updateInstance' | 'duplicateInstance' | 'removeInstance' }>,
+    placement?: { template: CanvasNode; position: { x: number; y: number } }) {
     const name = message.instanceName;
-    const node = project.nodes.find((node) => node.id === name && node.kind === 'ip');
+    const node = placement?.template ?? project.nodes.find((node) => node.id === name && node.kind === 'ip');
     if (!node) return;
     const belongs = (endpoint: string) => endpoint.startsWith(`${name}.`);
     if (message.type === 'removeInstance') {
@@ -278,8 +333,13 @@ export function createPreviewHost(send: (message: CanvasMessage) => void): Previ
           for (const pin of pins) { pin.tieOff = ''; pin.isFloating = false; }
         }
         project.nodes = [...project.nodes, duplicate];
+        if (placement) project.savedPositions = { ...project.savedPositions, [next]: placement.position };
       } else {
-        if (message.params) node.params = { ...message.params };
+        if (message.params) {
+          node.params = { ...message.params };
+          node.parameters = node.parameters?.map((parameter) => ({ ...parameter,
+            effective: node.params[parameter.name] ?? parameter.defaultExpr }));
+        }
         if (next !== name) {
           retitle(node);
           remapEndpoints((endpoint) => belongs(endpoint) ? next + endpoint.slice(name.length) : endpoint);
@@ -297,9 +357,14 @@ export function createPreviewHost(send: (message: CanvasMessage) => void): Previ
   function setConcat(target: string, sources: string[]) {
     const pins = endpoints(project.nodes);
     const sink = pins.get(target);
-    if (!sources.length || !sink || sink.pin.tieOff ||
+    if (!sink || sink.pin.tieOff ||
       !(sink.node.kind === 'top_outputs' || (sink.node.kind === 'ip' && sink.pin.direction === 'INPUT')) ||
       project.connections.some((edge) => edge.targetEndpoint === target)) return;
+    if (!sources.length) {
+      if (project.concats?.[target]) delete project.concats[target];
+      publish();
+      return;
+    }
     const widths = sources.map((endpoint) => {
       const entry = pins.get(endpoint);
       if (entry?.node.kind === 'top_inputs' || (entry?.node.kind === 'ip' && entry.pin.direction === 'OUTPUT')) return entry.pin.width;
@@ -314,9 +379,76 @@ export function createPreviewHost(send: (message: CanvasMessage) => void): Previ
   return {
     receive(message) {
       const editable = Boolean(project.entry.specPath);
-      const before = editable && edits.has(message.type) ? structuredClone(project) : undefined;
+      const versioned = 'ctx' in message && message.ctx && message.requestId;
+      const respond = (issues: Issue[] = [], applied?: number) => {
+        if (versioned && message.requestId) send({ type: 'operationResult', ctx: context(),
+          requestId: message.requestId, ok: !issues.length, issues, applied });
+      };
+      if (versioned && JSON.stringify(message.ctx) !== JSON.stringify(context())) {
+        respond([problem('The preview changed. Refresh and try again.')]);
+        return;
+      }
+      const mutates = edits.has(message.type);
+      const before = editable && mutates ? structuredClone(project) : undefined;
+      const initialPublish = published;
+      let applied: number | undefined;
+      widthPrompted = false;
       switch (message.type) {
         case 'ready': publish(); break;
+        case 'cancelOpen': break;
+        case 'saveDraft':
+          respond([problem('Save as .soc.yaml is available in the extension host.')]);
+          return;
+        case 'quickAdd': {
+          const template = library.find(({ subtitle }) => subtitle === message.packageId);
+          if (!editable || !template) break;
+          const base = `u_${template.subtitle}`;
+          let newName = base;
+          for (let suffix = 2; project.nodes.some(({ id }) => id === newName); suffix++) newName = `${base}_${suffix}`;
+          editInstance({ type: 'duplicateInstance', instanceName: template.id, newName }, { template, position: message.position });
+          break;
+        }
+        case 'planStitch':
+          if (!editable) respond([problem('This canvas is read-only.')]);
+          else {
+            plan = planStitch(message.scope);
+            send({ type: 'stitchPlan', ctx: context(), requestId: message.requestId, plan });
+          }
+          return;
+        case 'applyStitch': {
+          if (!before || plan?.planId !== message.planId || plan.fingerprint !== String(revision)) {
+            respond([problem('The plan expired. Request a new review.')]);
+            return;
+          }
+          for (const choice of message.selected) {
+            const row = plan.rows.find(({ id }) => id === choice.id);
+            const eligible = row?.status === 'ready' || row?.status === 'width' &&
+              choice.widthMapping && row.allowedMappings.includes(choice.widthMapping);
+            if (!row || !eligible || !connect({ type: 'connect', source: row.source, target: row.target, ...choice }, [])) {
+              Object.assign(project, before);
+              respond([problem('The selection could not be applied. Review the selected connections.')]);
+              return;
+            }
+          }
+          applied = message.selected.length;
+          publish();
+          break;
+        }
+        case 'previewInstance': {
+          const node = project.nodes.find(({ id }) => id === message.instanceName);
+          const parameters = (node?.parameters ?? []).map((param) => ({ ...param, effective: message.params[param.name] ?? param.defaultExpr }));
+          const issues = Object.keys(message.params).flatMap((name) => parameters.some((param) => param.name === name && param.overridable)
+            ? [] : [problem(`Unknown or non-overridable parameter ${name}.`)]);
+          if (!editable || !node || (message.newName && (!identifier.test(message.newName) ||
+            (message.newName !== node.id && project.nodes.some(({ id }) => id === message.newName))))) {
+            issues.push(problem('Choose a valid, unique instance name.'));
+          }
+          const affectedConnIds = node && (message.newName !== node.id || JSON.stringify(message.params) !== JSON.stringify(node.params))
+            ? project.connections.filter((edge) => edge.sourceNode === node.id || edge.targetNode === node.id).flatMap(({ connIds }) => connIds) : [];
+          projectedEdit = { revision, key: previewKey(message.instanceName, message.newName, message.params), valid: !issues.length };
+          send({ type: 'instancePreview', ctx: context(), requestId: message.requestId, parameters, affectedConnIds, issues });
+          return;
+        }
         case 'toggleBundle': folded = message.bundleBuses; publish(); break;
         case 'toggleLanguage':
           language = message.language;
@@ -362,6 +494,13 @@ export function createPreviewHost(send: (message: CanvasMessage) => void): Previ
         case 'connect': if (editable) connect(message); break;
         case 'connectBus': if (editable) connectBus(message.sourceGroup, message.targetGroup, message.replaceExisting); break;
         case 'updateInstance':
+          if (versioned && (!projectedEdit?.valid || projectedEdit.revision !== revision ||
+            projectedEdit.key !== previewKey(message.instanceName, message.newName, message.params))) {
+            respond([problem('Preview this edit before applying it.')]);
+            return;
+          }
+          if (editable) editInstance(message);
+          break;
         case 'duplicateInstance':
         case 'removeInstance': if (editable) editInstance(message); break;
         case 'renameNet':
@@ -404,11 +543,13 @@ export function createPreviewHost(send: (message: CanvasMessage) => void): Previ
           if (message.endpoint) removeConcats((ref) => ref === message.endpoint);
           publish();
           break;
-        case 'runVerilator':
+        case 'runVerilator': {
+          const ctx = context();
           window.setTimeout(() => send({
-            type: 'verilatorResult', passed: true, walltimeMs: 8, message: 'Simulated Verilator result for the standalone preview.',
+            type: 'verilatorResult', ctx, passed: true, walltimeMs: 8, message: 'Simulated Verilator result for the standalone preview.',
           }), 160);
           break;
+        }
         case 'applyQuickFix':
         case 'exportDiagram': break;
       }
@@ -418,6 +559,7 @@ export function createPreviewHost(send: (message: CanvasMessage) => void): Previ
         history.redo = [];
         histories.set(project, history);
       }
+      if (versioned) respond(published > initialPublish || widthPrompted ? [] : [problem('The preview did not accept this operation.')], applied);
     },
     readYaml: () => yaml,
     readRtl(path) {

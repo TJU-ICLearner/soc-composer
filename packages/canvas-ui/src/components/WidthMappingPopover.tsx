@@ -38,9 +38,11 @@ export function previewMapping(mode: Mode, source: number, target: number, pad: 
   }
 }
 
-export function WidthMappingPopover({ prompt, language, onClose, onApply }: {
+export function WidthMappingPopover({ prompt, language, pending, failure, onClose, onApply }: {
   prompt: WidthMismatchPrompt;
   language: Language;
+  pending?: boolean;
+  failure?: string;
   onClose: () => void;
   onApply: (fields: MappingFields) => void;
 }) {
@@ -89,7 +91,8 @@ export function WidthMappingPopover({ prompt, language, onClose, onApply }: {
       </div>}
       {preview ? <output className="mapping-preview">{preview.expression}</output>
         : error && <p className="mapping-error">{error}</p>}
-      <button type="submit" className="mapping-apply" disabled={!preview}>{copy.applyMapping}</button>
+      {failure && <p role="alert" className="mapping-error">{failure}</p>}
+      <button type="submit" className="mapping-apply" disabled={!preview || pending}>{copy.applyMapping}</button>
     </form>
   );
 }

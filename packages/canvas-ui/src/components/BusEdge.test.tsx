@@ -98,3 +98,17 @@ it('adds an inversion badge while tracing controls opacity independently of the 
   expect(path()?.classList.contains('filtered-match')).toBe(true);
   expect(path()?.classList.contains('dimmed')).toBe(false);
 });
+
+it('renders concat convergence edges as 100% solid wires with concat-wire class', () => {
+  const wire = { ...acceptanceEdges()[0], concatTarget: 'TOP:debug_status' };
+  const props: EdgeProps<BusFlowEdge> = {
+    id: '::concat:TOP:debug_status/0', source: wire.sourceNode, target: '::concat:TOP:debug_status',
+    sourceX: 0, sourceY: 0, targetX: 100, targetY: 0,
+    sourcePosition: Position.Right, targetPosition: Position.Left,
+    data: { wire, protocol: '', active: false, markerPrefix: 'test' },
+  };
+  const { container } = render(<svg><BusEdge {...props} /></svg>);
+  const edge = container.querySelector('.bus-edge.concat-wire');
+  expect(edge).toBeTruthy();
+  expect(edge?.getAttribute('stroke-dasharray')).toBeNull();
+});

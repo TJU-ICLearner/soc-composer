@@ -9,7 +9,7 @@ import { BoundaryPortNode, type BoundaryFlowNode } from './BoundaryPortNode';
 
 afterEach(cleanup);
 
-function renderRail(kind: Exclude<CanvasNode['kind'], 'ip'>, update?: (card: CanvasNode) => void) {
+function renderRail(kind: Exclude<CanvasNode['kind'], 'ip' | 'concat'>, update?: (card: CanvasNode) => void) {
   const card = { ...acceptanceNodes().find((node) => node.kind === kind)!, kind };
   update?.(card);
   const reveal = vi.fn();

@@ -77,6 +77,6 @@ export function strings(language: Language) {
 }
 
 export function busToggleLabel(language: Language, folded: boolean) {
-  if (language === 'en') return 'Fold Buses';
+  if (language === 'en') return folded ? 'Unfold Buses' : en.foldBuses;
   return folded ? '总线已折叠' : zh.foldBuses;
 }

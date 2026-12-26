@@ -11,7 +11,9 @@ import os
 import re
 import sys
 import tempfile
-from copy import copy
+from collections import OrderedDict
+from contextvars import ContextVar
+from copy import copy, deepcopy
 from dataclasses import dataclass
 from importlib.metadata import version
 from pathlib import Path
@@ -21,7 +23,7 @@ from rtl_studio import __version__
 from rtl_studio.checker.drc import DrcChecker
 from rtl_studio.core.bus_connect import apply_bus_connection, plan_bus_connection
 from rtl_studio.core.connection_engine import ConnectionEngine, ConnectionValidationError
-from rtl_studio.core.models import NetType, PortDirection, WidthMapping, parse_endpoint_ref
+from rtl_studio.core.models import InstanceStatus, NetType, PortDirection, WidthMapping, parse_endpoint_ref
 from rtl_studio.core.smart_wiring import (
     allowed_width_mappings, apply_wiring_plan, plan_bus_bundle_match,
     plan_clock_reset_broadcast, plan_exact_name_match,
@@ -34,9 +36,13 @@ from rtl_studio.parser.hierarchy import analyze_hierarchy, analyze_project_hiera
 from rtl_studio.parser.reverse_import import reverse_import_top
 
 from .protocol import build_canvas_state, instance_package, resolve_bus_groups
+from .smart_session import (
+    RpcError as _RpcError, apply_stitch, inspect_targets, open_smart, prepare_save_as, project_inputs,
+    reverse_issues, snapshot_fingerprint, stitch_plan, validate_choices, validate_doc, validate_tie_off_literal,
+)
 from .yaml_spec import (
-    INTENTIONAL_NC_REASON, _StitchProject, _editor_name_available, connect_bus, dump_stitch_yaml, edit_stitch_yaml,
-    find_sub_spec, import_stitch_ip, import_stitch_sources, is_legacy_text, layout_positions,
+    INTENTIONAL_NC_REASON, _StitchProject, _editor_name_available, connect_bus, dump_stitch_yaml, edit_layout, edit_stitch_yaml,
+    find_sub_spec, import_stitch_sources, is_legacy_text, layout_positions,
     load_rtl_preview, load_stitch_yaml, promote_top_port, read_project_text, reconcile_wrapper,
     rename_stitch_net, rename_top_port, render_wrapper, require_instance_port, snapshot_spec, wrapper_path,
 )
@@ -44,13 +50,8 @@ from .yaml_spec import (
 _LOG = logging.getLogger(__name__)
 _ABSENT = object()
 _TIE_OFF_CONSTANT = re.compile(r"\d+'[bBdDhHoO][0-9a-fA-F_xXzZ?]+|'[01xzXZ]|\d+", re.ASCII)
-
-
-class _RpcError(Exception):
-    def __init__(self, code, message, data=None):
-        super().__init__(message)
-        self.code = code
-        self.data = data
+_LAYOUT_CACHE = OrderedDict()
+_NOTIFY = ContextVar("rpc_notify", default=lambda method, params: None)
 
 
 def _atomic_write(path, content, *, replace=True):
@@ -76,6 +77,8 @@ def _atomic_write(path, content, *, replace=True):
 
 
 def _loaded(filePath, text=None):
+    if text is None:
+        filePath = Path(filePath).resolve()
     text = read_project_text(filePath) if text is None else text
     return load_stitch_yaml(filePath, text_override=text), text
 
@@ -84,19 +87,41 @@ def _state(loaded, bundle_buses):
     return build_canvas_state(loaded, DrcChecker.run(loaded.project), bundle_buses=bundle_buses)
 
 
-def _response(loaded, text, bundle_buses):
-    return {"state": _state(loaded, bundle_buses), "yamlText": text}
+def _remember_snapshot(key, loaded, payload):
+    _LAYOUT_CACHE[key] = (loaded, deepcopy(payload))
+    _LAYOUT_CACHE.move_to_end(key)
+    while len(_LAYOUT_CACHE) > 4:
+        _LAYOUT_CACHE.popitem(last=False)
 
 
-def _edit(file_path, text, bundle_buses, operation, *, reelaborated_instance=None):
+def _response(loaded, text, bundle_buses, *, cache=True):
+    paths = project_inputs(loaded, text)
+    state = _state(loaded, bundle_buses)
+    payload = {
+        "state": state, "yamlText": text, "fingerprint": snapshot_fingerprint(loaded, text, paths),
+        "inputPaths": paths, "issues": state["issues"], "lossless": loaded.lossless,
+    }
+    if cache and loaded.yaml_path and loaded.rtl_path is None:
+        _remember_snapshot((loaded.yaml_path, bundle_buses), loaded, payload)
+    return payload
+
+
+def _edit(file_path, text, bundle_buses, operation, **options):
     loaded, original = _loaded(file_path, text)
+    return _edit_loaded(loaded, original, bundle_buses, operation, **options)
+
+
+def _edit_loaded(loaded, original, bundle_buses, operation, *, reelaborated_instance=None, renamed_instance=None,
+                 cache=True):
+    file_path = loaded.yaml_path
     before = None if is_legacy_text(file_path, original) else snapshot_spec(loaded.project)
     result = operation(loaded.project) or {}
     if result.get("needsWidthMapping"):
         return result
-    revised = edit_stitch_yaml(loaded, original, before, reelaborated_instance=reelaborated_instance)
-    current = load_stitch_yaml(file_path, text_override=revised)
-    return {**_response(current, revised, bundle_buses), **result}
+    revised = edit_stitch_yaml(loaded, original, before, reelaborated_instance=reelaborated_instance,
+                               renamed_instance=renamed_instance)
+    current = loaded if revised == original else load_stitch_yaml(file_path, text_override=revised)
+    return {**_response(current, revised, bundle_buses, cache=cache), **result}
 
 
 def _ping():
@@ -107,6 +132,63 @@ def _ping():
         "verilator": verilator_version(),
         "methods": sorted(_METHODS.keys()),
     }
+
+
+def _capabilities():
+    return {"api": 1, "canvas": 2, "methods": sorted(_METHODS), "pyslang": version("pyslang"),
+            "backendVersion": __version__}
+
+
+def _inspect_targets(scanId, targets, limits):
+    return inspect_targets(scanId, targets, limits, lambda params: _NOTIFY.get()("workspace.scanProgress", params))
+
+
+def _open_smart(scanId, fingerprint, intent, candidateIds, draftPath, bundleBuses, addTo=None):
+    loaded, text, mode, original = open_smart(scanId, fingerprint, intent, candidateIds, draftPath, bundleBuses, addTo)
+    if mode == "inspect":
+        state = _response(loaded, text, bundleBuses, cache=False)
+        state["state"]["hierarchyContext"].update(mode="readonly_rtl", canPromoteEditable=bool(text))
+    else:
+        state = _response(loaded, text, bundleBuses)
+    return {**state, "mode": mode, **({"originalRtl": original} if original else {})}
+
+
+def _prepare_save_as(filePath, text, bundleBuses, destination, originalRtl=None):
+    loaded, updated, output = prepare_save_as(filePath, text, bundleBuses, destination, originalRtl)
+    return {**_response(loaded, updated, bundleBuses), "outputPath": output}
+
+
+def _plan_stitch(filePath, text, bundleBuses, scope):
+    validate_doc({"filePath": filePath, "text": text, "bundleBuses": bundleBuses})
+    loaded, _ = _loaded(filePath, text)
+    fingerprint = snapshot_fingerprint(loaded, text, project_inputs(loaded, text))
+    plan, _, _ = stitch_plan(loaded.project, scope, fingerprint)
+    return plan
+
+
+def _apply_stitch(filePath, text, bundleBuses, scope, planId, fingerprint, selected):
+    validate_doc({"filePath": filePath, "text": text, "bundleBuses": bundleBuses})
+    validate_choices(selected)
+    if not isinstance(planId, str) or not planId or not isinstance(fingerprint, str) or not fingerprint:
+        raise ValueError("Expected a planId and fingerprint")
+    try:
+        loaded, _ = _loaded(filePath, text)
+        current = snapshot_fingerprint(loaded, text, project_inputs(loaded, text))
+    except (OSError, ValueError) as error:
+        raise _RpcError(-32010, f"The stitch inputs changed: {error}", retryable=True) from error
+    if current != fingerprint:
+        raise _RpcError(-32010, "The stitch inputs changed", retryable=True)
+    plan, native, native_plan = stitch_plan(loaded.project, scope, current)
+    if plan["planId"] != planId:
+        raise _RpcError(-32010, "The stitch plan no longer matches the current scope", retryable=True)
+    if not selected:
+        return {**_response(loaded, text, bundleBuses), "applied": 0}
+    if not loaded.lossless:
+        raise _RpcError(-32011, "A partial model cannot apply a stitch plan")
+    return _edit_loaded(
+        loaded, text, bundleBuses,
+        lambda project: {"applied": apply_stitch(project, plan, native, native_plan, selected)},
+    )
 
 
 def _scan(workspaceRoot):
@@ -266,10 +348,7 @@ def _add_ip(filePath, sourcePath=None, text=None, ipName=None, autoInstantiate=F
         raise ValueError("Expected sourcePath or sourcePaths")
 
     def add(project):
-        if sourcePaths is None and len(raw_paths) == 1:
-            packages = [import_stitch_ip(project, raw_paths[0], ip_name=ipName or "")]
-        else:
-            packages = import_stitch_sources(project, raw_paths, ip_name=ipName or "")
+        packages = import_stitch_sources(project, raw_paths, ip_name=ipName or "")
         if autoInstantiate:
             for package in packages:
                 already_placed = any(
@@ -288,17 +367,42 @@ def _add_ip(filePath, sourcePath=None, text=None, ipName=None, autoInstantiate=F
     return _edit(filePath, text, bundleBuses, add)
 
 
-def _instantiate_ip(filePath, moduleName, text=None, instanceName=None, params=None, bundleBuses=True):
+def _instantiate_ip(filePath, moduleName=None, text=None, instanceName=None, params=None, bundleBuses=True,
+                    packageId=None, position=None):
+    if packageId is not None and (not isinstance(packageId, str) or not packageId):
+        raise ValueError("packageId must identify an IP package")
+    placement = layout_positions({"instance": position})["instance"] if position is not None else None
+
     def instantiate(project):
-        package = next((item for item in project.ip_packages.values() if item.top_module == moduleName), None)
+        module = moduleName
+        if packageId is not None:
+            package = project.ip_packages.get(packageId.removeprefix("ip:"))
+            if package is None:
+                catalog = packageId.removeprefix("ip:")
+                if catalog not in project.modules or module is not None and module != catalog:
+                    raise ValueError(f"Unknown packageId: {packageId!r}")
+                module = catalog
+            elif module is not None and module != package.top_module:
+                raise ValueError("moduleName and packageId name different module definitions")
+            else:
+                module = package.top_module
+        else:
+            package = next((item for item in project.ip_packages.values() if item.top_module == module), None)
+        if not isinstance(module, str) or not module:
+            raise ValueError("Expected moduleName or packageId")
         if package is None:
-            internal = any(moduleName in item.module_names for item in project.ip_packages.values())
+            internal = any(module in item.module_names for item in project.ip_packages.values())
             candidates = () if internal else analyze_project_hierarchy(project).top_candidates
-            if moduleName not in candidates:
-                raise ValueError(f"{moduleName!r} is not an imported IP top module")
-        instance = project.add_instance(moduleName, instanceName, {name: str(value) for name, value in (params or {}).items()})
-        if package is not None and isinstance(project, _StitchProject):
-            project.instance_packages[instance.instance_name] = package.ip_name
+            if module not in candidates:
+                raise ValueError(f"{module!r} is not an imported IP top module")
+        instance = project.add_instance(module, instanceName, {name: str(value) for name, value in (params or {}).items()})
+        if isinstance(project, _StitchProject):
+            if package is not None:
+                project.instance_packages[instance.instance_name] = package.ip_name
+            if placement is not None:
+                project.saved_positions = {**(project.saved_positions or {}), instance.instance_name: placement}
+        elif placement is not None:
+            raise ValueError("Manual layout requires a YAML project")
 
     return _edit(filePath, text, bundleBuses, instantiate)
 
@@ -309,7 +413,9 @@ def _require_instance(project, name):
     return project.instances[name]
 
 
-def _update_instance(filePath, instanceName, text=None, newName=None, params=None, bundleBuses=True):
+def _instance_edit(instance_name, new_name, params, *, preview=False):
+    if not isinstance(instance_name, str) or (new_name is not None and not isinstance(new_name, str)):
+        raise ValueError("Expected instance name strings")
     if params is not None and (
         not isinstance(params, dict) or any(not isinstance(key, str) or not isinstance(value, str)
                                            for key, value in params.items())
@@ -317,20 +423,48 @@ def _update_instance(filePath, instanceName, text=None, newName=None, params=Non
         raise ValueError("Instance overrides must be a mapping of parameter names to strings")
 
     def update(project):
-        _require_instance(project, instanceName)
-        name = instanceName
-        if newName is not None and newName != instanceName:
-            project.rename_instance(instanceName, newName)
-            name = newName
-            if isinstance(project, _StitchProject) and project.saved_positions and instanceName in project.saved_positions:
+        instance = _require_instance(project, instance_name)
+        name = instance_name
+        rename = new_name is not None and new_name != instance_name
+        affected = sorted(
+            conn.conn_id for conn in project.connections.values()
+            if any(parse_endpoint_ref(endpoint)[1] == name for endpoint in (conn.source, conn.destination))
+        ) if preview and (rename or params != instance.parameter_overrides) else []
+        if params is not None:
+            module = project.modules.get(instance.module_name)
+            known = {param.name for param in module.parameters if getattr(param, "overridable", True)} if module else set()
+            if unknown := params.keys() - known:
+                raise ValueError(f"Unknown overridable parameters: {', '.join(sorted(unknown))}")
+        if rename:
+            project.rename_instance(instance_name, new_name)
+            name = new_name
+            if isinstance(project, _StitchProject) and project.saved_positions and instance_name in project.saved_positions:
                 positions = dict(project.saved_positions)
-                positions[name] = positions.pop(instanceName)
+                positions[name] = positions.pop(instance_name)
                 project.saved_positions = positions
         if params is not None:
-            project.update_instance_parameters(name, params)
+            updated = project.update_instance_parameters(name, params)
+            if updated.status == InstanceStatus.ERROR:
+                raise ValueError(updated.status_message)
+        return {"affectedConnIds": affected} if preview else None
 
+    return update
+
+
+def _update_instance(filePath, instanceName, text=None, newName=None, params=None, bundleBuses=True):
     return _edit(
-        filePath, text, bundleBuses, update, reelaborated_instance=instanceName if params is not None else None,
+        filePath, text, bundleBuses, _instance_edit(instanceName, newName, params),
+        reelaborated_instance=instanceName if params is not None else None, renamed_instance=newName,
+    )
+
+
+def _preview_instance(filePath, text, bundleBuses, instanceName, params, newName=None):
+    validate_doc({"filePath": filePath, "text": text, "bundleBuses": bundleBuses})
+    if not isinstance(params, dict):
+        raise ValueError("Instance overrides must be a mapping of parameter names to strings")
+    return _edit(
+        filePath, text, bundleBuses, _instance_edit(instanceName, newName, params, preview=True),
+        reelaborated_instance=instanceName, renamed_instance=newName, cache=False,
     )
 
 
@@ -367,23 +501,51 @@ def _rename_net(filePath, netId, newName, text=None, bundleBuses=True):
 
 
 def _save_layout(filePath, positions, text=None, bundleBuses=True):
-    positions = layout_positions(positions)
-
-    def save(project):
-        if not isinstance(project, _StitchProject):
-            raise ValueError("Manual layout requires a YAML project")
-        if positions:
-            project.saved_positions = {**(project.saved_positions or {}), **positions}
-
-    return _edit(filePath, text, bundleBuses, save)
+    return _patch_layout(filePath, text, bundleBuses, layout_positions(positions))
 
 
 def _clear_layout(filePath, text=None, bundleBuses=True):
-    def clear(project):
-        if isinstance(project, _StitchProject):
-            project.saved_positions = None
+    return _patch_layout(filePath, text, bundleBuses, {}, clear=True)
 
-    return _edit(filePath, text, bundleBuses, clear)
+
+def _shift_yaml_lines(value, end, delta):
+    if isinstance(value, dict):
+        for key, child in value.items():
+            if key == "yamlLine" and child > end:
+                value[key] = child + delta
+            else:
+                _shift_yaml_lines(child, end, delta)
+    elif isinstance(value, list):
+        for child in value:
+            _shift_yaml_lines(child, end, delta)
+
+
+def _patch_layout(file_path, text, bundle_buses, positions, *, clear=False):
+    path = Path(file_path).resolve() if text is None else Path(os.path.abspath(file_path))
+    original = read_project_text(path) if text is None else text
+    key = path, bundle_buses
+    loaded, payload = _LAYOUT_CACHE.get(key, (None, None))
+    if is_legacy_text(path, original):
+        if clear:
+            return _load(str(path), original, bundle_buses)
+        raise ValueError("Manual layout requires a YAML project")
+    if (payload is None or payload["yamlText"] != original
+            or snapshot_fingerprint(loaded, original, project_inputs(loaded, original)) != payload["fingerprint"]):
+        loaded, _ = _loaded(path, original)
+        payload = _response(loaded, original, bundle_buses, cache=False)
+    revised, saved, end, delta = edit_layout(original, positions, clear=clear)
+    payload = deepcopy(payload)
+    state = payload["state"]
+    if delta and end:
+        _shift_yaml_lines(state, end, delta)
+        line_index = state["lineIndex"]["yaml"]
+        state["lineIndex"]["yaml"] = {
+            str(int(line) + delta if int(line) > end else int(line)): ids for line, ids in line_index.items()
+        }
+    state["savedPositions"] = saved
+    payload.update(yamlText=revised, fingerprint=snapshot_fingerprint(loaded, revised, payload["inputPaths"]))
+    _remember_snapshot(key, loaded, payload)
+    return payload
 
 
 def _connect_bus_groups(filePath, sourceGroup, targetGroup, text=None, replaceExisting=False, bundleBuses=True):
@@ -516,6 +678,8 @@ def _set_tie_off(filePath, endpoint, value, text=None, bundleBuses=True):
         if not value:
             engine.clear_tie_off(endpoint)
             return
+        port = project.get_endpoint(endpoint)
+        validate_tie_off_literal(value, port.width if port else None, project.settings.wrapper_language)
         with project.transaction("Set tie-off"):
             for conn in list(project.connections.values()):
                 if conn.destination == endpoint:
@@ -538,6 +702,9 @@ def _set_floating(filePath, endpoint, floating, text=None, bundleBuses=True):
                 for conn in list(project.connections.values()):
                     if conn.source == endpoint:
                         project.connection_engine.disconnect(conn.conn_id)
+                for target, binding in list(project.concats.items()):
+                    if endpoint in binding.sources:
+                        project.connection_engine.clear_concat(target)
                 if waiver is None or waiver.reason != INTENTIONAL_NC_REASON:
                     project.add_waiver("FLOATING_OUTPUT", instance, port, INTENTIONAL_NC_REASON)
             elif waiver is not None:
@@ -570,6 +737,12 @@ def _sync_from_wrapper(filePath, wrapperText, text=None, bundleBuses=True):
     if not isinstance(wrapperText, str) or not wrapperText.strip():
         raise ValueError("wrapperText must contain RTL source")
 
+    loaded, original = _loaded(filePath, text)
+    if not loaded.lossless:
+        raise _RpcError(-32011, "A partial model cannot synchronize a replacement wrapper")
+    if wrapperText == loaded.wrapper_code:
+        return {**_response(loaded, original, bundleBuses), "wrapperCode": loaded.wrapper_code}
+
     def sync(project):
         output = wrapper_path(project)
         files = [path for path in project.ordered_rtl_files() if Path(path) != output]
@@ -592,7 +765,7 @@ def _sync_from_wrapper(filePath, wrapperText, text=None, bundleBuses=True):
                                  f"{unmapped.reason}")
         reconcile_wrapper(project, imported)
 
-    response = _edit(filePath, text, bundleBuses, sync)
+    response = _edit_loaded(loaded, original, bundleBuses, sync)
     return {**response, "wrapperCode": response["state"]["wrapperCode"]}
 
 
@@ -690,8 +863,10 @@ def _import_table(filePath, tablePath, text=None, replaceExisting=False, bundleB
 
 
 def _generate(filePath, text=None, outputPath=None, language=None, ansiStyle=None, force=False):
-    loaded, _ = _loaded(filePath, text)
+    loaded, original = _loaded(filePath, text)
     project = loaded.project
+    if not loaded.lossless:
+        raise _RpcError(-32011, "A partial model cannot generate replacement RTL")
     options = GenerationOptions.from_project(project)
     options.language = language or options.language
     options.force = force
@@ -701,7 +876,7 @@ def _generate(filePath, text=None, outputPath=None, language=None, ansiStyle=Non
         target = normalize_output_path(loaded.yaml_path.parent / outputPath, options.language).resolve()
     else:
         target = wrapper_path(project, language=options.language)
-    sources = {*project.ordered_rtl_files(), *project.source_fingerprints}
+    sources = set(project_inputs(loaded, original))
     if target == loaded.yaml_path or str(target) in sources or any(
         module.source_file and target == Path(module.source_file).resolve() for module in project.modules.values()
     ):
@@ -741,15 +916,24 @@ def _reverse(sources, topModule, outputYamlPath, bundleBuses=True):
         project.output = f"{topModule}.generated{output.suffix}"
     yaml_text = dump_stitch_yaml(project)
     loaded = load_stitch_yaml(target, text_override=yaml_text)
+    loaded.issues.extend(reverse_issues(report, None))
+    loaded.lossless = not (report.warnings or report.unmapped_expressions)
     _atomic_write(target, yaml_text)
     return {"report": report.to_dict(), **_response(loaded, yaml_text, bundleBuses)}
 
 
 _METHODS = {
     "ping": _ping,
+    "backend.capabilities": _capabilities,
+    "workspace.inspectTargets": _inspect_targets,
     "workspace.scan": _scan,
     "project.load": _load,
     "project.updateText": _update,
+    "project.openSmart": _open_smart,
+    "project.prepareSaveAs": _prepare_save_as,
+    "project.planStitch": _plan_stitch,
+    "project.applyStitch": _apply_stitch,
+    "project.previewInstance": _preview_instance,
     "project.inspectHierarchy": _inspect_hierarchy,
     "project.promoteSubProject": _promote_sub_project,
     "project.addIp": _add_ip,
@@ -836,16 +1020,24 @@ def _invalid_number(token):
 def main():
     logging.basicConfig(stream=sys.stderr, level=logging.WARNING)
     output = sys.stdout
-    with contextlib.redirect_stdout(sys.stderr):
-        for line in sys.stdin:
-            try:
-                request = json.loads(line, parse_constant=_invalid_number)
-            except (ValueError, RecursionError):
-                response = _error(-32700, "Parse error")
-            else:
-                response = _message(request)
-            if response is not None:
-                print(json.dumps(response, ensure_ascii=True), file=output, flush=True)
+
+    def send(message):
+        print(json.dumps(message, ensure_ascii=True), file=output, flush=True)
+
+    token = _NOTIFY.set(lambda method, params: send({"jsonrpc": "2.0", "method": method, "params": params}))
+    try:
+        with contextlib.redirect_stdout(sys.stderr):
+            for line in sys.stdin:
+                try:
+                    request = json.loads(line, parse_constant=_invalid_number)
+                except (ValueError, RecursionError):
+                    response = _error(-32700, "Parse error")
+                else:
+                    response = _message(request)
+                if response is not None:
+                    send(response)
+    finally:
+        _NOTIFY.reset(token)
 
 
 if __name__ == "__main__":

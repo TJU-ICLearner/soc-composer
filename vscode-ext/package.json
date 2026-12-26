@@ -2,14 +2,20 @@
   "name": "soc-composer",
   "displayName": "SoC Composer",
   "description": "Visual IP/SoC Integration & RTL Co-Debugging Workbench for VS Code",
-  "version": "2.0.1",
+  "version": "2.1.0",
   "publisher": "tju-iclearner",
   "license": "MIT",
   "engines": {
     "vscode": "^1.90.0"
   },
-  "categories": ["Other"],
-  "capabilities": { "untrustedWorkspaces": { "supported": false } },
+  "categories": [
+    "Other"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    }
+  },
   "main": "./out/extension.js",
   "repository": {
     "type": "git",
@@ -38,14 +44,15 @@
       ]
     },
     "viewsWelcome": [
-      {
-        "view": "socComposer.ipHierarchy",
-        "contents": "[Import IP Filelists & RTL Files...](command:socComposer.importIpFilelist)\n[Open IP Canvas](command:socComposer.openCanvas)"
-      }
+      { "view": "socComposer.ipHierarchy", "contents": "[Import IP Filelists & RTL Files...](command:socComposer.importIpFilelist)\n[Open IP Canvas](command:socComposer.openCanvas)" }
     ],
     "commands": [
       { "command": "socComposer.openCanvas", "title": "Preview Canvas", "category": "SoC Composer", "icon": "$(zap)" },
       { "command": "socComposer.importIpFilelist", "title": "Import IP Filelists & RTL Files (Multi-Select)", "category": "SoC Composer", "icon": "$(file-add)" },
+      { "command": "socComposer.openSmart", "title": "%command.openSmart%", "category": "SoC Composer" },
+      { "command": "socComposer.addTargets", "title": "%command.addTargets%", "category": "SoC Composer" },
+      { "command": "socComposer.saveDraft", "title": "%command.saveDraft%", "category": "SoC Composer" },
+      { "command": "socComposer.previewWrapper", "title": "%command.previewWrapper%", "category": "SoC Composer" },
       { "command": "socComposer.importSelectedFiles", "title": "SoC Composer: Import Selected Files as IP" },
       { "command": "socComposer.switchProject", "title": "Switch Project", "category": "SoC Composer", "icon": "$(folder-opened)" },
       { "command": "socComposer.refreshTree", "title": "Refresh IP & Hierarchy", "category": "SoC Composer", "icon": "$(refresh)" },
@@ -72,33 +79,16 @@
       { "command": "socComposer.applyQuickFix", "title": "Apply DRC Quick Fix", "category": "SoC Composer" }
     ],
     "keybindings": [
-      {
-        "command": "socComposer.undoCanvas",
-        "key": "ctrl+z",
-        "mac": "cmd+z",
-        "when": "activeWebviewPanelId == socComposer.canvas && !inputFocus && !inQuickOpen"
-      },
-      {
-        "command": "socComposer.redoCanvas",
-        "key": "ctrl+shift+z",
-        "mac": "cmd+shift+z",
-        "when": "activeWebviewPanelId == socComposer.canvas && !inputFocus && !inQuickOpen"
-      }
+      { "command": "socComposer.undoCanvas", "key": "ctrl+z", "mac": "cmd+z", "when": "activeWebviewPanelId == socComposer.canvas && !inputFocus && !inQuickOpen" },
+      { "command": "socComposer.redoCanvas", "key": "ctrl+shift+z", "mac": "cmd+shift+z", "when": "activeWebviewPanelId == socComposer.canvas && !inputFocus && !inQuickOpen" }
     ],
     "menus": {
       "editor/title": [
-        {
-          "command": "socComposer.openCanvas",
-          "when": "resourceScheme == file && resourceFilename =~ /(?:\\.(?:soc|composer|stitch)\\.yaml|^soc_top\\.yaml|\\.rtlis|\\.ldrit|\\.v|\\.sv)$/",
-          "group": "navigation"
-        }
+        { "command": "socComposer.openSmart", "when": "resourceScheme == file && resourceFilename =~ /(?:\\.(?:v|sv|vh|svh|f|rtlis|ldrit)|\\.(?:soc|composer|stitch)\\.yaml|^soc_top\\.yaml)$/i", "group": "navigation" }
       ],
       "explorer/context": [
-        {
-          "command": "socComposer.importSelectedFiles",
-          "when": "resourceScheme == file && resourceFilename =~ /\\.(?:f|v|sv|vh|svh)$/",
-          "group": "socComposer@1"
-        }
+        { "command": "socComposer.openSmart", "when": "resourceScheme == file && (explorerResourceIsFolder || resourceFilename =~ /(?:\\.(?:v|sv|vh|svh|f|rtlis|ldrit)|\\.(?:soc|composer|stitch)\\.yaml|^soc_top\\.yaml)$/i)", "group": "socComposer@1" },
+        { "command": "socComposer.addTargets", "when": "resourceScheme == file && socComposer.canAdd && (explorerResourceIsFolder || resourceFilename =~ /\\.(?:v|sv|vh|svh|f)$/i)", "group": "socComposer@2" }
       ],
       "view/title": [
         { "command": "socComposer.switchProject", "when": "view == socComposer.ipHierarchy", "group": "navigation@1" },
@@ -106,11 +96,11 @@
         { "command": "socComposer.refreshTree", "when": "view == socComposer.ipHierarchy", "group": "navigation@3" }
       ],
       "view/item/context": [
-        { "command": "socComposer.addIpToCanvas", "when": "view == socComposer.ipHierarchy && viewItem == ipPackage", "group": "inline" },
+        { "command": "socComposer.addIpToCanvas", "when": "view == socComposer.ipHierarchy && viewItem == ipPackage && socComposer.canAdd", "group": "inline" },
         { "command": "socComposer.drillIntoInstance", "when": "view == socComposer.ipHierarchy && viewItem =~ /^(hierarchyContainer|rtlHierarchyContainer)$/", "group": "inline" },
-        { "command": "socComposer.renameInstance", "when": "view == socComposer.ipHierarchy && viewItem =~ /^hierarchy/", "group": "instance@1" },
-        { "command": "socComposer.duplicateInstance", "when": "view == socComposer.ipHierarchy && viewItem =~ /^hierarchy/", "group": "instance@2" },
-        { "command": "socComposer.removeInstance", "when": "view == socComposer.ipHierarchy && viewItem =~ /^hierarchy/", "group": "instance@3" }
+        { "command": "socComposer.renameInstance", "when": "view == socComposer.ipHierarchy && viewItem =~ /^hierarchy/ && socComposer.canAdd", "group": "instance@1" },
+        { "command": "socComposer.duplicateInstance", "when": "view == socComposer.ipHierarchy && viewItem =~ /^hierarchy/ && socComposer.canAdd", "group": "instance@2" },
+        { "command": "socComposer.removeInstance", "when": "view == socComposer.ipHierarchy && viewItem =~ /^hierarchy/ && socComposer.canAdd", "group": "instance@3" }
       ],
       "commandPalette": [
         { "command": "socComposer.applyQuickFix", "when": "false" },
@@ -119,7 +109,8 @@
         { "command": "socComposer.drillIntoInstance", "when": "false" },
         { "command": "socComposer.renameInstance", "when": "false" },
         { "command": "socComposer.duplicateInstance", "when": "false" },
-        { "command": "socComposer.removeInstance", "when": "false" }
+        { "command": "socComposer.removeInstance", "when": "false" },
+        { "command": "socComposer.addTargets", "when": "socComposer.canAdd" }
       ]
     },
     "configuration": {
@@ -129,17 +120,24 @@
           "type": "string",
           "default": "",
           "scope": "machine-overridable",
-          "description": "Python executable for SoC Composer. When empty, searches for .venv from the project and workspace up to four parents, then tries rtl-studio, uv, and python3."
+          "description": "Python executable for SoC Composer. Automatic discovery checks the extension repository’s .venv, the rtl-studio CLI, and Python installations for a compatible backend."
         },
         "socComposer.language": {
           "type": "string",
-          "enum": ["en", "zh"],
+          "enum": [
+            "en",
+            "zh"
+          ],
           "default": "en",
           "description": "Language displayed by IP & Hierarchy and the Canvas."
         },
         "socComposer.theme": {
           "type": "string",
-          "enum": ["auto", "light", "dark"],
+          "enum": [
+            "auto",
+            "light",
+            "dark"
+          ],
           "default": "auto",
           "description": "Canvas color theme. Auto follows the active VS Code color theme."
         },
@@ -156,7 +154,7 @@
         "socComposer.autoGenerateWrapper": {
           "type": "boolean",
           "default": true,
-          "description": "Regenerate the RTL wrapper when the spec YAML is saved."
+          "description": "Regenerate a managed RTL wrapper when its spec YAML is saved and the design passes DRC."
         }
       }
     }

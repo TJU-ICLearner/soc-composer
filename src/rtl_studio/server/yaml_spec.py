@@ -7,10 +7,9 @@ import json
 import math
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import chain, count
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 from pyslang import ast, syntax
 
@@ -48,6 +47,8 @@ class LoadedSpec:
     wrapper_code: str
     parse_warnings: list[str]
     rtl_path: Path | None = None
+    issues: list[dict] = field(default_factory=list)
+    lossless: bool = True
 
 
 _WRAPPER_IDENTIFIER = r"[A-Za-z_][A-Za-z0-9_$]*"
@@ -76,8 +77,12 @@ def _editor_name_available(project, name, *, allow_top_port=None, ignore_net_id=
 
 class _StitchProject(_EditorProject):
     def __init__(self, path: Path, settings: ProjectSettings, output: str):
-        super().__init__(settings.top_module_name, path=path, settings=settings)
+        super().__init__(settings.top_module_name, settings=settings)
+        self.path = path
         self.output = output
+        self.original_rtl = ""
+        self.input_manifests: list[str] = []
+        self.lossless = True
         self.package_sources: dict[str, str | list[str]] = {}
         self.instance_packages: dict[str, str] = {}
         self.declared_packages: set[str] = set()
@@ -328,13 +333,13 @@ def import_stitch_ip(project, source, *, ip_name="", top_module=""):
     if isinstance(source, list):
         if not source or any(not isinstance(item, str) for item in source):
             raise ValueError("IP source list must contain RTL paths")
-        resolved = [_resolve(base, item) for item in source]
+        resolved = list(dict.fromkeys(_resolve(base, item) for item in source))
         inputs = resolved
         paths = resolved
     elif isinstance(source, (str, Path)) and source:
         resolved = _resolve(base, source)
         path = Path(resolved)
-        inputs = [resolved] if path.suffix.lower() in (".v", ".sv") and not path.is_dir() else resolved
+        inputs = [resolved] if path.suffix.lower() in RTL_SUFFIXES and not path.is_dir() else resolved
         paths = [resolved]
         if path.is_dir() and (generated := _generated_output_in(project, path)):
             paths = inputs = [file for file in collect_rtl_files(paths) if file != generated]
@@ -392,7 +397,9 @@ def _existing_package_for(project, source, top_module=""):
         existing = package_sources.get(package.ip_name)
         if existing is None:
             existing = package.filelist_path or package.rtl_files
-        if existing == source and (not top_module or package.top_module == top_module):
+        existing = existing if isinstance(existing, list) else [existing]
+        requested = source if isinstance(source, list) else [source]
+        if existing == requested and (not top_module or package.top_module == top_module):
             return package
     return None
 
@@ -413,7 +420,7 @@ def import_stitch_sources(project, source_paths, *, ip_name=""):
         single = Path(resolved[0])
         if single.is_dir() or single.suffix.lower() == ".f" or ip_name:
             existing = _existing_package_for(project, resolved[0])
-            if existing is not None and (not ip_name or existing.ip_name == ip_name):
+            if existing is not None:
                 return [existing]
             return [import_stitch_ip(project, resolved[0], ip_name=ip_name)]
 
@@ -475,7 +482,7 @@ def import_stitch_sources(project, source_paths, *, ip_name=""):
                 imported.append(existing)
             else:
                 imported.append(import_stitch_ip(project, source_arg, top_module=top))
-    return imported
+    return list({package.ip_name: package for package in imported}.values())
 
 
 def _bus_handle(project, handle):
@@ -679,14 +686,26 @@ def _load_yaml(text, path):
         language = "sv"
     if language not in ("verilog", "sv"):
         raise ValueError(f"Unsupported wrapper language: {language!r}")
-    includes = [_resolve(path.parent, item) for item in doc.get("include_paths", [])]
-    defines = doc.get("defines", [])
+    def string_list(key):
+        values = doc.get(key, [])
+        if not isinstance(values, list) or any(not isinstance(item, str) or not item for item in values):
+            raise ValueError(f"Line {doc.root[key].line}: {key} must be a sequence of nonempty strings")
+        return values
+
+    includes = [_resolve(path.parent, item) for item in string_list("include_paths")]
+    defines = string_list("defines")
     project = _StitchProject(path, ProjectSettings(
         top_module_name=top, wrapper_language=language, ansi_style=_boolean(doc.get("ansi", "true")),
         include_paths=includes, defines=defines,
     ), doc.get("output", ""))
     project.document_includes = includes
     project.document_defines = defines
+    project.lossless = not _boolean(doc.get("partial_import", "false"))
+    if original_rtl := doc.get("original_rtl", ""):
+        if not isinstance(original_rtl, str):
+            raise ValueError("original_rtl must be an RTL path")
+        project.original_rtl = _resolve(path.parent, original_rtl)
+    project.input_manifests = [_resolve(path.parent, item) for item in string_list("input_manifests")]
     if "layout" in doc.root:
         project.saved_positions = layout_positions(
             {key: node.plain() for key, node in doc.map("layout").items()}, from_yaml=True,
@@ -695,7 +714,10 @@ def _load_yaml(text, path):
     packages = {}
     diagnostics = []
     for entry in doc.sequence("sources"):
-        project.settings.rtl_files.append(_resolve(path.parent, entry.plain()))
+        raw = entry.plain()
+        if not isinstance(raw, str) or not raw:
+            raise ValueError(f"Line {entry.line}: sources entries must be nonempty path strings")
+        project.settings.rtl_files.append(_resolve(path.parent, raw))
     with project.transaction("Load Stitch specification"):
         for section in ("packages", "ips"):
             for name, node in doc.map(section).items():
@@ -709,7 +731,7 @@ def _load_yaml(text, path):
                         if not source or not isinstance(source, (str, list)):
                             raise ValueError("IP requires a source path or list of RTL paths")
                         base = path.parent
-                        resolved = ([_resolve(base, item) for item in source] if isinstance(source, list)
+                        resolved = (list(dict.fromkeys(_resolve(base, item) for item in source)) if isinstance(source, list)
                                     else _resolve(base, source))
                         key = (tuple(resolved) if isinstance(resolved, list) else resolved, fields.get("top", ""))
                         package = project.ip_packages.get(package_name) if package_name else packages.get(key)
@@ -737,8 +759,11 @@ def _load_yaml(text, path):
             row = _mapping(node)
             try:
                 attrs = {key: row[key] for key in ("range", "data_type", "description") if key in row}
+                width = int(row.get("width", 1))
+                if width < 1:
+                    raise ValueError("Port width must be positive")
                 port = project.add_top_port(
-                    row["name"], row["dir"], width=int(row.get("width", 1)),
+                    row["name"], row["dir"], width=width,
                     signed=_boolean(row.get("signed", "false")), **attrs,
                 )
                 lines[f"top_port:{port.port_name}"] = node.line
@@ -755,7 +780,9 @@ def _load_yaml(text, path):
                 raise ValueError(f"Line {node.line}: {error}") from error
         for node in doc.sequence("concats"):
             try:
-                _declare_concat(project, _mapping(node))
+                row = _mapping(node)
+                _declare_concat(project, row)
+                lines[f"concat:{row['target']}"] = node.line
             except (KeyError, TypeError, ValueError) as error:
                 raise ValueError(f"Line {node.line}: {error}") from error
         for node in doc.sequence("waivers"):
@@ -806,22 +833,7 @@ def find_sub_spec(source_file, module):
 def _load_legacy(path, text, from_disk):
     if from_disk:
         return _EditorProject.load(path)
-    # The core legacy loader accepts a file. Resolve source paths from the
-    # original document before staging an editor overlay for that loader.
-    data = json.loads(text)
-    for section in ("modules", "ip_packages"):
-        rows = data.setdefault(section, [])
-        if isinstance(rows, dict):
-            key = "module_name" if section == "modules" else "ip_name"
-            data[section] = [{key: name, **row} for name, row in rows.items()]
-    data.setdefault("settings", {})
-    Project._normalize_paths(data, path.parent, for_save=False)
-    with TemporaryDirectory(prefix="rtl-stitch-legacy-") as directory:
-        snapshot = Path(directory) / path.name
-        snapshot.write_text(json.dumps(data), encoding="utf-8")
-        project = _EditorProject.load(snapshot)
-    project.path = path
-    return project
+    return _EditorProject.from_dict(json.loads(text), path=path)
 
 
 def wrapper_path(project, *, language=None, base_dir=None):
@@ -830,7 +842,10 @@ def wrapper_path(project, *, language=None, base_dir=None):
     output = getattr(project, "output", "") or (
         Path(project.settings.output_dir) / project.settings.top_module_name
     )
-    return normalize_output_path(base / output, language).resolve()
+    target = normalize_output_path(base / output, language)
+    if Path(os.path.abspath(target)) == project.path:
+        return project.path
+    return target.resolve()
 
 
 def render_wrapper(project, options=None, report: DrcReport | None = None, *, preview=True):
@@ -927,6 +942,8 @@ def _wrapper_lines(project, code):
             nets[declaration[1]] = number
         elif assignment := re.match(rf"assign ({_WRAPPER_IDENTIFIER})\s*=", line):
             lines[f"assignment:{assignment[1]}"] = number
+            if f"TOP:{assignment[1]}" in project.concats:
+                lines[f"concat:TOP:{assignment[1]}"] = number
         elif match := _INSTANCE_HEADER.fullmatch(line):
             instance = match[1]
             if instance in project.instances:
@@ -936,6 +953,8 @@ def _wrapper_lines(project, code):
         elif instance and (match := re.match(rf"\.({_WRAPPER_IDENTIFIER})\s+\(", line)):
             lines[f"port:{instance}.{match[1]}"] = number
             lines[f"pin:{instance}.{match[1]}"] = number
+            if f"{instance}.{match[1]}" in project.concats:
+                lines[f"concat:{instance}.{match[1]}"] = number
     for net in project.nets.values():
         alias = named.get(net.net_id, "")
         number = nets.get(alias) or lines.get(f"top_port:{alias}")
@@ -979,12 +998,16 @@ def load_rtl_preview(project, source_file, rtl_files, *, include_paths, defines,
                     continue
                 ref = make_inst_ref(symbol.name, name)
                 mark(binding.getFirstToken().location, f"pin:{ref}", f"port:{ref}")
+                if ref in project.concats:
+                    mark(binding.getFirstToken().location, f"concat:{ref}")
         elif isinstance(symbol, (ast.NetSymbol, ast.VariableSymbol)) and symbol.name in net_names:
             mark(symbol.location, f"net:{symbol.name}")
         elif isinstance(symbol, ast.ContinuousAssignSymbol):
             left = symbol.assignment.left
             if isinstance(left, ast.NamedValueExpression) and left.symbol.name in project.top_ports:
                 mark(symbol.syntax.getFirstToken().location, f"assignment:{left.symbol.name}")
+                if f"TOP:{left.symbol.name}" in project.concats:
+                    mark(symbol.syntax.getFirstToken().location, f"concat:TOP:{left.symbol.name}")
     return LoadedSpec(project, None, {}, lines, read_project_text(path), warnings, rtl_path=path)
 
 
@@ -1062,10 +1085,11 @@ def reconcile_wrapper(project, imported):
     project.connections = imported.connections
     project.nets = imported.nets
     project.tie_offs = imported.tie_offs
+    project.concats = imported.concats
 
 
 def load_stitch_yaml(path: str | Path, *, text_override: str | None = None) -> LoadedSpec:
-    path = Path(path).resolve()
+    path = Path(path).resolve() if text_override is None else Path(os.path.abspath(path))
     text = read_project_text(path) if text_override is None else text_override
     if is_legacy_text(path, text):
         project = _load_legacy(path, text, text_override is None)
@@ -1073,7 +1097,8 @@ def load_stitch_yaml(path: str | Path, *, text_override: str | None = None) -> L
     else:
         project, lines, warnings = _load_yaml(text, path)
     code = render_wrapper(project)
-    return LoadedSpec(project, path, lines, _wrapper_lines(project, code), code, warnings)
+    return LoadedSpec(project, path, lines, _wrapper_lines(project, code), code, warnings,
+                      lossless=getattr(project, "lossless", True))
 
 
 def _relative(base, path):
@@ -1314,6 +1339,12 @@ def dump_stitch_yaml(project: Project, *, base_dir: Path | None = None) -> str:
         f"top: {_scalar(settings.top_module_name)}", f"language: {language}",
         f"ansi: {_scalar(settings.ansi_style)}", f"output: {_scalar(_relative(base, wrapper_path(project, base_dir=base)))}",
     ]
+    if not getattr(project, "lossless", True):
+        rows.append("partial_import: true")
+    if original_rtl := getattr(project, "original_rtl", ""):
+        rows.append(f"original_rtl: {_scalar(_relative(base, original_rtl))}")
+    if manifests := getattr(project, "input_manifests", []):
+        rows.append(f"input_manifests: {_scalar([_relative(base, path) for path in manifests])}")
     for key, values in (
         ("include_paths", [_relative(base, path) for path in getattr(project, "document_includes", settings.include_paths)]),
         ("defines", getattr(project, "document_defines", settings.defines)),
@@ -1336,15 +1367,7 @@ def is_legacy_text(path, text):
 
 
 def _dump_legacy(project, path):
-    original_path, original_dirty = project.path, project.dirty
-    with TemporaryDirectory(prefix="rtl-stitch-legacy-") as directory:
-        snapshot = Path(directory) / path.name
-        try:
-            project.save(snapshot)
-            data = json.loads(snapshot.read_text(encoding="utf-8"))
-        finally:
-            project.path, project.dirty = original_path, original_dirty
-        Project._normalize_paths(data, snapshot.parent, for_save=False)
+    data = project.to_dict()
     Project._normalize_paths(data, path.parent, for_save=True)
     return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
 
@@ -1392,7 +1415,28 @@ def _preserve_comments(old, new):
     return new
 
 
-def edit_stitch_yaml(loaded, text, before, *, reelaborated_instance=None):
+def edit_layout(text, positions, *, clear=False):
+    """Return a YAML layout patch and the source-line range it replaces."""
+    doc = _Document(text)
+    header = doc.root.get("layout")
+    current = layout_positions({key: node.plain() for key, node in doc.map("layout").items()}, from_yaml=True)
+    updated = {} if clear else {**current, **positions}
+    if (clear and header is None) or (not clear and updated == current):
+        return text, updated, len(doc.rows), 0
+    newline = "\r\n" if "\r\n" in text else "\n"
+    start, end = (header.line - 1, header.end) if header else (len(doc.rows), len(doc.rows))
+    rows = _render_section("layout", updated) if updated else []
+    if header:
+        rows = _preserve_comments(doc.rows[start:end], rows)
+    elif start:
+        rows.insert(0, "")
+    if rows and start and not doc.rows[start - 1].endswith(("\n", "\r")):
+        doc.rows[start - 1] += newline
+    doc.rows[start:end] = [line + newline for line in rows]
+    return "".join(doc.rows), updated, end, len(rows) - (end - start)
+
+
+def edit_stitch_yaml(loaded, text, before, *, reelaborated_instance=None, renamed_instance=None):
     """Apply semantic row changes while retaining untouched YAML text verbatim."""
     if is_legacy_text(loaded.yaml_path, text):
         return _dump_legacy(loaded.project, loaded.yaml_path)
@@ -1400,7 +1444,7 @@ def edit_stitch_yaml(loaded, text, before, *, reelaborated_instance=None):
     after = snapshot_spec(loaded.project)
     expanded_lines = set()
     prior_ip = before["ips"].get(reelaborated_instance)
-    current_ip = after["ips"].get(reelaborated_instance)
+    current_ip = after["ips"].get(renamed_instance or reelaborated_instance)
     if prior_ip is not None and current_ip is not None and prior_ip.get("params") != current_ip.get("params"):
         # Replaying a bus shorthand against changed widths can silently drop
         # existing bindings or add new ones. Keep the current endpoints explicit.

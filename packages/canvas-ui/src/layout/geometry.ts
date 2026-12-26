@@ -1,4 +1,4 @@
-import type { BusGroup, CanvasEdge, CanvasNode, PinPort } from '../types';
+import type { BusGroup, CanvasEdge, CanvasNode, PinFilterState, PinPort } from '../types';
 
 export const CARD_WIDTH = 254;
 export const HEADER_HEIGHT = 59;
@@ -11,6 +11,10 @@ export const NODE_GAP = 40;
 export const LAYER_GAP = 118;
 export const PORT_STUB_LENGTH = 14;
 export const PORT_STUB_WIDTH = { tie: 84, float: 42 } as const;
+export const PIN_FILTER_HEIGHT = 62;
+export const PIN_PAGE_SIZE = 8;
+export const CONCAT_SIZE = { width: 34, height: 26 };
+export const defaultPinFilter: PinFilterState = { mode: 'all', query: '', page: 0 };
 
 export type OpenGroups = ReadonlySet<string>;
 export type Point = { x: number; y: number };
@@ -33,6 +37,28 @@ export function layoutGroups(node: CanvasNode): (BusGroup & { overflow?: true })
     id: '::misc', label: 'Misc Ports', protocol: '', side: excess[0].side,
     count: excess.length, pins: excess.map((group) => group.pins[0]), overflow: true,
   }];
+}
+
+export function hasPinFilter(node: CanvasNode) {
+  return node.kind === 'ip' && node.busGroups.reduce((count, group) => count + group.pins.length, 0) >= 10;
+}
+
+export function pinWindow(node: CanvasNode, open: OpenGroups) {
+  const filter = node.pinFilter ?? defaultPinFilter;
+  const query = filter.query.trim().toLowerCase();
+  const pinMatches = (pin: PinPort) => pin.portName.toLowerCase().includes(query) && (
+    filter.mode === 'all' ||
+    (filter.mode === 'input' && pin.direction === 'INPUT') ||
+    (filter.mode === 'output' && pin.direction === 'OUTPUT') ||
+    (filter.mode === 'unconnected' && !pin.connected && !pinStub(pin)) ||
+    (filter.mode === 'issues' && (pin.hasError || pin.hasWarning || pin.stale))
+  );
+  const visibleGroups = node.busGroups.filter((group) => isIndividualGroup(group) || open.has(groupKey(node, group)));
+  const pins = visibleGroups.flatMap((group) => group.pins.filter(pinMatches));
+  const lastPage = Math.max(0, Math.ceil(pins.length / PIN_PAGE_SIZE) - 1);
+  const page = Math.min(filter.page, lastPage);
+  return { page, lastPage, pins, visible: new Set(pins.slice(page * PIN_PAGE_SIZE, (page + 1) * PIN_PAGE_SIZE)
+    .map((pin) => pin.endpoint)) };
 }
 
 export function pinSide(node: CanvasNode, group: BusGroup, pin: PinPort) {
@@ -63,8 +89,17 @@ export function sockets(node: CanvasNode, group: BusGroup) {
 export function nodeGeometry(node: CanvasNode, open: OpenGroups) {
   const ports: { id: string; side: BusGroup['side']; y: number }[] = [];
   const stubClearance = { left: 0, right: 0 };
+  if (node.kind === 'concat') {
+    return { ...CONCAT_SIZE, stubClearance, ports: [
+      { id: 'in', side: 'left' as const, y: CONCAT_SIZE.height / 2 },
+      { id: 'out', side: 'right' as const, y: CONCAT_SIZE.height / 2 },
+    ] };
+  }
   const isIp = node.kind === 'ip';
   let y = isIp ? HEADER_HEIGHT : BOUNDARY_HEADER_HEIGHT;
+  const filtered = hasPinFilter(node) ? pinWindow(node, open).visible : undefined;
+  if (filtered) y += PIN_FILTER_HEIGHT;
+  const hidden: [BusGroup, PinPort][] = [];
   const addPin = (group: BusGroup, pin: PinPort) => {
     const side = pinSide(node, group, pin);
     ports.push({ id: pin.endpoint, side, y: y + PIN_HEIGHT / 2 });
@@ -74,7 +109,9 @@ export function nodeGeometry(node: CanvasNode, open: OpenGroups) {
   };
   for (const group of layoutGroups(node)) {
     if (isIndividualGroup(group)) {
-      addPin(group, group.pins[0]);
+      const [pin] = group.pins;
+      if (!filtered || filtered.has(pin.endpoint)) addPin(group, pin);
+      else hidden.push([group, pin]);
       continue;
     }
     const expanded = open.has(groupKey(node, group));
@@ -84,9 +121,16 @@ export function nodeGeometry(node: CanvasNode, open: OpenGroups) {
       // Collapsed overflow pins share a row while retaining their individual wire IDs.
       ports.push(...group.pins.map((pin) => ({ id: pin.endpoint, side: pinSide(node, group, pin), y: y + GROUP_HEIGHT / 2 })));
     }
+    if (expanded && filtered) for (const pin of group.pins) {
+      if (!filtered.has(pin.endpoint)) ports.push({ id: pin.endpoint, side: pinSide(node, group, pin), y: y + GROUP_HEIGHT / 2 });
+    }
     y += GROUP_HEIGHT;
     if (!expanded) continue;
-    for (const pin of group.pins) addPin(group, pin);
+    for (const pin of group.pins) if (!filtered || filtered.has(pin.endpoint)) addPin(group, pin);
+  }
+  if (hidden.length) {
+    for (const [group, pin] of hidden) ports.push({ id: pin.endpoint, side: pinSide(node, group, pin), y: y + GROUP_HEIGHT / 2 });
+    y += GROUP_HEIGHT;
   }
   return { width: isIp ? CARD_WIDTH : BOUNDARY_WIDTH, height: y + CARD_BOTTOM, ports, stubClearance };
 }

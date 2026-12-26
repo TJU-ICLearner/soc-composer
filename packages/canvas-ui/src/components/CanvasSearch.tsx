@@ -1,5 +1,6 @@
 import { useEffect, useId, useMemo, useState, type KeyboardEvent } from 'react';
 import { strings } from '../i18n';
+import { structuredMembers } from '../graph';
 import type { CanvasEdge, CanvasNode, Language } from '../types';
 
 interface Props {
@@ -8,14 +9,14 @@ interface Props {
   nodes: CanvasNode[];
   edges: CanvasEdge[];
   onSelectNode: (nodeId: string, pinEndpoint?: string) => void;
-  onSelectEdge: (edgeId: string) => void;
+  onSelectEdge: (edgeId: string, connId?: string) => void;
   onClose: () => void;
 }
 
 type Match = { id: string; label: string; detail: string } & (
   { category: 'IP'; nodeId: string; title: string; module: string } |
   { category: 'PIN' | 'TOP'; nodeId: string; endpoint: string } |
-  { category: 'NET'; edgeId: string }
+  { category: 'NET'; edgeId: string; connId?: string }
 );
 
 function indexCanvas(nodes: CanvasNode[], edges: CanvasEdge[]): Match[] {
@@ -37,9 +38,14 @@ function indexCanvas(nodes: CanvasNode[], edges: CanvasEdge[]): Match[] {
     }
   }
   for (const edge of edges) {
+    if (edge.concatTarget) continue;
     const label = (edge.isBus ? edge.label : edge.netName) || edge.label || edge.id;
     entries.push({ id: `net:${edge.id}`, category: 'NET', edgeId: edge.id, label,
       detail: [edge.netName, edge.label].find((value) => value && value !== label) ?? '' });
+    if (edge.isBus) for (const member of structuredMembers(edge)) {
+      entries.push({ id: `net:${edge.id}/${member.connId}`, category: 'NET', edgeId: edge.id, connId: member.connId,
+        label: member.netName, detail: `${member.sourceEndpoint} → ${member.targetEndpoint}` });
+    }
   }
   return entries;
 }
@@ -84,7 +90,7 @@ function SearchDialog({ language, nodes, edges, onSelectNode, onSelectEdge, onCl
   }, [activeId]);
 
   function select(match: Match) {
-    if (match.category === 'NET') onSelectEdge(match.edgeId);
+    if (match.category === 'NET') match.connId ? onSelectEdge(match.edgeId, match.connId) : onSelectEdge(match.edgeId);
     else if (match.category === 'IP') onSelectNode(match.nodeId);
     else onSelectNode(match.nodeId, match.endpoint);
     onClose();

@@ -3,7 +3,8 @@ const { chmod, mkdir, mkdtemp, rm, writeFile } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 const { test } = require("node:test");
-const { RpcClient, RpcError, resolvePython } = require("../out/rpcClient");
+const { backendCandidates, configuredBackend } = require("../out/backendResolver");
+const { RpcClient, RpcError } = require("../out/rpcClient");
 
 const responder = String.raw`
   const readline = require("node:readline");
@@ -83,42 +84,104 @@ test("rejects requests on child exit and on disposal", async (t) => {
   await assert.rejects(rpc.request("ping"), /disposed/);
 });
 
-test("resolves a configured path without shell parsing and falls back to python3", async () => {
-  const root = join(__dirname, "..");
-  assert.deepEqual(await resolvePython(root, "env with spaces/bin/python"), {
-    executable: join(root, "env with spaces/bin/python"), args: [],
-  });
-  assert.deepEqual(await resolvePython(tmpdir(), "", { PATH: "" }), { executable: "python3", args: [] });
-});
-
-test("searches four parents from both the project and the workspace, before PATH tools", async (t) => {
+test("resolves a configured path without shell parsing and enumerates candidates in priority order", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "soc-composer-python-"));
   t.after(() => rm(root, { recursive: true, force: true }));
+  assert.deepEqual(configuredBackend("env with spaces/bin/python", root), {
+    executable: join(root, "env with spaces/bin/python"), args: ["-m", "rtl_studio.server.rpc_server"],
+  });
+  assert.deepEqual(configuredBackend("python3", root), {
+    executable: "python3", args: ["-m", "rtl_studio.server.rpc_server"],
+  });
+
   const windows = process.platform === "win32";
-  const makeExecutable = async (directory, name) => {
+  const makeExecutable = async (directory, name, body = "") => {
     await mkdir(directory, { recursive: true });
     const executable = join(directory, name);
-    await writeFile(executable, "");
+    await writeFile(executable, body);
     await chmod(executable, 0o755);
     return executable;
   };
-  const projectRoot = join(root, "project");
-  const project = join(projectRoot, "a", "b", "c", "d");
-  const workspaceRoot = join(root, "workspace");
-  const workspace = join(workspaceRoot, "a", "b", "c", "d");
+  const repoRoot = join(root, "repo");
+  const runtimeDir = join(repoRoot, "a", "b", "c", "d");
   const venvBin = windows ? "Scripts" : "bin";
-  const python = windows ? "python.exe" : "python";
-  const projectPython = await makeExecutable(join(projectRoot, ".venv", venvBin), python);
-  const workspacePython = await makeExecutable(join(workspaceRoot, ".venv", venvBin), python);
+  const venvPython = await makeExecutable(join(repoRoot, ".venv", venvBin), windows ? "python.exe" : "python");
   const bin = join(root, "bin");
   const cli = await makeExecutable(bin, windows ? "rtl-studio.exe" : "rtl-studio");
-  const uv = await makeExecutable(bin, windows ? "uv.exe" : "uv");
-  const env = { PATH: bin };
-  assert.equal((await resolvePython(workspace, "my-python", env, project)).executable, "my-python");
-  assert.equal((await resolvePython(workspace, "", env, project)).executable, projectPython);
-  assert.equal((await resolvePython(workspace, "", env, join(project, "too-deep"))).executable, workspacePython);
-  assert.deepEqual(await resolvePython(join(workspace, "too-deep"), "", env, join(project, "too-deep")),
-    { executable: cli, args: ["serve-rpc"] });
-  await rm(cli);
-  assert.deepEqual(await resolvePython(root, "", env), { executable: uv, args: ["run", "python"] });
+  const py3 = await makeExecutable(bin, windows ? "python3.exe" : "python3");
+  const py312 = await makeExecutable(bin, windows ? "python3.12.exe" : "python3.12");
+
+  const collected = [];
+  for await (const candidate of backendCandidates(runtimeDir, { PATH: bin })) collected.push(candidate);
+  assert.deepEqual(collected, [
+    { executable: venvPython, args: ["-m", "rtl_studio.server.rpc_server"] },
+    { executable: cli, args: ["serve-rpc"] },
+    { executable: py3, args: ["-m", "rtl_studio.server.rpc_server"] },
+    { executable: py312, args: ["-m", "rtl_studio.server.rpc_server"] },
+  ]);
+
+  const empty = [];
+  for await (const candidate of backendCandidates(join(runtimeDir, "too-deep"), { PATH: "" })) empty.push(candidate);
+  assert.deepEqual(empty, []);
+});
+
+test("capability handshake skips broken Python candidates, falls back to legacy ping, and enforces readOnlyScan", async (t) => {
+  if (process.platform === "win32") return;
+  const root = await mkdtemp(join(tmpdir(), "soc-composer-handshake-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const bin = join(root, "bin");
+  await mkdir(bin, { recursive: true });
+
+  const makeScript = async (name, jsBody) => {
+    const file = join(bin, name);
+    await writeFile(file, `#!/bin/sh\nexec "${process.execPath}" -e '${jsBody}' -- "$@"\n`);
+    await chmod(file, 0o755);
+    return file;
+  };
+
+  // First candidate (rtl-studio) fails to import / exits non-zero
+  await makeScript("rtl-studio", `process.stderr.write("No module named rtl_studio\\n"); process.exit(1);`);
+  // Second candidate (python3) is a legacy backend (no backend.capabilities, only ping)
+  const legacyPy = await makeScript("python3", [
+    `const rl = require("node:readline").createInterface({ input: process.stdin });`,
+    `rl.on("line", (line) => {`,
+    `  const req = JSON.parse(line);`,
+    `  if (req.method === "backend.capabilities") process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, error: { code: -32601, message: "Method not found" } }) + "\\n");`,
+    `  else if (req.method === "ping") process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { ok: true, version: "2.0.1", pyslang: "12.2.0" } }) + "\\n");`,
+    `});`,
+  ].join(" "));
+  // Third candidate (python3.12) is a v2.1 backend supporting capabilities + scanProgress + env verification
+  const v21Py = await makeScript("python3.12", [
+    `const rl = require("node:readline").createInterface({ input: process.stdin });`,
+    `rl.on("line", (line) => {`,
+    `  const req = JSON.parse(line);`,
+    `  if (req.method === "backend.capabilities") process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { api: 1, canvas: 2, pyslang: "12.2.0", backendVersion: "2.1.0", methods: ["project.load", "workspace.inspectTargets", "project.openSmart"] } }) + "\\n");`,
+    `  else if (req.method === "workspace.inspectTargets") {`,
+    `    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", method: "workspace.scanProgress", params: { scanId: req.params.scanId, phase: "walk", done: 3, total: 5 } }) + "\\n");`,
+    `    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { scanId: req.params.scanId, envClean: !process.env.PYTHONPATH && process.env.PYTHONSAFEPATH === "1" } }) + "\\n");`,
+    `  }`,
+    `});`,
+  ].join(" "));
+
+  // Without requireMethods, skips broken rtl-studio and accepts legacy python3 via ping fallback
+  const legacyClient = new RpcClient({ cwd: root, env: { PATH: bin, PYTHONPATH: "/evil/path" } });
+  t.after(() => legacyClient.dispose());
+  await legacyClient.connect();
+  assert.equal(legacyClient.verifiedLaunch.executable, legacyPy);
+
+  // With requireMethods for Smart Open, skips broken rtl-studio AND legacy python3, accepts python3.12
+  const progressEvents = [];
+  const scanClient = new RpcClient({
+    cwd: root,
+    env: { PATH: bin, PYTHONPATH: "/evil/path" },
+    requireMethods: ["workspace.inspectTargets", "project.openSmart"],
+    readOnlyScan: true,
+    onScanProgress: (event) => progressEvents.push(event),
+  });
+  t.after(() => scanClient.dispose());
+  await assert.rejects(scanClient.request("project.load", { filePath: "x" }), /reserved for read-only Smart Open/);
+  const scanRes = await scanClient.request("workspace.inspectTargets", { scanId: "s1", targets: [], limits: { files: 10, bytes: 100, depth: 4 } });
+  assert.equal(scanClient.verifiedLaunch.executable, v21Py);
+  assert.equal(scanRes.envClean, true);
+  assert.deepEqual(progressEvents, [{ scanId: "s1", phase: "walk", done: 3, total: 5 }]);
 });

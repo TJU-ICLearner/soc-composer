@@ -101,6 +101,8 @@ class ParameterInfo(_Serializable):
     value_int: int | None = None
     source_line: int = 0
     has_default: bool = True
+    overridable: bool = True
+    declaration: str = ""
 
 
 class _PortRange:
@@ -153,6 +155,10 @@ class ModuleDefinition(_Serializable):
 
     def __post_init__(self):
         self.parse_status = _known_enum(ModuleParseStatus, self.parse_status)
+
+    def unknown_parameter_overrides(self, overrides) -> list[str]:
+        allowed = {parameter.name for parameter in self.parameters if parameter.overridable}
+        return sorted(overrides.keys() - allowed)
 
     @classmethod
     def from_dict(cls, data: dict) -> Self:

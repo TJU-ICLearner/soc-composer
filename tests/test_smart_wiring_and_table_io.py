@@ -40,20 +40,23 @@ def pairs(plan):
 
 def test_exact_name_match_unique_ambiguous_and_occupied():
     project = Project()
-    instance(project, "u_driver", outputs=[("payload", 8), ("shared", 1), ("busy", 1), ("tied", 1)])
+    instance(project, "u_driver", outputs=[("unique_data", 8), ("payload", 8), ("shared", 1), ("busy", 1), ("tied", 1)])
     instance(project, "u_duplicate", outputs=[("payload", 4), ("shared", 1)])
-    instance(project, "u_sink", inputs=[("payload", 8), ("shared", 1), ("busy", 1), ("tied", 1), ("ctrl", 1)])
+    instance(project, "u_sink", inputs=[
+        ("unique_data", 8), ("payload", 8), ("shared", 1), ("busy", 1), ("tied", 1), ("ctrl", 1),
+    ])
     project.add_top_port("hold", "INPUT")
     project.add_top_port("ctrl", "INPUT")
     original = project.connection_engine.connect("TOP:hold", "u_sink.busy")
     project.connection_engine.set_tie_off("u_sink.tied", "1'b1")
 
     plan = plan_exact_name_match(project)
-    assert pairs(plan) == {("u_driver.payload", "u_sink.payload"), ("TOP:ctrl", "u_sink.ctrl")}
+    assert pairs(plan) == {("u_driver.unique_data", "u_sink.unique_data"), ("TOP:ctrl", "u_sink.ctrl")}
     assert plan.valid_count == 2
-    assert plan.skipped_count == 3
+    assert plan.skipped_count == 4
     conflicts = {item.destination: item for item in plan.skipped}
     assert conflicts["u_sink.shared"].reason == "Ambiguous multiple drivers"
+    assert conflicts["u_sink.payload"].reason == "Ambiguous multiple drivers"
     assert all(not item.valid and item.conflict_reason for item in conflicts.values())
     assert len(project.connections) == 1
     assert apply_wiring_plan(project, plan) == (2, [])
@@ -84,7 +87,14 @@ def test_clock_reset_broadcast_expands_fanout_and_undoes_once():
     project.add_top_port("clk_in", "INPUT")
     project.add_top_port("arst_n", "INPUT")
 
-    plan = plan_clock_reset_broadcast(project)
+    # Competing generators and cross-domain sinks must not be auto-wired without an explicit choice.
+    auto = plan_clock_reset_broadcast(project)
+    assert not (pairs(auto) & {
+        ("u_clock.clk_out", "u_apb.pclk"), ("u_clock.clk_out", "u_fifo.clk"),
+        ("u_reset.srst_n", "u_apb.presetn"), ("u_reset.srst_n", "u_fifo.rst_n"),
+    })
+
+    plan = plan_clock_reset_broadcast(project, clock_source="u_clock.clk_out", reset_source="u_reset.srst_n")
     assert pairs(plan) == {
         ("u_clock.clk_out", "u_apb.pclk"), ("u_clock.clk_out", "u_fifo.clk"),
         ("u_reset.srst_n", "u_apb.presetn"), ("u_reset.srst_n", "u_fifo.rst_n"),

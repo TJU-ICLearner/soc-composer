@@ -5,22 +5,36 @@ import { groupKey, isIndividualGroup, layoutGroups, pinSide, sockets } from '../
 import type { BusGroup, CanvasNode, CanvasNodeData, PinPort } from '../types';
 import { NodeSocket, pinRange } from './NodeSocket';
 
-type BoundaryKind = Exclude<CanvasNode['kind'], 'ip'>;
+type BoundaryKind = Exclude<CanvasNode['kind'], 'ip' | 'concat'>;
 
 export type BoundaryFlowNode = Node<CanvasNodeData & {
   card: CanvasNode & { kind: BoundaryKind };
-  onRename: (oldName: string, newName: string) => void;
-  onRemove: (portName: string) => void;
+  awaitResult?: boolean;
+  onRename: (oldName: string, newName: string, onResult?: (error?: string) => void) => void;
+  onRemove: (portName: string, onResult?: (error?: string) => void) => void;
 }, 'boundaryPort'>;
 
 const markers = { top_inputs: '▶', top_outputs: '◀', top_inouts: '◆' };
 
 function BoundaryPin({ pin, group, data }: { pin: PinPort; group: BusGroup; data: BoundaryFlowNode['data'] }) {
   const [draft, setDraft] = useState<string>();
+  const [removing, setRemoving] = useState(false);
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string>();
   const copy = strings(data.language);
   const rename = copy.renamePort(pin.portName);
   const remove = copy.removePort(pin.portName);
   const range = pinRange(pin);
+  const confirm = data.language === 'zh' ? '确认删除' : 'Confirm Remove';
+  function begin(result: (error?: string) => void) {
+    setPending(true);
+    setError(undefined);
+    return (failure?: string) => {
+      setPending(false);
+      setError(failure);
+      if (!failure) result();
+    };
+  }
   return (
     <div className="boundary-row boundary-pin" data-synced={data.synced.has(pin.endpoint)} data-highlighted={data.highlighted?.has(pin.endpoint)}
       data-health={pin.hasError ? 'error' : pin.hasWarning || pin.stale ? 'warning' : undefined}>
@@ -35,11 +49,17 @@ function BoundaryPin({ pin, group, data }: { pin: PinPort; group: BusGroup; data
         <form className="boundary-rename nodrag" onSubmit={(event) => {
           event.preventDefault();
           const name = draft.trim();
-          if (name && name !== pin.portName) data.onRename(pin.portName, name);
+          if (name && name !== pin.portName) {
+            if (data.awaitResult) {
+              if (!pending) data.onRename(pin.portName, name, begin(() => setDraft(undefined)));
+              return;
+            }
+            data.onRename(pin.portName, name);
+          }
           setDraft(undefined);
         }}>
-          <input autoFocus aria-label={rename} value={draft} spellCheck={false} onFocus={(event) => event.target.select()}
-            onBlur={() => setDraft(undefined)} onChange={(event) => setDraft(event.target.value)}
+          <input autoFocus aria-label={rename} value={draft} spellCheck={false} readOnly={pending} onFocus={(event) => event.target.select()}
+            onBlur={data.awaitResult ? undefined : () => setDraft(undefined)} onChange={(event) => setDraft(event.target.value)}
             onKeyDown={(event) => {
               if (event.key === 'Escape') { event.stopPropagation(); setDraft(undefined); }
             }} />
@@ -50,8 +70,14 @@ function BoundaryPin({ pin, group, data }: { pin: PinPort; group: BusGroup; data
         {data.card.kind === 'top_outputs' && !pin.connected && (pin.width ?? 0) > 1 && data.onConcat &&
           <button type="button" className="concat-pin nodrag nopan" title={copy.concat} aria-label={copy.concat}
             onClick={() => data.onConcat?.(pin)}>{'{}'}</button>}
-        <button type="button" className="nodrag" title={remove} aria-label={remove} onClick={() => data.onRemove(pin.portName)}>×</button>
+        <button type="button" className="nodrag" title={remove} aria-label={removing ? confirm : remove} disabled={pending}
+          onClick={() => {
+            if (!data.awaitResult) data.onRemove(pin.portName);
+            else if (removing) data.onRemove(pin.portName, begin(() => setRemoving(false)));
+            else setRemoving(true);
+          }}>{removing ? confirm : '×'}</button>
       </div>}
+      {error && <span className="boundary-error" role="alert">{error}</span>}
       <NodeSocket id={pin.endpoint} side={pinSide(data.card, group, pin)} label={pin.endpoint}
         readOnly={data.readOnly} onTrace={data.onTracePin} />
     </div>

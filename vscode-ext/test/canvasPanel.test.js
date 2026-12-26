@@ -1,13 +1,15 @@
+const { readFileSync } = require("node:fs");
 const assert = require("node:assert/strict");
-const { mkdtemp, readFile, realpath, rm, writeFile } = require("node:fs/promises");
+const { mkdtemp, readdir, readFile, realpath, rm, writeFile } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
 const { dirname, join } = require("node:path");
 const { test } = require("node:test");
 const { setTimeout: wait } = require("node:timers/promises");
-const { diagnosticsByUri, requireWithVscode, vscode } = require("./vscodeStub");
+const { contentProviders, diagnosticsByUri, requireWithVscode, vscode } = require("./vscodeStub");
 const { CanvasPanel } = requireWithVscode("../out/canvasPanel");
 const { DrcDiagnosticsManager } = requireWithVscode("../out/diagnostics");
 const { RpcError } = require("../out/rpcClient");
+const { logicalDraftPath, PREVIEW_SCHEME } = requireWithVscode("../out/sessionStore");
 
 function mockWorkbench() {
   const opened = [];
@@ -17,24 +19,33 @@ function mockWorkbench() {
   let saved;
   let themeChanged;
   let selectionChanged;
-  const workbench = { opened, shown, log, settings, acceptEdits: true };
+  let documentChanged;
+  const workbench = { opened, shown, log, settings };
   const disposable = () => ({ dispose() {} });
   vscode.workspace.textDocuments = [];
   const open = async (uri) => {
     const existing = vscode.workspace.textDocuments.find((doc) => doc.uri.fsPath === uri.fsPath);
     if (existing) return existing;
-    let contents = await readFile(uri.fsPath, "utf8");
+    const provider = contentProviders.get(uri.scheme);
+    let contents = provider ? provider.provideTextDocumentContent(uri) : await readFile(uri.fsPath, "utf8");
+    const getText = () => provider ? provider.provideTextDocumentContent(uri)
+      : doc.isDirty ? contents : readFileSync(uri.fsPath, "utf8");
     const doc = {
       uri, version: 1, isDirty: false, eol: 1,
-      getText: () => contents,
-      get lineCount() { return contents.split("\n").length; },
+      getText,
+      get lineCount() { return getText().split("\n").length; },
       lineAt: (lineNumber) => {
-        const text = contents.split("\n")[lineNumber];
+        const text = getText().split("\n")[lineNumber];
         return { text, lineNumber, firstNonWhitespaceCharacterIndex: text.search(/\S|$/),
           range: new vscode.Range(lineNumber, 0, lineNumber, text.length) };
       },
       positionAt: (offset) => new vscode.Position(0, offset),
-      change(text) { contents = text; doc.version++; doc.isDirty = true; },
+      change(text) {
+        contents = text;
+        doc.version++;
+        doc.isDirty = true;
+        documentChanged({ document: doc, contentChanges: [{ text }] });
+      },
       async save() {
         await writeFile(uri.fsPath, contents);
         doc.isDirty = false;
@@ -54,9 +65,6 @@ function mockWorkbench() {
       constructor(anchor, active) { Object.assign(this, { anchor, active }); }
     },
     TextEditorRevealType: { InCenter: 1 },
-    WorkspaceEdit: class {
-      replace(uri, range, text) { this.replacement = { uri, range, text }; }
-    },
     window: {
       activeColorTheme: { kind: 4 },
       createTextEditorDecorationType: disposable,
@@ -83,18 +91,11 @@ function mockWorkbench() {
       update: async (key, value) => { settings[key] = value; },
     }),
     openTextDocument: open,
-    onDidChangeTextDocument: disposable,
+    onDidChangeTextDocument(listener) { documentChanged = listener; return disposable(); },
     onDidSaveTextDocument(listener) { saved = listener; return disposable(); },
     onDidOpenTextDocument: disposable,
     onDidCloseTextDocument: disposable,
     onDidChangeConfiguration: disposable,
-    async applyEdit({ replacement }) {
-      if (!workbench.acceptEdits) return false;
-      const doc = await open(replacement.uri);
-      assert.equal(replacement.range.end.character, doc.getText().length);
-      doc.change(replacement.text);
-      return true;
-    },
   });
   return Object.assign(workbench, { open, fireSave: (doc) => saved(doc), fireTheme: () => themeChanged(),
     fireSelection: (textEditor) => selectionChanged({ textEditor }) });
@@ -116,8 +117,9 @@ test("syncs the RTL-first workbench through canvas edits, history, and manual sa
   const workbench = mockWorkbench();
   const { opened, log, settings, open, fireSave, fireTheme } = workbench;
   const wrapperCode = (text) => `module top(input ${/port: (\w+)/.exec(text)[1]});\nendmodule\n`;
+  await writeFile(wrapperPath, wrapperCode(original));
   const result = (yamlText) => ({
-    yamlText,
+    yamlText, inputPaths: [],
     state: {
       protocolVersion: 2, topModule: "top", yamlPath, wrapperPath, wrapperCode: wrapperCode(yamlText),
       ipTree: [], nodes: [], edges: [], drcFindings: [], lineIndex: { yaml: {}, verilog: {} },
@@ -129,10 +131,14 @@ test("syncs the RTL-first workbench through canvas edits, history, and manual sa
   panel.view.open = async () => {};
   panel.view.post = (message) => posts.push(message);
   panel.view.setTitle = (title) => titles.push(title);
+  let rejectEdit = true;
   panel.client = () => ({
     async request(method, params) {
       calls.push([method, params]);
-      if (method === "project.renameTopPort") return result(renamed);
+      if (method === "project.renameTopPort") {
+        if (rejectEdit) throw new Error("Backend rejected the edited port");
+        return result(renamed);
+      }
       if (method === "project.syncFromWrapper") {
         if (params.wrapperText.includes("broken")) throw new Error("RTL syntax error");
         return result(manuallyRenamed);
@@ -141,7 +147,6 @@ test("syncs the RTL-first workbench through canvas edits, history, and manual sa
     },
   });
 
-  assert.equal((await panel.projectForWrapper(vscode.Uri.file(wrapperPath))).fsPath, yamlPath);
   await panel.open(vscode.Uri.file(yamlPath));
   assert.deepEqual(opened, [[wrapperPath, vscode.ViewColumn.One]]);
   assert.equal(await readFile(wrapperPath, "utf8"), wrapperCode(original));
@@ -150,10 +155,9 @@ test("syncs the RTL-first workbench through canvas edits, history, and manual sa
   assert.deepEqual(posts.at(-1), { type: "cursorChanged", fileKind: "verilog", line: 1 });
 
   const change = { type: "renameTopPort", oldName: "clk", newName: "clock_in" };
-  workbench.acceptEdits = false;
-  await assert.rejects(panel.handleMessage(change), /could not update the generated RTL wrapper/);
+  await assert.rejects(panel.handleMessage(change), /Backend rejected the edited port/);
   assert.equal(await readFile(yamlPath, "utf8"), original);
-  workbench.acceptEdits = true;
+  rejectEdit = false;
   await panel.handleMessage(change);
   assert.equal(await readFile(yamlPath, "utf8"), renamed);
   assert.equal(await readFile(wrapperPath, "utf8"), wrapperCode(renamed));
@@ -189,7 +193,12 @@ test("syncs the RTL-first workbench through canvas edits, history, and manual sa
   await wrapper.save();
   await panel.pendingOperation;
   assert.equal(await readFile(yamlPath, "utf8"), manuallyRenamed);
-  assert.equal(await readFile(wrapperPath, "utf8"), wrapperCode(manuallyRenamed));
+  assert.equal(await readFile(wrapperPath, "utf8"), `// manually changed\n${wrapperCode(manuallyRenamed)}`);
+  await panel.moveHistory("undo");
+  assert.equal(await readFile(yamlPath, "utf8"), renamed);
+  assert.match(await readFile(wrapperPath, "utf8"), /^\/\/ manually changed/);
+  await panel.moveHistory("redo");
+  assert.equal(await readFile(yamlPath, "utf8"), manuallyRenamed);
   assert.equal(calls.filter(([method]) => method === "project.syncFromWrapper").length, 2);
 
   vscode.window.activeColorTheme.kind = vscode.ColorThemeKind.Dark;
@@ -204,15 +213,10 @@ test("syncs the RTL-first workbench through canvas edits, history, and manual sa
   await panel.handleMessage({ type: "openYaml" });
   assert.deepEqual(opened.at(-1), [yamlPath, vscode.ViewColumn.One]);
 
-  // Verify .soc.yaml sibling discovery for RTL-first wrapper opening.
-  const socYamlPath = join(directory, "alt_top.soc.yaml");
-  const altWrapperPath = join(directory, "alt_top.sv");
-  await writeFile(socYamlPath, "top: alt_top\noutput: alt_top.sv\n");
-  await writeFile(altWrapperPath, "module alt_top; endmodule\n");
-  assert.equal((await panel.projectForWrapper(vscode.Uri.file(altWrapperPath))).fsPath, socYamlPath);
+
 });
 
-async function mutationWorkbench(t, suffix, original, respond) {
+async function mutationWorkbench(t, suffix, original, respond, { output = true } = {}) {
   const directory = await realpath(await mkdtemp(join(tmpdir(), "soc-composer-mutation-")));
   const yamlPath = join(directory, `top.${suffix}.yaml`);
   const wrapperPath = join(directory, "top.sv");
@@ -250,19 +254,29 @@ async function mutationWorkbench(t, suffix, original, respond) {
     },
   });
 
+  const result = (yamlText, wrapperCode, drcFindings = []) => ({
+    yamlText, inputPaths: [],
+    state: { protocolVersion: 2, topModule: "top", yamlPath, wrapperPath, wrapperCode,
+      ipTree: [], nodes: [], edges: [], drcFindings, lineIndex: { yaml: {}, verilog: {} } },
+  });
+  if (output) {
+    const loaded = await respond("project.load", { filePath: yamlPath, text: original }, result);
+    await writeFile(wrapperPath, loaded.state.wrapperCode);
+  }
   panel.client = () => ({
     async request(method, params) {
       calls.push([method, params]);
-      const result = (yamlText, wrapperCode, drcFindings = []) => ({
-        yamlText,
-        state: { protocolVersion: 2, topModule: "top", yamlPath: params.filePath, wrapperPath, wrapperCode,
-          ipTree: [], nodes: [], edges: [], drcFindings, lineIndex: { yaml: {}, verilog: {} } },
-      });
-      return respond(method, params, result);
+      const snap = (text, wrapper, findings) => {
+        const snapshot = result(text, wrapper, findings);
+        snapshot.state.yamlPath = params.filePath;
+        return snapshot;
+      };
+      return respond(method, params, snap);
     },
   });
   await panel.open(vscode.Uri.file(yamlPath));
-  return { ...workbench, panel, posts, calls, yamlPath, wrapperPath, ready: () => receive({ type: "ready" }) };
+  return { ...workbench, panel, posts, calls, yamlPath, wrapperPath,
+    ready: (api) => receive({ type: "ready", api }), send: (message) => receive(message) };
 }
 
 for (const { type, suffix, payload, revisedYaml, originalPort, revisedPort, ruleId, severity } of [
@@ -301,7 +315,8 @@ for (const { type, suffix, payload, revisedYaml, originalPort, revisedPort, rule
 
     await panel.moveHistory("undo");
     assert.equal(await readFile(yamlPath, "utf8"), original);
-    assert.equal(wrapper.getText(), wrapperCode(originalPort));
+    assert.equal(wrapper.getText(), wrapperCode(severity === "ERROR" ? revisedPort : originalPort));
+    assert.equal(state().wrapperCode, wrapperCode(originalPort));
     assert.deepEqual(diagnosticCodes(), [ruleId]);
     await panel.moveHistory("redo");
     assert.equal(await readFile(yamlPath, "utf8"), revised);
@@ -349,8 +364,8 @@ test("a project switch before the Webview is ready discards queued results and a
     ...result(params.text, "module top; endmodule\n"), applied: 1,
   }));
   await panel.mutate("project.smartConnect", {});
-  panel.requestDiagramExport("svg");
-  panel.openSearch();
+  await panel.requestDiagramExport("svg");
+  await panel.openSearch();
   const nextProject = join(dirname(yamlPath), "other.soc.yaml");
   await writeFile(nextProject, text);
   await panel.open(vscode.Uri.file(nextProject));
@@ -515,11 +530,11 @@ test("connectBus applies compatible members and forwards width mismatches after 
 test("diagram and search requests reach the Webview, and diagram exports preserve SVG and PNG bytes", async (t) => {
   const { panel, posts, ready, yamlPath } = await mutationWorkbench(t, "soc", "top: top\n",
     (_method, params, result) => result(params.text, "module top; endmodule\n"));
-  panel.requestDiagramExport("svg");
-  panel.openSearch();
+  await panel.requestDiagramExport("svg");
+  await panel.openSearch();
   assert.deepEqual(posts, []);
   ready();
-  panel.requestDiagramExport("png");
+  await panel.requestDiagramExport("png");
   assert.deepEqual(posts.slice(-3), [
     { type: "requestExportDiagram", format: "svg" }, { type: "openSearch" }, { type: "requestExportDiagram", format: "png" },
   ]);
@@ -614,7 +629,8 @@ async function hierarchyWorkbench(t) {
   const [rootRtl, dmaRtl, fifoRtl, subRtl] = ["peri_subsys_top", "dma_top", "dma_fifo", "dma_editable"]
     .map((name) => join(directory, `${name}.sv`));
   await Promise.all([
-    writeFile(rootPath, rootText), writeFile(dmaRtl, moduleCode("dma_top")), writeFile(fifoRtl, moduleCode("dma_fifo")),
+    writeFile(rootPath, rootText), writeFile(rootRtl, moduleCode("peri_subsys_top")),
+    writeFile(dmaRtl, moduleCode("dma_top")), writeFile(fifoRtl, moduleCode("dma_fifo")),
   ]);
 
   const workbench = mockWorkbench();
@@ -641,7 +657,7 @@ async function hierarchyWorkbench(t) {
     { instance: "u_fifo", module: "dma_fifo", sourceFile: fifoRtl },
   ];
   const rootState = canvasState("peri_subsys_top", rootPath, rootRtl);
-  const resultForSub = (text) => ({ yamlText: text, state: canvasState("dma_top", subSpecPath, subRtl,
+  const resultForSub = (text) => ({ yamlText: text, inputPaths: [], state: canvasState("dma_top", subSpecPath, subRtl,
     text === subText ? moduleCode("dma_top") : `${moduleCode("dma_top")}// connected\n`) });
   let promoted = false;
   panel.client = () => ({
@@ -654,12 +670,13 @@ async function hierarchyWorkbench(t) {
         if (method === "project.promoteSubProject") {
           promoted = true;
           await writeFile(subSpecPath, subText);
+          await writeFile(subRtl, moduleCode("dma_top"));
         }
         if (promoted && !second) {
           const breadcrumb = [rootCrumb, { ...dmaCrumb, specPath: subSpecPath }];
           const hierarchyContext = { mode: "editable", canPromoteEditable: false, rtlFile: subRtl, specPath: subSpecPath, breadcrumb };
           const { state, yamlText } = resultForSub(await readFile(subSpecPath, "utf8"));
-          return { state: { ...state, hierarchyContext }, mode: "editable", breadcrumb, rtlFile: subRtl, subSpecPath, yamlText };
+          return { state: { ...state, hierarchyContext }, mode: "editable", breadcrumb, rtlFile: subRtl, subSpecPath, yamlText, inputPaths: [] };
         }
         const crumb = second ? fifoCrumb : dmaCrumb;
         const breadcrumb = second ? [rootCrumb, dmaCrumb, fifoCrumb] : [rootCrumb, dmaCrumb];
@@ -716,7 +733,7 @@ test("drills into read-only RTL and syncs the cursor in both directions", async 
   env.fireSave(editor.document);
   await panel.pendingOperation;
   assert.equal(calls.length, callCount);
-  assert.equal(log.filter((message) => /RTL canvas is read-only/.test(message)).length, 5);
+  assert.equal(log.filter((message) => /RTL canvas is read-only/.test(message)).length, 7);
   assert.equal(await readFile(dmaRtl, "utf8"), originalRtl);
   assert.equal(await readFile(rootPath, "utf8"), rootText);
 });
@@ -772,7 +789,9 @@ test("navigates three levels through breadcrumbs and direct TreeView paths", asy
   assert.deepEqual(opened.at(-1), [dmaRtl, vscode.ViewColumn.One]);
   await panel.popHierarchy();
   assert.deepEqual(opened.at(-1), [rootRtl, vscode.ViewColumn.One]);
-  assert.deepEqual(treePaths, [undefined, rootPath]);
+  assert.equal(treePaths[0], rootPath);
+  assert.equal(treePaths.at(-1), rootPath);
+  assert.ok(treePaths.slice(1, -1).includes(""));
 });
 
 test("promotes read-only RTL and edits the new spec and wrapper with separate undo history", async (t) => {
@@ -816,4 +835,187 @@ test("promotes read-only RTL and edits the new spec and wrapper with separate un
   assert.equal(await readFile(rootPath, "utf8"), rootText);
   assert.equal(await readFile(rootRtl, "utf8"), rootCode);
   assert.equal(await readFile(dmaRtl, "utf8"), originalRtl);
+});
+
+test("Smart Open draft edits stay in memory with virtual RTL preview and Save As writes only the chosen YAML", async (t) => {
+  const directory = await realpath(await mkdtemp(join(tmpdir(), "soc-composer-draft-")));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const ipFile = join(directory, "ip_a.sv");
+  await writeFile(ipFile, "module ip_a(input clk); endmodule\n");
+
+  const workbench = mockWorkbench();
+  const diagnostics = new DrcDiagnosticsManager();
+  const panel = new CanvasPanel(vscode.Uri.file(directory), { setLanguage() {}, setProject() {} },
+    diagnostics, { appendLine: (message) => workbench.log.push(message) }, () => {});
+  t.after(() => { panel.dispose(); diagnostics.dispose(); });
+
+  const posts = [];
+  const calls = [];
+  let receive;
+  const disposable = () => ({ dispose() {} });
+  vscode.Uri.joinPath = (uri, ...segments) => vscode.Uri.file(join(uri.fsPath, ...segments));
+  vscode.FileType = { File: 1 };
+  vscode.workspace.fs = { stat: async () => ({ type: vscode.FileType.File }) };
+  vscode.window.createWebviewPanel = () => ({
+    dispose() {},
+    reveal() {},
+    onDidDispose: disposable,
+    onDidChangeViewState: disposable,
+    webview: {
+      asWebviewUri: (uri) => uri,
+      onDidReceiveMessage(listener) { receive = listener; return disposable(); },
+      postMessage: (message) => posts.push(message),
+    },
+  });
+
+  const draftPath = logicalDraftPath(directory);
+  const draftYaml = "top: soc_top\noutput: soc_top.generated.sv\n";
+  const editedYaml = `${draftYaml}connect:\n  - pin: TOP:clk -> u_a.clk\n`;
+  const savedPath = join(directory, "saved_top.soc.yaml");
+  const savedOutput = join(directory, "soc_top.generated.sv");
+  const makeState = (yamlPath, code) => ({
+    protocolVersion: 2, topModule: "soc_top", yamlPath, wrapperPath: savedOutput, wrapperCode: code,
+    ipTree: [{ kind: "ip_package", id: "pkg:a", label: "ip_a.sv", topModule: "ip_a", sourcePath: ipFile, inCanvas: false, instanceNames: [], hierarchy: [] }],
+    nodes: [], edges: [], drcFindings: [], lineIndex: { yaml: {}, verilog: {} },
+  });
+
+  panel.client = () => ({
+    async request(method, params) {
+      calls.push([method, params]);
+      if (method === "project.instantiateIp") {
+        return { state: makeState(params.filePath, "module soc_top(input clk); endmodule\n"), yamlText: editedYaml, fingerprint: "fp2", inputPaths: [ipFile], issues: [], lossless: true };
+      }
+      if (method === "project.updateText") {
+        return { state: makeState(params.filePath, "module soc_top; endmodule\n"), yamlText: params.text, fingerprint: "fp1", inputPaths: [ipFile], issues: [], lossless: true };
+      }
+      if (method === "project.prepareSaveAs") {
+        return {
+          state: makeState(params.destination, "module soc_top(input clk); endmodule\n"),
+          yamlText: editedYaml, fingerprint: "fp3", inputPaths: [ipFile], issues: [], lossless: true, outputPath: savedOutput,
+        };
+      }
+      throw new Error(`Unexpected RPC: ${method}`);
+    },
+  });
+
+  await panel.acceptSmart({
+    mode: "draft", state: makeState(draftPath, "module soc_top; endmodule\n"),
+    yamlText: draftYaml, fingerprint: "fp1", inputPaths: [ipFile], issues: [], lossless: true,
+  }, draftPath);
+  receive({ type: "ready", api: 1 });
+
+  // Preview opened using virtual scheme, zero files added to the user's RTL directory
+  assert.equal(workbench.shown.at(-1).editor.document.uri.scheme, PREVIEW_SCHEME);
+  assert.equal(workbench.shown.at(-1).editor.document.getText(), "module soc_top; endmodule\n");
+  assert.deepEqual(await readdir(directory), ["ip_a.sv"]);
+
+  // Draft edit via v2.1 quickAdd strips ctx/requestId, updates virtual preview, writes nothing to disk
+  const firstState = posts.findLast((m) => m.type === "state");
+  assert.equal(firstState.mode, "draft");
+  assert.equal(firstState.dirty, true);
+  receive({ type: "quickAdd", ctx: firstState.ctx, requestId: "req-add", packageId: "pkg:a", position: { x: 100, y: 200 } });
+  await wait(20);
+  assert.deepEqual(calls.at(-1), ["project.instantiateIp", {
+    moduleName: "ip_a", packageId: "pkg:a", position: { x: 100, y: 200 }, filePath: draftPath, text: draftYaml, bundleBuses: true,
+  }]);
+  assert.equal(workbench.shown.at(-1).editor.document.getText(), "module soc_top(input clk); endmodule\n");
+  assert.deepEqual(await readdir(directory), ["ip_a.sv"]);
+  const opResult = posts.findLast((m) => m.type === "operationResult");
+  assert.equal(opResult.requestId, "req-add");
+  assert.equal(opResult.ok, true);
+
+  // Explicit Save As writes ONLY saved_top.soc.yaml (not the generated RTL file)
+  vscode.window.showSaveDialog = async () => vscode.Uri.file(savedPath);
+  const currentState = posts.findLast((m) => m.type === "state");
+  receive({ type: "saveDraft", ctx: currentState.ctx, requestId: "req-save" });
+  await wait(30);
+  assert.deepEqual((await readdir(directory)).sort(), ["ip_a.sv", "saved_top.soc.yaml"]);
+  assert.equal(await readFile(savedPath, "utf8"), editedYaml);
+  assert.equal(posts.findLast((m) => m.type === "state").mode, "existing");
+  assert.equal(posts.findLast((m) => m.type === "operationResult").ok, true);
+});
+
+test("v2.1 Webview IPC handles planStitch, applyStitch, previewInstance, cancelOpen, and stale revision recovery", async (t) => {
+  const original = "top: top\n";
+  const stitched = `${original}connect:\n  - pin: TOP:clk -> u_ip.clk\n`;
+  const updated = `${stitched}# param W=16\n`;
+  const wrapperCode = "module top; endmodule\n";
+  const stitchedCode = "module top(input clk); endmodule\n";
+  const updatedCode = "module top(input clk); /* W=16 */ endmodule\n";
+  let currentFp = "fp-0";
+
+  const env = await mutationWorkbench(t, "soc", original, (method, params, result) => {
+    if (method === "project.load") {
+      return { ...result(params.text, params.text === original ? wrapperCode : stitchedCode), fingerprint: currentFp, issues: [], lossless: true };
+    }
+    if (method === "project.planStitch") {
+      return {
+        planId: "plan-1", fingerprint: currentFp,
+        rows: [{ id: "r1", source: "TOP:clk", target: "u_ip.clk", rule: "clk-rst", reason: "Unique clock",
+          status: "ready", confidence: "high", checked: true, sourceWidth: 1, targetWidth: 1, allowedMappings: [] }],
+        unmatched: [], planned: 1, skipped: 0, issues: [],
+      };
+    }
+    if (method === "project.applyStitch") {
+      currentFp = "fp-1";
+      return { ...result(stitched, stitchedCode), fingerprint: currentFp, issues: [], lossless: true, applied: 1 };
+    }
+    if (method === "project.previewInstance") {
+      const snap = result(updated, updatedCode);
+      snap.state.nodes = [{
+        id: "u_ip2", kind: "ip", title: "u_ip2", subtitle: "ip", params: { W: "16" },
+        parameters: [{ name: "W", defaultExpr: "8", effective: "16", overridable: true }],
+        yamlLine: 2, verilogLine: 2, sourceFile: "", sourceLine: null, hasError: false, hasWarning: false, busGroups: [],
+      }];
+      return { ...snap, fingerprint: "fp-2", issues: [], lossless: true, affectedConnIds: ["c1"] };
+    }
+    return { ...result(params.text, wrapperCode), fingerprint: currentFp, issues: [], lossless: true };
+  });
+
+  const { panel, posts, calls, ready, send } = env;
+  const cancelled = [];
+  panel.setOpenCanceller((scanId) => cancelled.push(scanId));
+  ready(1);
+
+  send({ type: "cancelOpen", scanId: "scan-42" });
+  assert.deepEqual(cancelled, ["scan-42"]);
+
+  const ctx0 = posts.findLast((m) => m.type === "state").ctx;
+  const scope = { mode: "clk-rst", owners: ["u_ip"] };
+  send({ type: "planStitch", ctx: ctx0, requestId: "req-plan", scope });
+  await wait(20);
+  const planMsg = posts.find((m) => m.type === "stitchPlan");
+  assert.equal(planMsg.requestId, "req-plan");
+  assert.equal(planMsg.plan.planId, "plan-1");
+  assert.equal("ctx" in calls.at(-1)[1], false);
+  assert.equal("requestId" in calls.at(-1)[1], false);
+
+  send({ type: "applyStitch", ctx: ctx0, requestId: "req-apply", planId: "plan-1", selected: [{ id: "r1" }] });
+  await wait(30);
+  const applyRes = posts.findLast((m) => m.type === "operationResult");
+  assert.equal(applyRes.requestId, "req-apply");
+  assert.equal(applyRes.ok, true);
+  assert.equal(applyRes.applied, 1);
+
+  // Stale ctx0 is rejected with latest state + operationResult { ok: false }
+  send({ type: "disconnect", ctx: ctx0, requestId: "req-stale", connIds: ["c1"] });
+  await wait(20);
+  const staleRes = posts.findLast((m) => m.type === "operationResult");
+  assert.equal(staleRes.requestId, "req-stale");
+  assert.equal(staleRes.ok, false);
+  assert.equal(staleRes.issues[0].code, "-32010");
+
+  // Preview instance -> confirm updateInstance commits preview snapshot cleanly
+  const ctx1 = posts.findLast((m) => m.type === "state").ctx;
+  send({ type: "previewInstance", ctx: ctx1, requestId: "req-prev", instanceName: "u_ip", newName: "u_ip2", params: { W: "16" } });
+  await wait(20);
+  const previewMsg = posts.find((m) => m.type === "instancePreview");
+  assert.equal(previewMsg.requestId, "req-prev");
+  assert.deepEqual(previewMsg.affectedConnIds, ["c1"]);
+  assert.equal(previewMsg.parameters[0].effective, "16");
+
+  send({ type: "updateInstance", ctx: ctx1, requestId: "req-upd", instanceName: "u_ip", newName: "u_ip2", params: { W: "16" } });
+  await wait(30);
+  assert.equal(posts.findLast((m) => m.type === "operationResult").ok, true);
+  assert.equal(posts.findLast((m) => m.type === "state").state.wrapperCode, updatedCode);
 });

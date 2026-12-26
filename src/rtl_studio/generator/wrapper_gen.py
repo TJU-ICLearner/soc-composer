@@ -10,7 +10,7 @@ from pathlib import Path
 from rtl_studio.checker.drc import DrcChecker, DrcReport
 from rtl_studio.core.models import NetType, PortDirection, WidthMapping, make_inst_ref, make_top_ref, parse_endpoint_ref
 from rtl_studio.core.naming import is_valid_identifier, sanitize_identifier
-from rtl_studio.core.width_mapping import render_mapping_expression
+from rtl_studio.core.width_mapping import render_mapping_expression, validate_literal
 
 
 @dataclass
@@ -68,6 +68,23 @@ def _range(width):
     return f"[{width - 1}:0]"
 
 
+def _packed_bounds(port):
+    match = re.fullmatch(r"\[\s*([+-]?\d+)\s*:\s*([+-]?\d+)\s*\]", port.range)
+    if match is not None:
+        left, right = map(int, match.groups())
+        if abs(left - right) + 1 == port.width:
+            return left, right
+    return (port.width - 1, 0) if port.width and port.width > 0 else (0, 0)
+
+
+def _port_range(port):
+    if port.range and re.fullmatch(r"\[\s*[+-]?\d+\s*:\s*[+-]?\d+\s*\]", port.range):
+        left, right = _packed_bounds(port)
+        if abs(left - right) + 1 == port.width and not (port.width == 1 and left == 0 and right == 0):
+            return f"[{left}:{right}]"
+    return _range(port.width)
+
+
 def _net_order(net):
     suffix = re.search(r"[0-9]+$", net.net_id)
     return (suffix is None, int(suffix[0]) if suffix else 0, net.net_id)
@@ -105,7 +122,7 @@ def _port_lines(ports, language):
             port.direction.lower(),
             "wire" if language == "verilog" or port.direction == PortDirection.INOUT else "logic",
             "signed" if port.signed else "",
-            _range(port.width),
+            _port_range(port),
             port.port_name,
         )
         for port in ports
@@ -118,6 +135,10 @@ def _port_lines(ports, language):
 
 
 def has_intentional_float_waiver(project, instance, port):
+    if project.is_intentionally_floating(make_inst_ref(instance, port)):
+        return True
+    if getattr(project, "_explicit_floating_outputs", False):
+        return False
     waiver = project.waivers.get(f"FLOATING_OUTPUT|{instance}|{port}")
     return waiver is not None and isinstance(waiver.reason, str) and bool(waiver.reason.strip())
 
@@ -134,22 +155,32 @@ class WrapperGenerator:
     @staticmethod
     def generate(project, options=None, drc_report=None, *, allow_blocked_preview=False) -> str:
         options = options if options is not None else GenerationOptions.from_project(project)
-        report = drc_report if drc_report is not None else DrcChecker.run(project)
+        language = _normalize_language(options.language)
+        report = (drc_report if drc_report is not None and language == _normalize_language(project.settings.wrapper_language)
+                  else DrcChecker.run(project, language=language))
         if not report.passed and not (options.force or allow_blocked_preview):
             raise DrcBlockedError(report)
         top = _top_name(project, options.top_module_name)
-        language = _normalize_language(options.language)
         layout = _WrapperLayout(project, language)
         lines = _header(project, options, report, top, language)
         top_ports = sorted(project.top_ports.values(), key=lambda port: port.order)
         declarations = _port_lines(top_ports, language)
+        parameters = []
+        for parameter in project.top_parameters:
+            if not parameter.overridable:
+                continue
+            value = f" = {parameter.default_value}" if parameter.has_default else ""
+            parameters.append(f"    parameter {parameter.declaration or parameter.name}{value}")
+        header = f"module {top}"
+        if parameters:
+            header += " #(\n" + ",\n".join(parameters) + "\n)"
         if not top_ports:
-            lines.append(f"module {top} ();")
+            lines.append(f"{header} ();")
         elif options.ansi_style:
-            lines.extend([f"module {top} (", ",\n".join(f"    {line}" for line in declarations), ");"])
+            lines.extend([f"{header} (", ",\n".join(f"    {line}" for line in declarations), ");"])
         else:
             lines.extend([
-                f"module {top} (",
+                f"{header} (",
                 ",\n".join(f"    {port.port_name}" for port in top_ports),
                 ");",
                 *(f"    {line};" for line in declarations),
@@ -192,7 +223,9 @@ class WrapperGenerator:
 class _WrapperLayout:
     def __init__(self, project, language):
         self.project = project
+        self.language = language
         self.net_names = {}
+        self.net_ranges = {}
         self.declarations = []
         self.by_driver = {}
         self.by_sink = {}
@@ -207,9 +240,13 @@ class _WrapperLayout:
                 self.by_sink.setdefault(conn.destination, conn)
         for net in sorted(project.nets.values(), key=_net_order):
             connections = by_net.get(net.net_id, [])
+            if net.driver and project.is_intentionally_floating(net.driver):
+                continue
             if net.net_type == NetType.NORMAL and not net.sinks and not connections:
                 continue
             name = self._existing_port(net, connections)
+            if name:
+                self.net_ranges[net.net_id] = _packed_bounds(project.top_ports[name])
             if not name:
                 kind = "wire" if language == "verilog" or net.net_type == NetType.INOUT else "logic"
                 name = self._declare_signal(net.net_name, net.width, net.signed, kind, used)
@@ -259,7 +296,7 @@ class _WrapperLayout:
             primary = net.net_name if net.net_name in top_members else top_members[0]
             for name in top_members:
                 if name != primary:
-                    self.top_aliases.append((name, primary, self.project.top_ports[name].width))
+                    self.top_aliases.append((name, primary))
             return primary
         driver = self.project.get_endpoint(net.driver)
         if driver is None:
@@ -289,6 +326,7 @@ class _WrapperLayout:
             expression = render_mapping_expression(
                 name, conn.width_mapping, source.width, target.width,
                 conn.mapping_msb, conn.mapping_lsb, conn.mapping_custom,
+                source_range=self.net_ranges.get(conn.net_id),
             )
         except ValueError:
             return ""
@@ -306,10 +344,15 @@ class _WrapperLayout:
                 expression = self._expression(conn, port)
             if expression and expression != name:
                 lines.append(f"    assign {name} = {expression};")
-        for name, primary, width in sorted(self.top_aliases):
-            for index in range(width):
-                suffix = f"[{index}]" if width > 1 else ""
-                lines.append(f"    tran ({name}{suffix}, {primary}{suffix});")
+        for name, primary in sorted(self.top_aliases):
+            port, peer = self.project.top_ports[name], self.project.top_ports[primary]
+            for offset in range(min(port.width, peer.width)):
+                def bit(signal):
+                    left, right = _packed_bounds(signal)
+                    index = right + offset if left >= right else right - offset
+                    return f"{signal.port_name}[{index}]" if _port_range(signal) else signal.port_name
+
+                lines.append(f"    tran ({bit(port)}, {bit(peer)});")
         return lines
 
     def instances(self):
@@ -321,7 +364,11 @@ class _WrapperLayout:
                 ref = make_inst_ref(instance.instance_name, port.port_name)
                 if port.direction == PortDirection.INPUT:
                     conn = self.by_sink.get(ref)
-                    expression = self.project.tie_offs.get(ref, "") or self.concat_expressions.get(ref, "")
+                    if ref in self.project.tie_offs:
+                        value = self.project.tie_offs[ref]
+                        expression = value if validate_literal(value, port.width, self.language)[0] else ""
+                    else:
+                        expression = self.concat_expressions.get(ref, "")
                     if not expression and conn is not None:
                         expression = self._expression(conn, port)
                 elif port.direction == PortDirection.OUTPUT:
@@ -336,8 +383,9 @@ class _WrapperLayout:
 
             module = self.project.modules.get(instance.module_name)
             params = instance.parameter_overrides
-            param_names = [param.name for param in module.parameters if param.name in params] if module else []
-            param_names.extend(sorted(params.keys() - set(param_names)))
+            param_names = [
+                param.name for param in module.parameters if param.overridable and param.name in params
+            ] if module else []
             declaration = f"    {instance.module_name} "
             if param_names:
                 declaration += f"#(\n{_named_lines([(name, params[name]) for name in param_names])}\n    ) "

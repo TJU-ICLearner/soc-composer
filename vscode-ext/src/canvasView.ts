@@ -10,6 +10,8 @@ export class CanvasView implements vscode.Disposable {
   private panel?: vscode.WebviewPanel;
   private ready = false;
   private yamlPath?: string;
+  private sessionId?: string;
+  private progress?: Extract<CanvasMessage, { type: "openProgress" }>;
   private readonly pendingMessages: PendingMessage[] = [];
   private title = "SoC Composer";
   private subscriptions: vscode.Disposable[] = [];
@@ -18,7 +20,17 @@ export class CanvasView implements vscode.Disposable {
     private readonly extensionUri: vscode.Uri,
     private readonly receive: (message: HostMessage) => void,
     private readonly onShow: () => void,
+    private readonly onVisibilityChange: () => void,
+    private readonly onClose: () => void,
   ) {}
+
+  get isOpen(): boolean {
+    return Boolean(this.panel?.visible ?? this.panel);
+  }
+
+  get isActive(): boolean {
+    return this.panel?.active ?? false;
+  }
 
   async open(preserveFocus = true): Promise<void> {
     if (this.panel) {
@@ -40,17 +52,20 @@ export class CanvasView implements vscode.Disposable {
         this.ready = false;
         this.pendingMessages.length = 0;
         this.disposeListeners();
+        this.onClose();
       }),
       panel.onDidChangeViewState(({ webviewPanel }) => {
         if (webviewPanel.visible) {
           this.onShow();
         }
+        this.onVisibilityChange();
       }),
       panel.webview.onDidReceiveMessage((message: HostMessage) => {
         const isReadyMessage = message?.type === "ready";
         if (isReadyMessage) this.ready = true;
         this.receive(message);
         if (isReadyMessage) {
+          if (this.progress) this.post(this.progress);
           for (const pending of this.pendingMessages.splice(0)) this.post(pending);
         }
       }),
@@ -58,6 +73,7 @@ export class CanvasView implements vscode.Disposable {
     const html = await this.renderHtml(panel.webview, assets);
     if (this.panel === panel) {
       panel.webview.html = html;
+      this.onVisibilityChange();
     }
   }
 
@@ -69,16 +85,22 @@ export class CanvasView implements vscode.Disposable {
   }
 
   post(message: CanvasMessage): void {
-    if (message.type === "state" && message.state.yamlPath !== this.yamlPath) {
+    if (message.type === "state" && (message.state.yamlPath !== this.yamlPath || message.ctx.sessionId !== this.sessionId)) {
       this.yamlPath = message.state.yamlPath;
+      this.sessionId = message.ctx.sessionId;
       this.pendingMessages.length = 0;
     }
+    if (message.type === "openProgress") this.progress = message;
     if (!this.panel) return;
     if (this.ready) {
       void this.panel.webview.postMessage(message);
     } else if (message.type === "smartConnectResult" || message.type === "requestExportDiagram" || message.type === "openSearch") {
       this.pendingMessages.push(message);
     }
+  }
+
+  clearOpenProgress(scanId: string): void {
+    if (this.progress?.scanId === scanId) this.progress = undefined;
   }
 
   private async renderHtml(webview: vscode.Webview, assets: vscode.Uri): Promise<string> {

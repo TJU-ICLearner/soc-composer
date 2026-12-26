@@ -16,6 +16,8 @@ from .models import (
     IpPackage,
     ModuleDefinition,
     Net,
+    ParameterInfo,
+    PortDirection,
     ProjectSettings,
     TopPort,
     Waiver,
@@ -25,12 +27,15 @@ from .models import (
 )
 from .naming import is_scope_name_available, suggest_instance_name
 
+INTENTIONAL_NC_REASON = "Intentional NC"
+
 
 class Project:
     FORMAT = "RTL Integration Studio Project"
     LEGACY_FORMAT = "LeeDarin RTL Integration Studio Project"
     _EDITABLE = (
         "instances", "top_ports", "nets", "connections", "waivers", "tie_offs", "concats", "instance_packages",
+        "floating_outputs", "top_parameters",
     )
     _COLLECTIONS = {
         "modules": (ModuleDefinition, "module_name"),
@@ -54,9 +59,12 @@ class Project:
         self.source_fingerprints: dict[str, tuple[float, str]] = {}
         self.instances: dict[str, InstanceDefinition] = {}
         self.top_ports: dict[str, TopPort] = {}
+        self.top_parameters: list[ParameterInfo] = []
         self.nets: dict[str, Net] = {}
         self.connections: dict[str, Connection] = {}
         self.waivers: dict[str, Waiver] = {}
+        self.floating_outputs: set[str] = set()
+        self._explicit_floating_outputs = False
         self.tie_offs: dict[str, str] = {}
         self.concats: dict[str, ConcatBinding] = {}
         self.instance_packages: dict[str, str] = {}
@@ -97,12 +105,18 @@ class Project:
                 if self._rollback:
                     self._restore(snapshot)
                 elif any(
-                    list(getattr(self, name).items()) != list(before.items())
+                    self._editable_changed(getattr(self, name), before)
                     for name, before in zip(self._EDITABLE, snapshot, strict=True)
                 ):
                     self._undo_stack.append((label, snapshot, self._source_revision))
                     self._redo_stack.clear()
                     self.dirty = True
+
+    @staticmethod
+    def _editable_changed(current, before):
+        if isinstance(before, dict):
+            return list(current.items()) != list(before.items())
+        return current != before
 
     def _restore_history(self, from_stack, to_stack):
         if self._transaction_depth:
@@ -177,6 +191,7 @@ class Project:
         def absolute(value):
             return Path(value).resolve()
 
+        self._check_define_conflicts(settings.defines, package.defines, package.ip_name)
         settings_updates = {
             "rtl_files": self._merge_ip_settings(previous_files, package.rtl_files, absolute),
             "include_paths": self._merge_ip_settings(settings.include_paths, package.include_paths, absolute),
@@ -188,18 +203,29 @@ class Project:
 
         modules_before = self.modules
         self.modules = {**self.modules, **parsed.modules}
+        self.ip_packages[package.ip_name] = package
         try:
             if auto_instantiate and package.top_module in parsed.modules:
-                self.add_instance(package.top_module, instance_name)
+                self.add_instance(package.top_module, instance_name, package_id=package.ip_name)
         except BaseException:
             self.modules = modules_before
+            del self.ip_packages[package.ip_name]
             raise
         for name, values in settings_updates.items():
             setattr(settings, name, values)
         self.source_fingerprints.update(parsed.file_fingerprints)
-        self.ip_packages[package.ip_name] = package
         self.dirty = True
         return package
+
+    @staticmethod
+    def _check_define_conflicts(existing, incoming, package_name):
+        values = {}
+        for define in [*existing, *incoming]:
+            name, separator, value = define.removeprefix("-D").partition("=")
+            value = value if separator else "1"
+            if name in values and values[name] != value:
+                raise ValueError(f"Conflicting values for macro {name!r} in IP {package_name!r}")
+            values[name] = value
 
     @staticmethod
     def _merge_ip_settings(existing, incoming, key):
@@ -249,7 +275,15 @@ class Project:
             instance.status_message = f"Module {instance.module_name!r} is missing"
             instance.resolved_ports = []
             return
-        package = next((ip for ip in self.ip_packages.values() if instance.module_name in ip.module_names), None)
+        package = self.ip_packages.get(self.instance_packages.get(instance.instance_name))
+        if package is None:
+            packages = [ip for ip in self.ip_packages.values() if instance.module_name in ip.module_names]
+            if len(packages) > 1 and instance.parameter_overrides:
+                instance.status = InstanceStatus.ERROR
+                instance.status_message = f"Choose an IP package for module {instance.module_name!r}"
+                instance.resolved_ports = deepcopy(module.ports)
+                return
+            package = packages[0] if len(packages) == 1 else None
         files = package.rtl_files if package is not None else self.ordered_rtl_files()
         if files and (force or instance.parameter_overrides):
             instance.status, instance.status_message, instance.resolved_ports = elaborate_instance(
@@ -268,11 +302,16 @@ class Project:
             instance.status_message = ""
             instance.resolved_ports = deepcopy(module.ports)
 
-    def add_instance(self, module_name, instance_name=None, parameter_overrides=None):
+    def _validate_parameter_names(self, instance):
+        module = self.modules.get(instance.module_name)
+        unknown = (module.unknown_parameter_overrides(instance.parameter_overrides)
+                   if module is not None else sorted(instance.parameter_overrides))
+        if unknown:
+            raise ValueError(f"Unknown or non-overridable parameter(s) for {instance.module_name}: {', '.join(unknown)}")
+
+    def add_instance(self, module_name, instance_name=None, parameter_overrides=None, *, package_id=None):
         if isinstance(module_name, InstanceDefinition):
             instance = deepcopy(module_name)
-            if not instance.resolved_ports:
-                self._elaborate(instance)
         else:
             if module_name not in self.modules:
                 raise ValueError(f"Unknown module: {module_name!r}")
@@ -281,9 +320,18 @@ class Project:
                 module_name,
                 dict(parameter_overrides or {}),
             )
-            self._elaborate(instance)
+        self._validate_parameter_names(instance)
         with self.transaction("Add instance"):
             self._require_name(instance.instance_name)
+            if package_id is not None:
+                package = self.ip_packages.get(package_id)
+                if package is None or instance.module_name not in package.module_names:
+                    raise ValueError(f"Module {instance.module_name!r} does not belong to IP {package_id!r}")
+                self.instance_packages[instance.instance_name] = package_id
+            if not instance.resolved_ports:
+                self._elaborate(instance)
+            if instance.parameter_overrides and instance.status != InstanceStatus.OK:
+                raise ValueError(instance.status_message)
             self.instances[instance.instance_name] = instance
         return instance
 
@@ -291,7 +339,10 @@ class Project:
         with self.transaction("Update instance parameters"):
             instance = self.instances[instance_name]
             instance.parameter_overrides = dict(parameter_overrides)
+            self._validate_parameter_names(instance)
             self._elaborate(instance)
+            if instance.status != InstanceStatus.OK:
+                raise ValueError(instance.status_message)
             self.refresh_connection_states()
         return instance
 
@@ -312,6 +363,7 @@ class Project:
             net.sinks = [ref_mapping(ref) for ref in net.sinks]
             net.inout_members = [ref_mapping(ref) for ref in net.inout_members]
         self.tie_offs = {ref_mapping(ref): expr for ref, expr in self.tie_offs.items()}
+        self.floating_outputs = {ref_mapping(ref) for ref in self.floating_outputs}
         for binding in self.concats.values():
             binding.target = ref_mapping(binding.target)
             binding.sources = [ref_mapping(ref) for ref in binding.sources]
@@ -356,6 +408,7 @@ class Project:
             self.waivers = {
                 key: waiver for key, waiver in self.waivers.items() if waiver.instance != instance_name
             }
+            self.floating_outputs = {ref for ref in self.floating_outputs if not ref.startswith(prefix)}
             del self.instances[instance_name]
             self.instance_packages.pop(instance_name, None)
         return instance
@@ -433,7 +486,52 @@ class Project:
         with self.transaction("Remove waiver"):
             return self.waivers.pop(waiver_id, None)
 
+    @staticmethod
+    def _is_nc_waiver(waiver):
+        return (waiver.rule_id == "FLOATING_OUTPUT" and waiver.reason == INTENTIONAL_NC_REASON
+                and "*" not in (waiver.instance, waiver.port))
+
+    def intentional_float_endpoints(self) -> set[str]:
+        return self.floating_outputs | {
+            make_inst_ref(waiver.instance, waiver.port)
+            for waiver in self.waivers.values() if self._is_nc_waiver(waiver)
+        }
+
+    def is_intentionally_floating(self, ref):
+        if ref in self.floating_outputs:
+            return True
+        try:
+            top, owner, port = parse_endpoint_ref(ref)
+        except (AttributeError, ValueError):
+            return False
+        waiver = self.waivers.get(f"FLOATING_OUTPUT|{owner}|{port}")
+        return not top and waiver is not None and self._is_nc_waiver(waiver)
+
+    def _mark_floating_output(self, ref):
+        port = self.get_endpoint(ref)
+        if port is None or ref.startswith("TOP:") or port.direction != PortDirection.OUTPUT:
+            raise ValueError(f"Intentional NC requires an instance output: {ref}")
+        self.connection_engine.disconnect_endpoint(ref)
+        self._explicit_floating_outputs = True
+        self.floating_outputs.add(ref)
+
+    def set_floating_output(self, ref: str, floating: bool = True):
+        """Set an intentional NC marker and remove every binding using that output."""
+        with self.transaction("Set intentional float"):
+            self._explicit_floating_outputs = True
+            if floating:
+                self._mark_floating_output(ref)
+            else:
+                self.floating_outputs.discard(ref)
+                _, owner, port = parse_endpoint_ref(ref)
+                key = f"FLOATING_OUTPUT|{owner}|{port}"
+                waiver = self.waivers.get(key)
+                if waiver is not None and self._is_nc_waiver(waiver):
+                    del self.waivers[key]
+
     def find_waiver(self, rule_id, instance, port):
+        if rule_id == "FLOATING_OUTPUT" and self.is_intentionally_floating(make_inst_ref(instance, port)):
+            return Waiver(rule_id, instance, port, INTENTIONAL_NC_REASON)
         for owner, target in ((instance, port), (instance, "*"), ("*", "*")):
             waiver = self.waivers.get(f"{rule_id}|{owner}|{target}")
             if waiver is not None and isinstance(waiver.reason, str) and waiver.reason.strip():
@@ -532,6 +630,8 @@ class Project:
                 for name in self._COLLECTIONS if name != "concats"
             },
             "tie_offs": dict(self.tie_offs),
+            "floating_outputs": sorted(self.floating_outputs),
+            "top_parameters": [parameter.to_dict() for parameter in self.top_parameters],
             "concats": {target: binding.to_dict() for target, binding in self.concats.items()},
             "instance_packages": dict(self.instance_packages),
         }
@@ -540,6 +640,8 @@ class Project:
         target = Path(path).resolve() if path is not None else self.path
         if target is None:
             raise ValueError("A project path is required")
+        for instance in self.instances.values():
+            self._validate_parameter_names(instance)
         data = self.to_dict()
         self._normalize_paths(data, target.parent, for_save=True)
         temporary = target.with_name(f"{target.name}.tmp")
@@ -583,6 +685,9 @@ class Project:
             items = (model.from_dict(item) for item in data[name])
             setattr(project, name, {getattr(item, key): item for item in items})
         project.tie_offs = dict(data.get("tie_offs", {}))
+        project._explicit_floating_outputs = "floating_outputs" in data
+        project.floating_outputs = set(data.get("floating_outputs", []))
+        project.top_parameters = [ParameterInfo.from_dict(item) for item in data.get("top_parameters", [])]
         project.instance_packages = dict(data.get("instance_packages", {}))
         project.source_fingerprints = {
             path: tuple(value) for path, value in data.get("source_fingerprints", {}).items()
