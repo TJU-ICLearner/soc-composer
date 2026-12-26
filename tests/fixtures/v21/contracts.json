@@ -1,0 +1,73 @@
+{
+  "backend.capabilities": {
+    "params": {},
+    "result": {
+      "api": 1,
+      "canvas": 2,
+      "methods": ["backend.capabilities", "project.applyStitch", "project.openSmart", "project.planStitch", "project.prepareSaveAs", "project.previewInstance", "workspace.inspectTargets"],
+      "pyslang": "<version>",
+      "backendVersion": "<version>"
+    }
+  },
+  "workspace.inspectTargets": {
+    "params": {"scanId": "scan-1", "targets": [{"path": "/rtl/producer.sv", "kind": "file", "explicit": true}], "limits": {"files": 100, "bytes": 100000, "depth": 16}},
+    "result": {
+      "scanId": "scan-1",
+      "fingerprint": "<fingerprint>",
+      "intent": "leaf",
+      "candidates": [{"id": "<candidate>", "kind": "leaf", "path": "/rtl/producer.sv", "top": "producer", "line": 1, "unitId": "<unit>", "children": 0, "unresolved": 0, "reasons": ["Explicit RTL definition"]}],
+      "selectedIds": ["<candidate>"],
+      "issues": [],
+      "truncated": false
+    }
+  },
+  "workspace.scanProgress": {
+    "jsonrpc": "2.0",
+    "method": "workspace.scanProgress",
+    "params": {"scanId": "scan-1", "phase": "walk", "done": 0}
+  },
+  "project.openSmart": {
+    "params": {"scanId": "scan-1", "fingerprint": "<fingerprint>", "intent": "leaf", "candidateIds": ["<candidate>"], "draftPath": "/draft.soc.yaml", "bundleBuses": true},
+    "resultFields": ["state", "yamlText", "fingerprint", "inputPaths", "issues", "lossless", "mode"],
+    "mode": "draft"
+  },
+  "project.prepareSaveAs": {
+    "params": {"filePath": "/draft.soc.yaml", "text": "<yaml>", "bundleBuses": true, "destination": "/other/design.soc.yaml"},
+    "resultFields": ["state", "yamlText", "fingerprint", "inputPaths", "issues", "lossless", "outputPath"],
+    "outputName": "integration.generated.sv"
+  },
+  "project.previewInstance": {
+    "params": {"filePath": "/draft.soc.yaml", "text": "<yaml>", "bundleBuses": true, "instanceName": "u_producer", "newName": "u_source", "params": {"W": "6"}},
+    "resultFields": ["state", "yamlText", "fingerprint", "inputPaths", "issues", "lossless", "affectedConnIds"]
+  },
+  "project.planStitch": {
+    "params": {"filePath": "/draft.soc.yaml", "text": "<yaml>", "bundleBuses": true, "scope": {"mode": "exact", "owners": ["u_producer", "u_consumer"]}},
+    "result": {
+      "planId": "<plan>",
+      "fingerprint": "<fingerprint>",
+      "rows": [{"id": "<row>", "source": "u_producer.paddr", "target": "u_consumer.paddr", "rule": "Exact name match", "reason": "Exact name match", "status": "ready", "confidence": "high", "checked": true, "sourceWidth": 4, "targetWidth": 4, "allowedMappings": []}],
+      "unmatched": [],
+      "planned": 2,
+      "skipped": 0,
+      "issues": []
+    }
+  },
+  "project.applyStitch": {
+    "params": {"filePath": "/draft.soc.yaml", "text": "<yaml>", "bundleBuses": true, "scope": {"mode": "exact", "owners": ["u_producer", "u_consumer"]}, "planId": "<plan>", "fingerprint": "<fingerprint>", "selected": [{"id": "<row>"}]},
+    "resultFields": ["state", "yamlText", "fingerprint", "inputPaths", "issues", "lossless", "applied"]
+  },
+  "snapshotFields": ["state", "yamlText", "fingerprint", "inputPaths", "issues", "lossless"],
+  "canvas": {
+    "protocolVersion": 2,
+    "parameters": [{"name": "W", "defaultExpr": "4", "effective": "4", "overridable": true, "sourceLine": 1}],
+    "concats": [{"target": "TOP:readout", "sources": ["u_producer.paddr", "TOP:extra"], "verilogLine": "<line>"}],
+    "member": {"connId": "<connection>", "netId": "<net>", "netName": "request", "sourceEndpoint": "u_producer.psel", "targetEndpoint": "u_consumer.psel", "signalKind": "bus_ctrl", "sourceWidth": 1, "targetWidth": 1, "invert": false}
+  },
+  "errors": {
+    "invalid": -32602,
+    "stale": -32010,
+    "partial": -32011,
+    "conflict": -32012,
+    "expired": -32013
+  }
+}
