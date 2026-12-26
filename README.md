@@ -33,6 +33,7 @@ code .
 
 Try **Zero-Config Smart Open** by right-clicking `examples/multi_ip_import_demo/{ip_a_mac,ip_b_sensor,loose_rtl}` and choosing **Open with SoC Composer**—all 4 top IPs (`mac_top`, `sensor_hub`, `pwm_top`, `watchdog`) open in an in-memory draft without touching any source folder. Or open `examples/subsys_demo/peri_subsys_top.sv` and choose **Preview Canvas** to explore a 6-IP subsystem, drill into `u_dma -> u_fifo -> u_mem`, and run **SoC Composer: Run Verilator Lint**.
 
+- **[v2.3 + v2.4 All-Features Showcase Demo](examples/v24_showcase_demo/README.md)**: Open `examples/v24_showcase_demo/soc_showcase_top.soc.yaml` to try collapsible Subsystem Regions, SystemVerilog `interface/modport` bindings (`apb_if`, `axis_if`), dual-clock CDC crossing (`clk_fast -> clk_slow`), interactive IP Upgrade Sync Diff (`uart_peri` v1 → v2), IEEE 1685-2014 IP-XACT XML import, custom bus templates & team header conventions, and one-click Design Review Pack export.
 - [Quickstart and demo walkthrough](docs/SoC_Composer_Quickstart.md)
 - [User manual, YAML schema, and command reference](docs/SoC_Composer_User_Manual.md)
 

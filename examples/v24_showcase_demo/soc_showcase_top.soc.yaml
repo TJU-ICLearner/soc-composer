@@ -1,0 +1,121 @@
+# SoC Composer v2.3 + v2.4 All-Features Showcase Demo
+# - Collapsible Subsystem Regions (Core / DMA Subsystem, Slow Peripheral Subsystem)
+# - First-class SystemVerilog interface/modport bindings (apb_if, axis_if)
+# - Dual clock domains (clk_fast, clk_slow) with live CDC crossing (u_cpu.data_fast -> u_uart.rx_cmd)
+# - Tie value (u_cpu.test_mode = 1'b0) & Intentional NC (u_uart.rx_ovf)
+# - Custom private bus template (RING_CMD) & team RTL naming/header conventions
+top: soc_showcase_top
+language: sv
+ansi: true
+output: soc_showcase_top.sv
+
+ips:
+  u_cpu:
+    from: [rtl/bus_interfaces.sv, rtl/cpu_ctrl.sv]
+    top: cpu_ctrl
+  u_dma:
+    from: [rtl/bus_interfaces.sv, rtl/dma_engine.sv]
+    top: dma_engine
+  u_uart:
+    from: [rtl/bus_interfaces.sv, rtl/uart_peri.sv]
+    top: uart_peri
+  u_spi:
+    from: rtl/spi_peri.sv
+    top: spi_peri
+
+top_ports:
+  - {name: clk_fast, dir: INPUT, width: 1}
+  - {name: rst_fast_n, dir: INPUT, width: 1}
+  - {name: clk_slow, dir: INPUT, width: 1}
+  - {name: rst_slow_n, dir: INPUT, width: 1}
+  - {name: dma_irq, dir: OUTPUT, width: 1}
+  - {name: uart_tx_en, dir: OUTPUT, width: 1}
+  - {name: spi_mosi, dir: OUTPUT, width: 1}
+  - {name: spi_cs_n, dir: OUTPUT, width: 1}
+
+connect:
+  - clk: TOP:clk_fast -> [u_cpu.clk_fast, u_dma.clk_fast]
+  - rst: TOP:rst_fast_n -> [u_cpu.rst_fast_n, u_dma.rst_fast_n]
+  - clk: TOP:clk_slow -> [u_uart.clk_slow, u_spi.clk_slow]
+  - rst: TOP:rst_slow_n -> [u_uart.rst_slow_n, u_spi.rst_slow_n]
+  - pin: u_cpu.data_fast -> u_uart.rx_cmd
+  - pin: u_dma.dma_irq -> TOP:dma_irq
+  - pin: u_uart.tx_en -> TOP:uart_tx_en
+  - pin: u_uart.tx_data -> u_spi.tx_in
+  - pin: u_spi.spi_mosi -> TOP:spi_mosi
+  - pin: u_spi.spi_cs_n -> TOP:spi_cs_n
+  - tie: u_cpu.test_mode = 1'b0
+
+interfaces:
+  - type: apb_if
+    name: u_apb_if_0
+    source: u_cpu.m_apb
+    destination: u_dma.s_apb
+    source_modport: master
+    destination_modport: slave
+  - type: axis_if
+    name: u_axis_if_0
+    source: u_dma.m_axis
+    destination: u_uart.s_axis
+    source_modport: master
+    destination_modport: slave
+
+float:
+  - u_uart.rx_ovf
+
+waivers:
+  - {rule: UNRESOLVED_TYPE, instance: u_cpu, port: m_apb, reason: "Bound via SV interface apb_if"}
+  - {rule: UNCONNECTED_INOUT, instance: u_cpu, port: m_apb, reason: "Bound via SV interface apb_if"}
+  - {rule: UNRESOLVED_TYPE, instance: u_dma, port: s_apb, reason: "Bound via SV interface apb_if"}
+  - {rule: UNCONNECTED_INOUT, instance: u_dma, port: s_apb, reason: "Bound via SV interface apb_if"}
+  - {rule: UNRESOLVED_TYPE, instance: u_dma, port: m_axis, reason: "Bound via SV interface axis_if"}
+  - {rule: UNCONNECTED_INOUT, instance: u_dma, port: m_axis, reason: "Bound via SV interface axis_if"}
+  - {rule: UNRESOLVED_TYPE, instance: u_uart, port: s_axis, reason: "Bound via SV interface axis_if"}
+  - {rule: UNCONNECTED_INOUT, instance: u_uart, port: s_axis, reason: "Bound via SV interface axis_if"}
+
+regions:
+  - id: reg_core_dma
+    label: "Core / DMA Subsystem"
+    nodes: [u_cpu, u_dma]
+  - id: reg_slow_peri
+    label: "Slow Peripheral Subsystem"
+    nodes: [u_uart, u_spi]
+
+bus_templates:
+  - name: RING_CMD
+    display_name: "Ring Command Bus"
+    signal_class: bus_ctrl
+    color_hex: "#14B8A6"
+    master_prefixes: [m_ring_, tx_ring_]
+    slave_prefixes: [s_ring_, rx_ring_]
+    min_match_members: 2
+    members:
+      - role: cmd_valid
+        aliases: [valid, vld]
+        direction_from_master: out
+        required: true
+        width_hint: 1
+      - role: cmd_ready
+        aliases: [ready, rdy]
+        direction_from_master: in
+        required: true
+        width_hint: 1
+      - role: cmd_payload
+        aliases: [payload, pld]
+        direction_from_master: out
+        required: true
+        width_hint: 32
+      - role: cmd_resp
+        aliases: [resp]
+        direction_from_master: in
+        required: false
+        width_hint: 2
+
+naming:
+  net_template: "{src_inst}_{src_port}"
+  header_template: "============================================================\nCopyright (c) 2026 {company}\nAuthor      : {author}\nTop Module  : {top_name} ({hdl_lang})\nGenerator   : SoC Composer (rtl-studio v{tool_version})\n============================================================\nverilator lint_off PINCONNECTEMPTY"
+  author: "SoC Integration Team"
+  company: "Acme SoC Labs"
+  indent_spaces: 2
+  port_align: true
+  signal_prefix: "w_"
