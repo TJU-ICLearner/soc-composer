@@ -7,6 +7,11 @@ export interface LaunchCommand {
   args: string[];
 }
 
+export interface ManagedRuntimeLocation {
+  globalStoragePath: string;
+  extVersion: string;
+}
+
 const moduleArgs = ["-m", "rtl_studio.server.rpc_server"];
 
 export function configuredBackend(pythonPath: string, relativeTo: string): LaunchCommand {
@@ -15,7 +20,18 @@ export function configuredBackend(pythonPath: string, relativeTo: string): Launc
   return { executable, args: moduleArgs };
 }
 
-async function executableExists(path: string): Promise<boolean> {
+export function venvPythonPath(venvDirectory: string): string {
+  return process.platform === "win32" ? join(venvDirectory, "Scripts", "python.exe") : join(venvDirectory, "bin", "python");
+}
+
+export function managedPythonPath(globalStoragePath: string, extVersion: string): string {
+  if (!extVersion || extVersion === "." || extVersion === ".." || /[\\/:]/.test(extVersion)) {
+    throw new Error("Invalid SoC Composer extension version.");
+  }
+  return venvPythonPath(join(globalStoragePath, "runtime", extVersion, "venv"));
+}
+
+export async function executableExists(path: string): Promise<boolean> {
   try {
     await access(path, constants.X_OK);
     return (await stat(path)).isFile();
@@ -24,11 +40,17 @@ async function executableExists(path: string): Promise<boolean> {
   }
 }
 
-export async function* backendCandidates(runtimeDirectory: string, env = process.env): AsyncGenerator<LaunchCommand> {
+export async function* backendCandidates(
+  runtimeDirectory: string, env = process.env, managedRuntime?: ManagedRuntimeLocation,
+): AsyncGenerator<LaunchCommand> {
   const windows = process.platform === "win32";
-  const venvPython = windows ? join("Scripts", "python.exe") : join("bin", "python");
+  if (managedRuntime) {
+    const { globalStoragePath, extVersion } = managedRuntime;
+    const executable = managedPythonPath(globalStoragePath, extVersion);
+    if (await executableExists(executable)) yield configuredBackend(executable, runtimeDirectory);
+  }
   for (let directory = resolve(runtimeDirectory), depth = 0; depth <= 4; depth++) {
-    const executable = join(directory, ".venv", venvPython);
+    const executable = venvPythonPath(join(directory, ".venv"));
     if (await executableExists(executable)) yield { executable, args: moduleArgs };
     const parent = dirname(directory);
     if (parent === directory) break;

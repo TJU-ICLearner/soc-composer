@@ -105,6 +105,7 @@ const vscode = {
   CodeAction, CodeActionKind: { QuickFix: "quickfix" },
   Diagnostic, DiagnosticSeverity: { Error: 0, Warning: 1, Information: 2 },
   EventEmitter, CancellationTokenSource, Position, Range, ThemeIcon, TreeItem,
+  ConfigurationTarget: { Global: 1, Workspace: 2, WorkspaceFolder: 3 },
   ProgressLocation: { Notification: 15 },
   TreeItemCollapsibleState: { None: 0, Collapsed: 1, Expanded: 2 },
   Uri: {

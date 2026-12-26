@@ -1,10 +1,10 @@
 const assert = require("node:assert/strict");
 const { chmod, mkdir, mkdtemp, rm, writeFile } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
-const { join } = require("node:path");
+const { dirname, join } = require("node:path");
 const { test } = require("node:test");
-const { backendCandidates, configuredBackend } = require("../out/backendResolver");
-const { RpcClient, RpcError } = require("../out/rpcClient");
+const { backendCandidates, configuredBackend, managedPythonPath } = require("../out/backendResolver");
+const { registerBackendRuntime, RpcClient, RpcError } = require("../out/rpcClient");
 
 const responder = String.raw`
   const readline = require("node:readline");
@@ -123,6 +123,47 @@ test("resolves a configured path without shell parsing and enumerates candidates
   const empty = [];
   for await (const candidate of backendCandidates(join(runtimeDir, "too-deep"), { PATH: "" })) empty.push(candidate);
   assert.deepEqual(empty, []);
+});
+
+test("extension RPC chooses explicit Python before the managed runtime and retries the same request after setup", async (t) => {
+  if (process.platform === "win32") return;
+  const root = await mkdtemp(join(tmpdir(), "soc-composer-recover-rpc-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const location = { globalStoragePath: join(root, "storage"), extVersion: "2.2.0" };
+  const managedPython = managedPythonPath(location.globalStoragePath, location.extVersion);
+  const explicitPython = join(root, "explicit-python");
+  const writeBackend = async (executable, name) => {
+    await mkdir(dirname(executable), { recursive: true });
+    await writeFile(executable, `#!${process.execPath}
+const lines = require("node:readline").createInterface({ input: process.stdin });
+lines.on("line", (line) => {
+  const request = JSON.parse(line);
+  const result = request.method === "backend.capabilities"
+    ? { api: 1, canvas: 2, pyslang: "12.2.0", backendVersion: "2.2.0", methods: ["project.load"] }
+    : { backend: ${JSON.stringify(name)} };
+  console.log(JSON.stringify({ jsonrpc: "2.0", id: request.id, result }));
+});
+`);
+    await chmod(executable, 0o755);
+  };
+  await writeBackend(explicitPython, "explicit");
+  const recover = t.mock.fn(async () => {
+    await writeBackend(managedPython, "managed");
+    return configuredBackend(managedPython, root);
+  });
+  const registration = registerBackendRuntime(root, { ...location, recover });
+  t.after(() => registration.dispose());
+  const client = (pythonPath) => {
+    const rpc = new RpcClient({ cwd: root, pythonPath, env: { PATH: "" } });
+    t.after(() => rpc.dispose());
+    return rpc;
+  };
+
+  assert.deepEqual(await client().request("ping"), { backend: "managed" });
+  assert.equal(recover.mock.callCount(), 1);
+  assert.deepEqual(await client(explicitPython).request("ping"), { backend: "explicit" });
+  assert.deepEqual(await client(join(root, "broken-python")).request("ping"), { backend: "managed" });
+  assert.equal(recover.mock.callCount(), 1);
 });
 
 test("capability handshake skips broken Python candidates, falls back to legacy ping, and enforces readOnlyScan", async (t) => {

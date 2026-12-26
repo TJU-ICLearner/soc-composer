@@ -7,3 +7,6 @@ node_modules/**
 out/**
 !out/*.js
 **/*.vsix
+resources/backend/**
+!resources/backend/rtl_studio-*.whl
+!resources/backend/requirements.txt

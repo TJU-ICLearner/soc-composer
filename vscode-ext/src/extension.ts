@@ -1,9 +1,12 @@
 import { basename, dirname, extname, relative } from "node:path";
 import * as vscode from "vscode";
+import { bootstrapManagedBackend } from "./backendBootstrap";
+import { configuredBackend, type LaunchCommand } from "./backendResolver";
 import { CanvasPanel, errorMessage } from "./canvasPanel";
 import { APPLY_QUICK_FIX, DrcDiagnosticsManager, SocComposerCodeActionProvider, type QuickFixRequest } from "./diagnostics";
 import { IpTreeProvider, OPEN_TREE_FILE, REVEAL_RTL_SOURCE, type IpTreeItem } from "./ipTreeProvider";
 import { FILELIST_GLOB, isProjectUri, PROJECT_GLOB, workspaceRoot } from "./projectPaths";
+import { BackendSetupRequiredError, registerBackendRuntime } from "./rpcClient";
 import { SmartOpen } from "./smartOpen";
 import type { WorkspaceScanResult } from "./types";
 
@@ -43,12 +46,69 @@ export function activate(context: vscode.ExtensionContext): void {
       try {
         return await handler(...args);
       } catch (error) {
+        if (error instanceof BackendSetupRequiredError) return;
         const message = errorMessage(error);
         output.appendLine(message);
         void vscode.window.showErrorMessage(message);
       }
     }));
   };
+
+  const extensionPath = context.extensionUri.fsPath;
+  const runtime = { globalStoragePath: context.globalStorageUri.fsPath, extVersion: context.extension.packageJSON.version as string };
+  const automatic = "Setup Backend Automatically (Recommended)";
+  const selectPython = "Select Python Interpreter...";
+  const showOutput = "Show Output";
+  let installing: Promise<string | undefined> | undefined;
+  register("socComposer.setupBackend", (forceReinstall: boolean = true) => {
+    installing ??= Promise.resolve(vscode.window.withProgress({
+      location: vscode.ProgressLocation.Notification, title: "Setting up SoC Composer Python backend", cancellable: true,
+    }, async (progress, token) => {
+      progress.report({ message: "Installing and verifying backend dependencies" });
+      try {
+        const { pythonPath } = await bootstrapManagedBackend({ extensionPath, ...runtime, forceReinstall, output, token });
+        if (forceReinstall) void vscode.window.showInformationMessage("SoC Composer Python backend is ready.");
+        return pythonPath;
+      } catch (error) {
+        if (token.isCancellationRequested) return;
+        const message = errorMessage(error);
+        output.appendLine(message);
+        void Promise.resolve(vscode.window.showErrorMessage(`SoC Composer backend setup failed. ${message}`, showOutput))
+          .then((choice) => { if (choice === showOutput) output.show(true); });
+      }
+    })).finally(() => { installing = undefined; });
+    return installing;
+  });
+
+  const recoverBackend = async (configuredPathBase: string): Promise<LaunchCommand | undefined> => {
+    const choice = await vscode.window.showErrorMessage("SoC Composer could not find a compatible Python backend.",
+      automatic, selectPython, showOutput);
+    if (choice === automatic) {
+      const pythonPath = await vscode.commands.executeCommand<string>("socComposer.setupBackend", false);
+      if (pythonPath) return configuredBackend(pythonPath, configuredPathBase);
+    } else if (choice === selectPython) {
+      const files = await vscode.window.showOpenDialog({ title: "Select Python Interpreter", canSelectMany: false });
+      const pythonPath = files?.[0]?.fsPath;
+      if (!pythonPath) return;
+      const settings = vscode.workspace.getConfiguration("socComposer", vscode.Uri.file(configuredPathBase));
+      const current = settings.inspect<string>("pythonPath");
+      const target = current?.workspaceFolderValue !== undefined ? vscode.ConfigurationTarget.WorkspaceFolder
+        : current?.workspaceValue !== undefined ? vscode.ConfigurationTarget.Workspace : vscode.ConfigurationTarget.Global;
+      await settings.update("pythonPath", pythonPath, target);
+      return configuredBackend(pythonPath, configuredPathBase);
+    } else if (choice === showOutput) {
+      output.show(true);
+    }
+  };
+  let recovery: Promise<LaunchCommand | undefined> | undefined;
+  context.subscriptions.push(registerBackendRuntime(extensionPath, {
+    ...runtime,
+    recover(configuredPathBase, failed) {
+      failed.forEach((failure) => output.appendLine(failure));
+      recovery ??= recoverBackend(configuredPathBase).finally(() => { recovery = undefined; });
+      return recovery;
+    },
+  }));
 
   let scanRevision = 0;
   const refreshWorkspace = async () => {

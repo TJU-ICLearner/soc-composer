@@ -1,4 +1,5 @@
 {
+  "command.setupBackend": "安装 / 修复 Python 后端",
   "command.openSmart": "用 SoC Composer 打开",
   "command.addTargets": "添加到当前画布",
   "command.saveDraft": "将草稿另存为 .soc.yaml",

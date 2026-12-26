@@ -2,7 +2,7 @@
   "name": "soc-composer",
   "displayName": "SoC Composer",
   "description": "Visual IP/SoC Integration & RTL Co-Debugging Workbench for VS Code",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "publisher": "tju-iclearner",
   "license": "MIT",
   "engines": {
@@ -47,6 +47,7 @@
       { "view": "socComposer.ipHierarchy", "contents": "[Import IP Filelists & RTL Files...](command:socComposer.importIpFilelist)\n[Open IP Canvas](command:socComposer.openCanvas)" }
     ],
     "commands": [
+      { "command": "socComposer.setupBackend", "title": "%command.setupBackend%", "category": "SoC Composer" },
       { "command": "socComposer.openCanvas", "title": "Preview Canvas", "category": "SoC Composer", "icon": "$(zap)" },
       { "command": "socComposer.importIpFilelist", "title": "Import IP Filelists & RTL Files (Multi-Select)", "category": "SoC Composer", "icon": "$(file-add)" },
       { "command": "socComposer.openSmart", "title": "%command.openSmart%", "category": "SoC Composer" },
@@ -120,7 +121,7 @@
           "type": "string",
           "default": "",
           "scope": "machine-overridable",
-          "description": "Python executable for SoC Composer. Automatic discovery checks the extension repository’s .venv, the rtl-studio CLI, and Python installations for a compatible backend."
+          "description": "Python executable for SoC Composer. Automatic discovery checks the managed backend, the extension repository’s .venv, the rtl-studio CLI, and Python installations."
         },
         "socComposer.language": {
           "type": "string",

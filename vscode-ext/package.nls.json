@@ -1,4 +1,5 @@
 {
+  "command.setupBackend": "Setup / Repair Python Backend",
   "command.openSmart": "Open with SoC Composer",
   "command.addTargets": "Add to Current Canvas",
   "command.saveDraft": "Save Draft as .soc.yaml",

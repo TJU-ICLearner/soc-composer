@@ -1,10 +1,14 @@
 const assert = require("node:assert/strict");
+const { mkdtemp, rm } = require("node:fs/promises");
+const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 const { test } = require("node:test");
 const { requireWithVscode, vscode } = require("./vscodeStub");
 const { CanvasPanel } = requireWithVscode("../out/canvasPanel");
+const backendBootstrap = require("../out/backendBootstrap");
 const { activate } = requireWithVscode("../out/extension");
 const { PROJECT_GLOB } = requireWithVscode("../out/projectPaths");
+const { BackendSetupRequiredError, RpcClient } = require("../out/rpcClient");
 const { SmartOpen } = requireWithVscode("../out/smartOpen");
 
 const workspace = { uri: vscode.Uri.file(join(__dirname, "../..")) };
@@ -12,7 +16,8 @@ const file = (...segments) => vscode.Uri.file(join(workspace.uri.fsPath, ...segm
 const acceptance = file("examples", "acceptance_example", "soc_top.stitch.yaml");
 const subsystem = file("examples", "subsys_demo", "peri_subsys_top.stitch.yaml");
 
-function activateCommands(t, { projects = [acceptance], loaded, addTarget, drafts = [], showOpenDialog, showQuickPick, showInputBox, showWarningMessage } = {}) {
+function activateCommands(t, { projects = [acceptance], loaded, addTarget, drafts = [], showOpenDialog, showQuickPick,
+  showInputBox, showWarningMessage, showErrorMessage, withProgress, getConfiguration, extensionUri = file("vscode-ext") } = {}) {
   const handlers = new Map();
   const opened = [];
   const mutations = [];
@@ -20,8 +25,10 @@ function activateCommands(t, { projects = [acceptance], loaded, addTarget, draft
   const errors = [];
   const searches = [];
   const contexts = [];
+  const outputShows = [];
   const disposable = () => ({ dispose() {} });
-  const context = { extensionUri: file("vscode-ext"), subscriptions: [] };
+  const context = { extensionUri, subscriptions: [], globalStorageUri: file("vscode-ext", "out", "global-storage"),
+    extension: { packageJSON: require("../package.json") } };
   Object.assign(vscode, {
     commands: {
       registerCommand(id, handler) {
@@ -30,6 +37,7 @@ function activateCommands(t, { projects = [acceptance], loaded, addTarget, draft
       },
       async executeCommand(id, ...args) {
         contexts.push([id, ...args]);
+        return handlers.get(id)?.(...args);
       },
     },
     RelativePattern: class {
@@ -38,8 +46,8 @@ function activateCommands(t, { projects = [acceptance], loaded, addTarget, draft
       }
     },
     window: {
-      createOutputChannel: () => ({ ...disposable(), appendLine() {} }),
-      showErrorMessage: (message) => errors.push(message),
+      createOutputChannel: () => ({ ...disposable(), appendLine() {}, append() {}, show: (preserveFocus) => outputShows.push(preserveFocus) }),
+      showErrorMessage: showErrorMessage ?? ((message) => errors.push(message)),
       showInformationMessage: () => undefined,
       createTreeView: () => ({ ...disposable(), title: "" }),
       createTextEditorDecorationType: disposable,
@@ -50,6 +58,7 @@ function activateCommands(t, { projects = [acceptance], loaded, addTarget, draft
       showQuickPick,
       showInputBox,
       showWarningMessage,
+      withProgress,
     },
   });
   vscode.languages.registerCodeActionsProvider = disposable;
@@ -59,7 +68,7 @@ function activateCommands(t, { projects = [acceptance], loaded, addTarget, draft
       assert.ok(uri.fsPath);
       return workspace;
     },
-    getConfiguration: () => ({ get: (_key, fallback) => fallback }),
+    getConfiguration: getConfiguration ?? (() => ({ get: (_key, fallback) => fallback })),
     async findFiles(pattern, exclude) {
       searches.push([pattern, exclude]);
       return (pattern.pattern ?? pattern) === PROJECT_GLOB ? projects : [];
@@ -85,7 +94,7 @@ function activateCommands(t, { projects = [acceptance], loaded, addTarget, draft
     for (const subscription of context.subscriptions) subscription.dispose();
     assert.deepEqual(errors, []);
   });
-  return { handlers, opened, mutations, smartCalls, searches, contexts };
+  return { handlers, opened, mutations, smartCalls, searches, contexts, context, outputShows };
 }
 
 test("Smart Open and Add Targets commands route Explorer selections and multi-selections to SmartOpen", async (t) => {
@@ -128,7 +137,10 @@ test("contributes localized Open with SoC Composer and Add to Current Canvas men
   const pkg = require("../package.json");
   const nlsEn = require("../package.nls.json");
   const nlsZh = require("../package.nls.zh-cn.json");
-  assert.equal(pkg.version, "2.1.0");
+  assert.equal(pkg.version, "2.2.0");
+  assert.equal(pkg.contributes.commands.find(({ command }) => command === "socComposer.setupBackend").title, "%command.setupBackend%");
+  assert.equal(nlsEn["command.setupBackend"], "Setup / Repair Python Backend");
+  assert.equal(nlsZh["command.setupBackend"], "安装 / 修复 Python 后端");
   assert.equal(nlsEn["command.openSmart"], "Open with SoC Composer");
   assert.equal(nlsEn["command.addTargets"], "Add to Current Canvas");
   assert.equal(nlsZh["command.openSmart"], "用 SoC Composer 打开");
@@ -141,6 +153,56 @@ test("contributes localized Open with SoC Composer and Add to Current Canvas men
   assert.match(explorerMenu[0].when, /\/i\)$/);
   assert.match(explorerMenu[1].when, /socComposer\.canAdd/);
   assert.ok(pkg.contributes.menus.commandPalette.some((entry) => entry.command === "socComposer.importSelectedFiles" && entry.when === "false"));
+});
+
+test("automatic recovery invokes the setup command with cancellable progress and the extension's runtime paths", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "soc-composer-recovery-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const cancellation = new vscode.CancellationTokenSource();
+  t.after(() => cancellation.dispose());
+  const setup = t.mock.method(backendBootstrap, "bootstrapManagedBackend", async () => {
+    cancellation.cancel();
+    throw new Error("cancelled");
+  });
+  const prompt = t.mock.fn(async (_message, first) => first);
+  const withProgress = t.mock.fn(async (_options, task) => task({ report() {} }, cancellation.token));
+  const { context, contexts } = activateCommands(t, { extensionUri: vscode.Uri.file(root), showErrorMessage: prompt, withProgress });
+  const client = new RpcClient({ cwd: context.extensionUri.fsPath, env: { PATH: "" } });
+  t.after(() => client.dispose());
+  await assert.rejects(client.connect(), BackendSetupRequiredError);
+  assert.deepEqual(prompt.mock.calls[0].arguments.slice(1), [
+    "Setup Backend Automatically (Recommended)", "Select Python Interpreter...", "Show Output",
+  ]);
+  assert.equal(prompt.mock.callCount(), 1);
+  assert.ok(contexts.some(([id, repair]) => id === "socComposer.setupBackend" && repair === false));
+  assert.equal(withProgress.mock.calls[0].arguments[0].cancellable, true);
+  const [options] = setup.mock.calls[0].arguments;
+  assert.equal(options.extensionPath, context.extensionUri.fsPath);
+  assert.equal(options.globalStoragePath, context.globalStorageUri.fsPath);
+  assert.equal(options.extVersion, "2.2.0");
+  assert.equal(options.forceReinstall, false);
+  assert.equal(options.token, cancellation.token);
+});
+
+test("backend recovery can show the output and select a Python interpreter in the effective settings scope", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "soc-composer-actions-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+  const missingPython = join(root, "selected-python");
+  let choice = "Show Output";
+  const update = t.mock.fn(async () => undefined);
+  const { context, outputShows } = activateCommands(t, {
+    extensionUri: vscode.Uri.file(root),
+    showErrorMessage: async () => choice,
+    showOpenDialog: async () => [vscode.Uri.file(missingPython)],
+    getConfiguration: () => ({ get: (_key, fallback) => fallback, inspect: () => ({ workspaceFolderValue: "old" }), update }),
+  });
+  const client = new RpcClient({ cwd: context.extensionUri.fsPath, env: { PATH: "" } });
+  t.after(() => client.dispose());
+  await assert.rejects(client.connect(), BackendSetupRequiredError);
+  assert.deepEqual(outputShows, [true]);
+  choice = "Select Python Interpreter...";
+  await assert.rejects(client.connect(), /could not start the selected backend/);
+  assert.deepEqual(update.mock.calls[0].arguments, ["pythonPath", missingPython, vscode.ConfigurationTarget.WorkspaceFolder]);
 });
 
 test("Switch Project lists workspace projects in path order plus unsaved drafts and opens the selected project", async (t) => {
