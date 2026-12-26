@@ -1,10 +1,12 @@
 """Validate and edit the connection graph."""
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from uuid import uuid4
 
 from .models import (
+    ConcatBinding,
     Connection,
     ConnectionStatus,
     ConnectionType,
@@ -71,7 +73,7 @@ class ConnectionEngine:
 
     def validate(
         self, src, dst, width_mapping=WidthMapping.FULL, msb=None, lsb=None, custom_pad="",
-        *, replace_existing=False, ignore_connection_id=None, check_existing=True,
+        *, replace_existing=False, ignore_connection_id=None, check_existing=True, invert=False,
     ) -> ValidationResult:
         def fail(error_code, title, message):
             return ValidationResult(False, error_code, title, message)
@@ -91,6 +93,8 @@ class ConnectionEngine:
         if conn_type is None:
             return fail("DIRECTION_MISMATCH", "Direction Mismatch", f"Cannot connect {src} to {dst}")
         inout = source.direction == PortDirection.INOUT
+        if inout and invert:
+            return fail("INOUT_CONFLICT", "Inout Conflict", "Inout connections cannot be inverted")
 
         for ref, port in ((src, source), (dst, destination)):
             if not port.type_ok:
@@ -102,6 +106,8 @@ class ConnectionEngine:
 
         if dst in self.project.tie_offs:
             return fail("TIE_OFF_CONFLICT", "Tie-off Conflict", f"{dst} already has a tie-off")
+        if dst in self.project.concats and not replace_existing:
+            return fail("MULTIPLE_DRIVERS", "Multiple Drivers", f"{dst} already has a concatenation")
         if check_existing:
             incoming = [
                 conn for conn in self.project.connections.values()
@@ -180,16 +186,19 @@ class ConnectionEngine:
 
     def connect(
         self, src, dst, width_mapping=WidthMapping.FULL, msb=None, lsb=None, custom_pad="",
-        replace_existing=False,
+        replace_existing=False, *, invert: bool = False,
     ):
         with self.project.transaction("Connect endpoints"):
-            result = self.validate(src, dst, width_mapping, msb, lsb, custom_pad, replace_existing=replace_existing)
+            result = self.validate(
+                src, dst, width_mapping, msb, lsb, custom_pad, replace_existing=replace_existing, invert=invert,
+            )
             self._require(result)
             source = self.project.get_endpoint(src)
             if source.direction == PortDirection.INOUT:
                 net = self._join_inout(src, dst)
             else:
                 if replace_existing:
+                    self.clear_concat(dst)
                     for conn in list(self.project.connections.values()):
                         if conn.destination == dst:
                             self.disconnect(conn.conn_id)
@@ -199,7 +208,7 @@ class ConnectionEngine:
                 net.sinks.append(dst)
             conn = Connection(
                 uuid4().hex, src, dst, net.net_id, WidthMapping(width_mapping), msb, lsb,
-                result.normalized_custom_pad, self.connection_type(src, dst),
+                result.normalized_custom_pad, self.connection_type(src, dst), invert=invert,
             )
             self.project.connections[conn.conn_id] = conn
         return conn
@@ -265,13 +274,16 @@ class ConnectionEngine:
             for net in affected.values():
                 self._prune_net(net)
             self.clear_tie_off(ref)
+            for binding in list(self.project.concats.values()):
+                if ref == binding.target or ref in binding.sources:
+                    self.clear_concat(binding.target)
 
     def update_connection_mapping(self, conn_id, width_mapping, msb=None, lsb=None, custom_pad=""):
         with self.project.transaction("Update connection mapping"):
             conn = self.project.connections[conn_id]
             result = self.validate(
                 conn.source, conn.destination, width_mapping, msb, lsb, custom_pad,
-                ignore_connection_id=conn_id, check_existing=False,
+                ignore_connection_id=conn_id, check_existing=False, invert=conn.invert,
             )
             self._require(result)
             conn.width_mapping = WidthMapping(width_mapping)
@@ -281,12 +293,18 @@ class ConnectionEngine:
             self.project.refresh_connection_states()
         return conn
 
-    def rename_net(self, net_id, new_name):
+    def rename_net(self, net_id_or_name: str, new_name: str) -> Net:
         with self.project.transaction("Rename net"):
-            net = self.project.nets[net_id]
+            net = self.project.nets.get(net_id_or_name) or next(
+                (item for item in self.project.nets.values() if item.net_name == net_id_or_name), None,
+            )
+            if net is None:
+                raise KeyError(net_id_or_name)
             refs = [net.driver, *net.sinks, *net.inout_members]
             allow_top_port = new_name if make_top_ref(new_name) in refs else None
-            if not is_scope_name_available(self.project, new_name, allow_top_port=allow_top_port, ignore_net_id=net_id):
+            if not is_scope_name_available(
+                self.project, new_name, allow_top_port=allow_top_port, ignore_net_id=net.net_id,
+            ):
                 raise ValueError(f"Invalid or unavailable net name: {new_name!r}")
             net.net_name = new_name
         return net
@@ -298,13 +316,58 @@ class ConnectionEngine:
                 raise ValueError("Tie-offs require an instance input with a resolved type")
             if not expr.strip():
                 raise ValueError("Tie-off expression cannot be empty")
-            if any(conn.destination == ref for conn in self.project.connections.values()):
+            if ref in self.project.concats or any(conn.destination == ref for conn in self.project.connections.values()):
                 raise ValueError(f"Tie-off Conflict: {ref} already has a driver")
             self.project.tie_offs[ref] = expr
 
     def clear_tie_off(self, ref):
         with self.project.transaction("Clear tie-off"):
             self.project.tie_offs.pop(ref, None)
+
+    def validate_concat(self, target: str, sources: Sequence[str]) -> ValidationResult:
+        if not sources or isinstance(sources, str):
+            return ValidationResult(False, "INVALID_CONCAT", "Invalid Concatenation", "Expected at least one source")
+
+        widths = []
+        for ref, is_source in [(target, False), *((source, True) for source in sources)]:
+            port = self.project.get_endpoint(ref)
+            if port is None:
+                return ValidationResult(False, "UNKNOWN_ENDPOINT", "Unknown Endpoint", f"{ref!r} does not exist")
+            top, _, _ = parse_endpoint_ref(ref)
+            expects_input = top if is_source else not top
+            expected = PortDirection.INPUT if expects_input else PortDirection.OUTPUT
+            if port.direction != expected:
+                role = "source" if is_source else "target"
+                return ValidationResult(
+                    False, "DIRECTION_MISMATCH", "Direction Mismatch", f"{ref} cannot be a concatenation {role}",
+                )
+            if not port.type_ok:
+                return ValidationResult(False, "UNKNOWN_WIDTH", "Unknown Width", f"{ref} has no usable width")
+            widths.append(port.width)
+
+        if target in self.project.tie_offs or any(
+            conn.destination == target for conn in self.project.connections.values()
+        ):
+            return ValidationResult(False, "MULTIPLE_DRIVERS", "Multiple Drivers", f"{target} already has a driver")
+        target_width, *source_widths = widths
+        source_width = sum(source_widths)
+        if target_width != source_width:
+            return ValidationResult(
+                False, "WIDTH_MISMATCH", "Width Mismatch",
+                f"Concatenation has {source_width} bits but {target} requires {target_width}",
+            )
+        return ValidationResult(True)
+
+    def set_concat(self, target: str, sources: Sequence[str], *, comment: str = "") -> ConcatBinding:
+        with self.project.transaction("Set concatenation"):
+            self._require(self.validate_concat(target, sources))
+            binding = ConcatBinding(target, list(sources), comment)
+            self.project.concats[target] = binding
+        return binding
+
+    def clear_concat(self, target: str) -> ConcatBinding | None:
+        with self.project.transaction("Clear concatenation"):
+            return self.project.concats.pop(target, None)
 
     def _export_endpoint(self, ref, direction):
         port = self.project.get_endpoint(ref)

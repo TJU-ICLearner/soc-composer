@@ -8,6 +8,7 @@ from copy import deepcopy
 from pathlib import Path
 
 from .models import (
+    ConcatBinding,
     Connection,
     ConnectionStatus,
     InstanceDefinition,
@@ -28,7 +29,19 @@ from .naming import is_scope_name_available, suggest_instance_name
 class Project:
     FORMAT = "RTL Integration Studio Project"
     LEGACY_FORMAT = "LeeDarin RTL Integration Studio Project"
-    _EDITABLE = ("instances", "top_ports", "nets", "connections", "waivers", "tie_offs")
+    _EDITABLE = (
+        "instances", "top_ports", "nets", "connections", "waivers", "tie_offs", "concats", "instance_packages",
+    )
+    _COLLECTIONS = {
+        "modules": (ModuleDefinition, "module_name"),
+        "ip_packages": (IpPackage, "ip_name"),
+        "instances": (InstanceDefinition, "instance_name"),
+        "top_ports": (TopPort, "port_name"),
+        "nets": (Net, "net_id"),
+        "connections": (Connection, "conn_id"),
+        "waivers": (Waiver, "waiver_id"),
+        "concats": (ConcatBinding, "target"),
+    }
 
     def __init__(self, project_name="Untitled", *, path=None, settings=None):
         from .connection_engine import ConnectionEngine
@@ -45,6 +58,8 @@ class Project:
         self.connections: dict[str, Connection] = {}
         self.waivers: dict[str, Waiver] = {}
         self.tie_offs: dict[str, str] = {}
+        self.concats: dict[str, ConcatBinding] = {}
+        self.instance_packages: dict[str, str] = {}
         self.logs = deque(maxlen=2000)
         self.dirty = False
         self._undo_stack = deque(maxlen=200)
@@ -280,6 +295,9 @@ class Project:
             self.refresh_connection_states()
         return instance
 
+    def update_instance_params(self, instance_name: str, params: dict[str, str]) -> InstanceDefinition:
+        return self.update_instance_parameters(instance_name, params)
+
     def _require_name(self, name, **exceptions):
         if not is_scope_name_available(self, name, **exceptions):
             raise ValueError(f"Invalid or unavailable name: {name!r}")
@@ -294,20 +312,28 @@ class Project:
             net.sinks = [ref_mapping(ref) for ref in net.sinks]
             net.inout_members = [ref_mapping(ref) for ref in net.inout_members]
         self.tie_offs = {ref_mapping(ref): expr for ref, expr in self.tie_offs.items()}
+        for binding in self.concats.values():
+            binding.target = ref_mapping(binding.target)
+            binding.sources = [ref_mapping(ref) for ref in binding.sources]
+        self.concats = {binding.target: binding for binding in self.concats.values()}
 
-    def rename_instance(self, instance_name, new_name):
+    def rename_instance(self, old_name: str, new_name: str) -> InstanceDefinition:
         with self.transaction("Rename instance"):
-            instance = self.instances[instance_name]
-            self._require_name(new_name, ignore_instance=instance_name)
+            instance = self.instances[old_name]
+            self._require_name(new_name, ignore_instance=old_name)
             instance.instance_name = new_name
             self.instances = {
-                new_name if name == instance_name else name: item for name, item in self.instances.items()
+                new_name if name == old_name else name: item for name, item in self.instances.items()
             }
-            prefix = f"{instance_name}."
+            if old_name in self.instance_packages:
+                self.instance_packages = {
+                    new_name if name == old_name else name: package for name, package in self.instance_packages.items()
+                }
+            prefix = f"{old_name}."
             self._rewrite_refs(lambda ref: f"{new_name}.{ref[len(prefix):]}" if ref.startswith(prefix) else ref)
             waivers = {}
             for waiver in self.waivers.values():
-                if waiver.instance == instance_name:
+                if waiver.instance == old_name:
                     waiver = Waiver(waiver.rule_id, new_name, waiver.port, waiver.reason)
                 waivers[waiver.waiver_id] = waiver
             self.waivers = waivers
@@ -322,6 +348,8 @@ class Project:
                 refs.update((conn.source, conn.destination))
             for net in self.nets.values():
                 refs.update(net.inout_members)
+            for binding in self.concats.values():
+                refs.update((binding.target, *binding.sources))
             for ref in sorted(refs):
                 if ref.startswith(prefix):
                     self.connection_engine.disconnect_endpoint(ref)
@@ -329,6 +357,7 @@ class Project:
                 key: waiver for key, waiver in self.waivers.items() if waiver.instance != instance_name
             }
             del self.instances[instance_name]
+            self.instance_packages.pop(instance_name, None)
         return instance
 
     def _sort_top_ports(self):
@@ -437,6 +466,7 @@ class Project:
                 conn.mapping_custom,
                 ignore_connection_id=conn.conn_id,
                 check_existing=False,
+                invert=conn.invert,
             )
             message = verdict.message
             if verdict.ok:
@@ -490,24 +520,27 @@ class Project:
                 if key in package:
                     package[key] = [convert(path) for path in package[key]]
 
-    def save(self, path=None):
-        target = Path(path).resolve() if path is not None else self.path
-        if target is None:
-            raise ValueError("A project path is required")
-        data = {
+    def to_dict(self) -> dict:
+        return {
             "format": self.FORMAT,
             "version": 1,
             "project_name": self.project_name,
             "settings": self.settings.to_dict(),
-            "modules": [item.to_dict() for item in self.modules.values()],
-            "ip_packages": [item.to_dict() for item in self.ip_packages.values()],
-            "source_fingerprints": self.source_fingerprints,
+            "source_fingerprints": dict(self.source_fingerprints),
             **{
                 name: [item.to_dict() for item in getattr(self, name).values()]
-                for name in self._EDITABLE if name != "tie_offs"
+                for name in self._COLLECTIONS if name != "concats"
             },
-            "tie_offs": self.tie_offs,
+            "tie_offs": dict(self.tie_offs),
+            "concats": {target: binding.to_dict() for target, binding in self.concats.items()},
+            "instance_packages": dict(self.instance_packages),
         }
+
+    def save(self, path=None):
+        target = Path(path).resolve() if path is not None else self.path
+        if target is None:
+            raise ValueError("A project path is required")
+        data = self.to_dict()
         self._normalize_paths(data, target.parent, for_save=True)
         temporary = target.with_name(f"{target.name}.tmp")
         with temporary.open("x", encoding="utf-8") as stream:
@@ -527,32 +560,30 @@ class Project:
     @classmethod
     def load(cls, path):
         target = Path(path).resolve()
-        data = json.loads(target.read_text(encoding="utf-8"))
+        return cls.from_dict(json.loads(target.read_text(encoding="utf-8")), path=target)
+
+    @classmethod
+    def from_dict(cls, data: dict, *, path=None):
         if data.get("format") not in (cls.FORMAT, cls.LEGACY_FORMAT):
             raise ValueError("Unrecognized RTL Integration Studio project format")
-        collections = {
-            "modules": (ModuleDefinition, "module_name"),
-            "ip_packages": (IpPackage, "ip_name"),
-            "instances": (InstanceDefinition, "instance_name"),
-            "top_ports": (TopPort, "port_name"),
-            "nets": (Net, "net_id"),
-            "connections": (Connection, "conn_id"),
-            "waivers": (Waiver, "waiver_id"),
-        }
-        for name, (_, key) in collections.items():
+        data = deepcopy(data)
+        target = Path(path).resolve() if path is not None else None
+        for name, (_, key) in cls._COLLECTIONS.items():
             items = data.get(name, [])
             data[name] = [{key: item_id, **item} for item_id, item in items.items()] if isinstance(items, dict) else items
         data.setdefault("settings", {})
-        cls._normalize_paths(data, target.parent, for_save=False)
+        if target is not None:
+            cls._normalize_paths(data, target.parent, for_save=False)
         project = cls(
-            data.get("project_name", target.stem),
+            data.get("project_name", target.stem if target is not None else "Untitled"),
             path=target,
             settings=ProjectSettings.from_dict(data["settings"]),
         )
-        for name, (model, key) in collections.items():
+        for name, (model, key) in cls._COLLECTIONS.items():
             items = (model.from_dict(item) for item in data[name])
             setattr(project, name, {getattr(item, key): item for item in items})
         project.tie_offs = dict(data.get("tie_offs", {}))
+        project.instance_packages = dict(data.get("instance_packages", {}))
         project.source_fingerprints = {
             path: tuple(value) for path, value in data.get("source_fingerprints", {}).items()
         }

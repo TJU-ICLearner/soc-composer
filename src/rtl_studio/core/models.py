@@ -234,11 +234,19 @@ class Connection(_Serializable):
     connection_type: ConnectionType = ConnectionType.OUTPUT_TO_INPUT
     status: ConnectionStatus = ConnectionStatus.OK
     status_message: str = ""
+    invert: bool = False
 
     def __post_init__(self):
         self.width_mapping = _known_enum(WidthMapping, self.width_mapping)
         self.connection_type = _known_enum(ConnectionType, self.connection_type)
         self.status = _known_enum(ConnectionStatus, self.status)
+
+
+@dataclass
+class ConcatBinding(_Serializable):
+    target: str
+    sources: list[str]
+    comment: str = ""
 
 
 @dataclass

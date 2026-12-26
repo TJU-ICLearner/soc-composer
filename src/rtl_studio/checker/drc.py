@@ -119,7 +119,7 @@ class DrcChecker:
     @staticmethod
     def run(project) -> DrcReport:
         audit = _Audit(project)
-        findings = list(dict.fromkeys(audit.endpoints() + audit.nets() + audit.connections()))
+        findings = list(dict.fromkeys(audit.endpoints() + audit.nets() + audit.connections() + audit.concats()))
         for index, finding in enumerate(findings):
             waiver = project.find_waiver(finding.rule_id, finding.instance or "*", finding.port or "*")
             if waiver:
@@ -134,7 +134,8 @@ class DrcChecker:
 class _Audit:
     def __init__(self, project):
         self.project = project
-        self.destinations = set()
+        self.destinations = set(project.concats)
+        self.concat_sources = {ref for binding in project.concats.values() for ref in binding.sources}
         self.normal_incoming = defaultdict(list)
         self.driver_nets = defaultdict(list)
         self.normal_nets = defaultdict(list)
@@ -177,7 +178,7 @@ class _Audit:
                 if port.direction == PortDirection.INPUT and port.type_ok:
                     if ref not in self.destinations and ref not in self.project.tie_offs:
                         findings.append(_finding("UNCONNECTED_INPUT", "Input has no driver or tie-off", ref))
-                if port.direction == PortDirection.OUTPUT and not self.driver_nets[ref]:
+                if port.direction == PortDirection.OUTPUT and not self.driver_nets[ref] and ref not in self.concat_sources:
                     findings.append(_finding("FLOATING_OUTPUT", "Output has no sinks", ref, severity=_WARNING))
                 if not port.type_ok and port.type_status == PortTypeStatus.UNKNOWN:
                     findings.append(_finding("UNKNOWN_WIDTH", port.type_reason or "Port width is unknown", ref))
@@ -188,7 +189,7 @@ class _Audit:
         for port in self.project.top_ports.values():
             ref = make_top_ref(port.port_name)
             used = {
-                PortDirection.INPUT: any(net.sinks for net in self.driver_nets[ref]),
+                PortDirection.INPUT: ref in self.concat_sources or any(net.sinks for net in self.driver_nets[ref]),
                 PortDirection.OUTPUT: ref in self.destinations,
                 PortDirection.INOUT: ref in self.inout_nets,
             }[port.direction]
@@ -210,7 +211,7 @@ class _Audit:
                 expected = PortDirection.INPUT if top else PortDirection.OUTPUT
                 if driver.direction != expected:
                     findings.append(_finding("DIRECTION_MISMATCH", "Normal net has an invalid driver direction", net.driver, net))
-            if net.driver and not net.sinks:
+            if net.driver and not net.sinks and net.driver not in self.concat_sources:
                 findings.append(_finding("FLOATING_OUTPUT", "Output has no sinks", net.driver, net, severity=_WARNING))
         for ref, nets in self.sink_nets.items():
             if len(nets) > 1:
@@ -252,6 +253,17 @@ class _Audit:
             findings.extend(self._connection(conn))
         return findings
 
+    def concats(self):
+        findings = []
+        for target, binding in self.project.concats.items():
+            if target != binding.target:
+                findings.append(_finding("INVALID_CONCAT", "Concatenation target disagrees with its key", target))
+                continue
+            result = self.project.connection_engine.validate_concat(target, binding.sources)
+            if not result.ok:
+                findings.append(_finding(result.error_code, result.message, target))
+        return findings
+
     def _connection(self, conn):
         findings = []
         src, dst = conn.source, conn.destination
@@ -276,6 +288,8 @@ class _Audit:
         if target is None:
             add("STALE_CONNECTION", "Connection destination no longer exists")
         if inout:
+            if conn.invert:
+                add("INOUT_CONFLICT", "Inout connections cannot be inverted")
             if conn.width_mapping != WidthMapping.FULL:
                 add("INOUT_CONFLICT", "Inout connections require full width mapping")
             if net is not None and (
